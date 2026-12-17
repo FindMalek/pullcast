@@ -1,6 +1,7 @@
 {
   "name": "pullcast",
   "version": "0.0.0",
+  "private": true,
   "description": "Vercel-style pull request previews on your own Dokploy or Coolify server.",
   "license": "MIT",
   "type": "module",
@@ -29,7 +30,7 @@
     "url": "git+https://github.com/FindMalek/pullcast.git",
     "directory": "packages/pullcast"
   },
-  "homepage": "https://pullcast.dev",
+  "homepage": "https://pullcast.findmalek.engineer",
   "keywords": [
     "preview",
     "pull-request",
@@ -40,7 +41,7 @@
     "deploy-preview"
   ],
   "engines": {
-    "node": ">=26"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
