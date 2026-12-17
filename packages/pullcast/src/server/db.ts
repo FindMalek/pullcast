@@ -1,0 +1,89 @@
+import { DatabaseSync } from "node:sqlite"
+
+const MIGRATIONS: readonly string[] = [
+  `
+  CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+  );
+  CREATE TABLE deliveries (
+    guid TEXT PRIMARY KEY,
+    event TEXT NOT NULL,
+    action TEXT,
+    received_at INTEGER NOT NULL,
+    job_id INTEGER REFERENCES jobs(id)
+  );
+  CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL,
+    run_after INTEGER NOT NULL,
+    lease_owner TEXT,
+    lease_until INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX jobs_claimable ON jobs (status, run_after);
+  CREATE TABLE previews (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    status TEXT NOT NULL,
+    head_sha TEXT,
+    provider_ref TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number, app)
+  );
+  CREATE TABLE secrets (
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, name)
+  );
+  `,
+]
+
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE")
+  try {
+    const result = fn()
+    db.exec("COMMIT")
+    return result
+  } catch (error) {
+    db.exec("ROLLBACK")
+    throw error
+  }
+}
+
+export function openDatabase(path: string): DatabaseSync {
+  const db = new DatabaseSync(path, { timeout: 5000 })
+  try {
+    db.exec("PRAGMA journal_mode = WAL")
+    db.exec("PRAGMA foreign_keys = ON")
+    db.exec("PRAGMA synchronous = NORMAL")
+    migrate(db)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+  return db
+}
+
+function migrate(db: DatabaseSync): void {
+  const row = db.prepare("PRAGMA user_version").get() as { user_version: number }
+  const current = row.user_version
+  if (current > MIGRATIONS.length) {
+    throw new Error(`database schema v${current} is newer than this pullcast (v${MIGRATIONS.length}); upgrade pullcast`)
+  }
+  for (let version = current; version < MIGRATIONS.length; version++) {
+    transaction(db, () => {
+      db.exec(MIGRATIONS[version]!)
+      db.exec(`PRAGMA user_version = ${version + 1}`)
+    })
+  }
+}

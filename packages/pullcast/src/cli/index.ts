@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+const USAGE =
+  "usage: pullcast serve\n\nenv: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY"
+const SERVE_NODE_MAJOR = 26
+
+async function serve(): Promise<void> {
+  const major = Number(process.versions.node.split(".")[0])
+  if (major < SERVE_NODE_MAJOR) {
+    console.error(
+      `pullcast serve needs Node ${SERVE_NODE_MAJOR} or newer (node:sqlite), found ${process.versions.node}`,
+    )
+    process.exit(1)
+  }
+  const { startServer } = await import("../server/index.ts")
+  const port = Number(process.env.PORT ?? 3000)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error(`invalid PORT: ${process.env.PORT}`)
+    process.exit(1)
+  }
+  const server = await startServer({
+    dataDir: process.env.PULLCAST_DATA_DIR ?? "./data",
+    port,
+    hostname: process.env.HOST ?? "0.0.0.0",
+  })
+  const shutdown = () => {
+    server.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    )
+  }
+  process.once("SIGTERM", shutdown)
+  process.once("SIGINT", shutdown)
+}
+
+const [command] = process.argv.slice(2)
+if (command === "serve") {
+  serve().catch((error: unknown) => {
+    console.error(`pullcast serve failed: ${error instanceof Error ? error.message : String(error)}`)
+    process.exit(1)
+  })
+} else if (command === "--help" || command === "-h") {
+  console.log(USAGE)
+} else {
+  console.error(USAGE)
+  process.exit(1)
+}
