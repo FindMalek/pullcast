@@ -1,0 +1,21 @@
+{
+  "name": "pullcast-repo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "turbo run build",
+    "check-types": "turbo run check-types",
+    "test": "turbo run test",
+    "lint": "biome ci .",
+    "check": "biome check --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "turbo": "2.11.14",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=26"
+  }
+}

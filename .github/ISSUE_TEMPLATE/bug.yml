@@ -1,0 +1,36 @@
+name: bug
+description: something in the server, the cli or a preview is broken
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what happened
+      description: what you expected and what you got instead
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: config and trigger
+      description: your `pullcast.config.ts` and the command or PR event that failed
+      render: ts
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: pullcast version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: provider and version
+      placeholder: "dokploy 0.31, node 26"
+  - type: textarea
+    id: logs
+    attributes:
+      label: logs
+      render: text
