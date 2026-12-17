@@ -51,5 +51,8 @@
   "devDependencies": {
     "@types/node": "^26",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "acorn": "8.19.2"
   }
 }
