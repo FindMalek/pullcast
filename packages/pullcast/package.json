@@ -1,0 +1,55 @@
+{
+  "name": "pullcast",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Vercel-style pull request previews on your own Dokploy or Coolify server.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "pullcast": "./dist/cli/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "default": "./dist/plugins/index.js"
+    },
+    "./providers": {
+      "types": "./dist/providers/index.d.ts",
+      "default": "./dist/providers/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FindMalek/pullcast.git",
+    "directory": "packages/pullcast"
+  },
+  "homepage": "https://pullcast.findmalek.engineer",
+  "keywords": [
+    "preview",
+    "pull-request",
+    "github-app",
+    "dokploy",
+    "coolify",
+    "self-hosted",
+    "deploy-preview"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "check-types": "tsc --noEmit",
+    "test": "node --test 'test/**/*.test.ts'"
+  },
+  "devDependencies": {
+    "@types/node": "^26",
+    "typescript": "7.0.2"
+  }
+}

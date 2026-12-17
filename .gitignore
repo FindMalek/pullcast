@@ -9,3 +9,5 @@ dist
 *.db
 coverage
 .DS_Store
+
+.claude/worktrees/
