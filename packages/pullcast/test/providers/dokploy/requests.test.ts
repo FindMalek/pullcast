@@ -50,15 +50,18 @@ test("queries are GETs with their input as query params", async () => {
   ])
 })
 
-test("healthCheckSwarm is always sent, in nanoseconds, and cleared when the app has no health path", () => {
-  const { healthCheckSwarm } = updateBody("app-1", { memoryMb: 100, port: 3000, health: "/health" })
-  assert.equal(healthCheckSwarm.Test[0], "CMD-SHELL")
-  assert.match(healthCheckSwarm.Test[1]!, /http:\/\/127\.0\.0\.1:3000\/health/)
-  assert.equal(healthCheckSwarm.StartPeriod, 60e9)
-  assert.deepEqual(updateBody("app-1", { memoryMb: 100, port: 3000, health: undefined }).healthCheckSwarm, {
-    Test: ["NONE"],
-  })
-  assert.throws(() => updateBody("a", { memoryMb: 100, port: 3000, health: "/x;reboot" }), ProviderError)
+test("healthCheckSwarm probes the app's port and path in nanoseconds, and can be turned off", () => {
+  const on = { enabled: true, startPeriodMs: 120_000 }
+  const { healthCheckSwarm } = updateBody("app-1", { memoryMb: 100, port: 3000, health: "/health" }, on)
+  assert.equal(healthCheckSwarm?.Test[0], "CMD-SHELL")
+  assert.match(healthCheckSwarm?.Test[1] ?? "", /http:\/\/127\.0\.0\.1:3000\/health/)
+  assert.equal(healthCheckSwarm?.StartPeriod, 120e9)
+  assert.equal(updateBody("a", { memoryMb: 1, port: 3000, health: undefined }, on).healthCheckSwarm, null)
+  assert.equal(
+    updateBody("a", { memoryMb: 1, port: 3000, health: "/h" }, { ...on, enabled: false }).healthCheckSwarm,
+    null,
+  )
+  assert.throws(() => updateBody("a", { memoryMb: 100, port: 3000, health: "/x;reboot" }, on), ProviderError)
 })
 
 test("memoryLimit is bytes as a string", () => {

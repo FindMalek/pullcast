@@ -77,7 +77,13 @@ const running = (d: FakeDeploy): boolean => d.state === "queued" || d.state === 
  */
 export class FakeProvider implements ProviderAdapter {
   readonly name = "fake"
-  readonly capabilities = { pinCommit: true, cancel: false, logStream: "stream", compose: false } as const
+  readonly capabilities = {
+    pinCommit: true,
+    cancelQueued: false,
+    cancelRunning: false,
+    logStream: "stream",
+    compose: false,
+  } as const
 
   readonly store: FakeStore
   readonly calls: string[] = []

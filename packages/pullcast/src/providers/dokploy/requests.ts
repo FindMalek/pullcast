@@ -76,12 +76,21 @@ export function environmentBody(applicationId: string, spec: Pick<AppSpec, "env"
   }
 }
 
+export interface SwarmHealthCheck {
+  /** Off when preview images ship none of wget, curl or node; Swarm then falls back to the image's own HEALTHCHECK. */
+  enabled: boolean
+  /** At least the orchestrator's Ready window, or Swarm kills a slow-booting app before Pullcast gives up on it. */
+  startPeriodMs: number
+}
+
+export const DEFAULT_HEALTH_CHECK: SwarmHealthCheck = { enabled: true, startPeriodMs: 120_000 }
+
 /**
- * Without a check, Swarm swaps in a new container before it listens (502s) and keeps a crashing one.
- * The probe tries wget, curl, then node, since previews ship whichever their base image has.
+ * With a check, Swarm's start-first update keeps the old container until the new one is healthy and rolls back one that
+ * crashes. It runs inside the preview image, so it tries wget, curl, then node. `null` leaves the image's own check.
  */
-export function healthCheckSwarm(port: number, health: string | undefined) {
-  if (!health) return { Test: ["NONE"] }
+export function healthCheckSwarm(port: number, health: string | undefined, check: SwarmHealthCheck) {
+  if (!health || !check.enabled) return null
   const path = health.startsWith("/") ? health : `/${health}`
   if (!SHELL_SAFE_PATH.test(path))
     throw new ProviderError(`health path ${JSON.stringify(health)} may only use letters, digits and ._~/-`)
@@ -96,18 +105,22 @@ export function healthCheckSwarm(port: number, health: string | undefined) {
     Test: ["CMD-SHELL", `${probe} || exit 1`],
     Interval: 5 * SECOND_NS,
     Timeout: 3 * SECOND_NS,
-    StartPeriod: 60 * SECOND_NS,
+    StartPeriod: Math.ceil(check.startPeriodMs / 1000) * SECOND_NS,
     Retries: 3,
   }
 }
 
-export function updateBody(applicationId: string, spec: Pick<AppSpec, "memoryMb" | "port" | "health">) {
+export function updateBody(
+  applicationId: string,
+  spec: Pick<AppSpec, "memoryMb" | "port" | "health">,
+  check: SwarmHealthCheck = DEFAULT_HEALTH_CHECK,
+) {
   if (!Number.isSafeInteger(spec.memoryMb) || spec.memoryMb <= 0)
     throw new ProviderError(`memoryMb must be a positive integer, got ${spec.memoryMb}`)
   return {
     applicationId,
     memoryLimit: String(spec.memoryMb * 1024 * 1024),
-    healthCheckSwarm: healthCheckSwarm(spec.port, spec.health),
+    healthCheckSwarm: healthCheckSwarm(spec.port, spec.health, check),
   }
 }
 

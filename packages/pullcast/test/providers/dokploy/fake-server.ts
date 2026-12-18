@@ -37,14 +37,14 @@ interface Job {
   id: string
   state: "waiting" | "active"
   timestamp: number
-  data: { applicationId: string }
+  data: { applicationId: string; serverId: string | null }
   code?: Uint8Array
 }
 
 interface Row {
   deploymentId: string
   applicationId: string
-  status: "running" | "done" | "error"
+  status: "running" | "done" | "error" | "cancelled"
   createdAt: string
   logPath: string
   errorMessage: string | null
@@ -99,6 +99,8 @@ export class FakeDokploy {
   /** Upload size Dokploy's body parser accepts before answering 413. */
   uploadLimit = Number.POSITIVE_INFINITY
   loseNextCreate = false
+  /** How far Dokploy's clock is ahead of the test's. */
+  clockSkewMs = 0
   url = ""
   private readonly server: Server
   private readonly tails = new Map<string, Set<Socket>>()
@@ -207,6 +209,12 @@ export class FakeDokploy {
     while (this.advance()) {}
   }
 
+  /** What a Dokploy restart does: the in-memory queue is gone and running rows are marked cancelled on boot. */
+  restart(): void {
+    this.queue.length = 0
+    for (const row of this.rows) if (row.status === "running") row.status = "cancelled"
+  }
+
   private id(prefix: string): string {
     this.seq += 1
     return `${prefix}-${this.seq}`
@@ -214,7 +222,7 @@ export class FakeDokploy {
 
   /** Dokploy's clock in ms, strictly increasing so enqueue and row times never tie. */
   private tick(): number {
-    this.lastTick = Math.max(Date.now(), this.lastTick + 1)
+    this.lastTick = Math.max(Date.now() + this.clockSkewMs, this.lastTick + 1)
     return this.lastTick
   }
 
@@ -272,6 +280,8 @@ export class FakeDokploy {
       } else body = await request.json()
     }
     this.calls.push({ procedure, method: req.method ?? "GET", query, body })
+    if (procedure === "application.dropDeployment" && !req.headers["content-length"])
+      throw new Fail(411, "Length Required")
     if (req.headers["x-api-key"] !== this.apiKey) throw new Fail(401, "Unauthorized")
     if (procedure === "application.create" && this.loseNextCreate) {
       this.loseNextCreate = false
@@ -305,6 +315,7 @@ export class FakeDokploy {
           name: String(body.name),
           appName: `${base}-${Math.random().toString(36).slice(2, 8).padEnd(6, "x")}`,
           environmentId: String(body.environmentId),
+          ...(body.serverId ? { serverId: String(body.serverId) } : {}),
           settings: {},
         }
         this.apps.set(app.applicationId, app)
@@ -360,7 +371,7 @@ export class FakeDokploy {
           id: this.id("job"),
           state: "waiting",
           timestamp: this.tick(),
-          data: { applicationId: app.applicationId },
+          data: { applicationId: app.applicationId, serverId: app.serverId ?? null },
         })
         return true
       }
@@ -405,7 +416,14 @@ export class FakeDokploy {
         const app = [...this.apps.values()].find((a) => a.appName === query.appName)
         const done = this.rows.filter((r) => r.applicationId === app?.applicationId && r.status === "done").length
         return app && done > 0
-          ? [{ containerId: `ctr-${app.appName}-${done}`, name: `${app.appName}.1.task${done}`, state: "running" }]
+          ? [
+              {
+                containerId: `ctr-${app.appName}-${done}`,
+                name: `${app.appName}.1.task${done}`,
+                state: "running",
+                status: "Up 5 seconds (healthy)",
+              },
+            ]
           : []
       }
       default:

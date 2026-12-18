@@ -100,6 +100,7 @@ test("status follows the row the deploy's job created, not older or newer ones",
   fake.advance()
   const building = await adapter.status(deploy)
   assert.equal(building.state, "building")
+  fake.drain()
   await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
   fake.drain()
   assert.deepEqual(await adapter.status(deploy), { state: "failed", id: building.id, error: "Error: build failed" })
@@ -190,7 +191,7 @@ test("deploy maps Dokploy's refusals to typed errors", async () => {
   await assert.rejects(adapter.deploy(app, { sha: sha("a"), archive: zip("ok") }), NotFoundError)
 })
 
-test("a 429 carries Retry-After", async () => {
+test("a 429 past the retries carries Retry-After", async () => {
   const fetch429: typeof fetch = async () =>
     new Response(JSON.stringify({ message: "slow down" }), { status: 429, headers: { "retry-after": "3" } })
   const adapter = new DokployProvider({
@@ -199,6 +200,7 @@ test("a 429 carries Retry-After", async () => {
     projectId: "p",
     environmentId: "e",
     fetch: fetch429,
+    rateLimitRetries: 0,
   })
   const error = await adapter.list({ instance: "abc123" }).catch((e: unknown) => e)
   assert.ok(error instanceof RateLimitedError)
@@ -232,4 +234,79 @@ test("snapshotContainers changes once a new build is serving", async () => {
   await adapter.deploy(app, { sha: sha("b"), archive: zip("ok") })
   fake.drain()
   assert.notDeepEqual(await adapter.snapshotContainers(app), before)
+})
+
+test("status finds the deploy's row without trusting Dokploy's clock", async () => {
+  const { fake, adapter } = await setup()
+  fake.clockSkewMs = -60_000
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.status(deploy)).state, "ready")
+})
+
+test("deploy refuses while the app has a build queued, since the upload replaces its code", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  await assert.rejects(adapter.deploy(app, { sha: sha("b"), archive: zip("ok") }), ProviderError)
+  assert.equal(fake.called("application.dropDeployment").length, 1)
+})
+
+test("a Dokploy restart reads as lost, for running and queued deploys alike", async () => {
+  const { fake, adapter } = await setup()
+  const a = await adapter.ensureApp(spec({ app: "a" }))
+  const b = await adapter.ensureApp(spec({ app: "b" }))
+  const running = await adapter.deploy(a, { sha: sha("a"), archive: zip("ok") })
+  const queued = await adapter.deploy(b, { sha: sha("b"), archive: zip("ok") })
+  fake.advance()
+  fake.restart()
+  assert.equal((await adapter.status(running)).state, "lost")
+  assert.equal((await adapter.status(queued)).state, "lost")
+})
+
+test("queue position only counts jobs bound for the same server", async () => {
+  const { fake, adapter: local } = await setup()
+  const remote = new DokployProvider({
+    url: fake.url,
+    apiKey: fake.apiKey,
+    projectId: fake.projectId,
+    environmentId: fake.environmentId,
+    serverId: "srv-previews",
+    pollMs: 5,
+  })
+  const prod = await local.ensureApp(spec({ app: "prod" }))
+  const preview = await remote.ensureApp(spec({ app: "preview" }))
+  await local.deploy(prod, { sha: sha("a"), archive: zip("ok") })
+  const deploy = await remote.deploy(preview, { sha: sha("b"), archive: zip("ok") })
+  assert.deepEqual(await remote.status(deploy), { state: "queued", ahead: 0 })
+})
+
+test("a 429 is retried after Retry-After", async () => {
+  let calls = 0
+  const limited: typeof fetch = async () => {
+    calls += 1
+    return calls === 1
+      ? new Response("{}", { status: 429, headers: { "retry-after": "0" } })
+      : new Response(JSON.stringify({ environments: [] }))
+  }
+  const options = { url: "http://dokploy.test", apiKey: "k", projectId: "p", environmentId: "e" }
+  assert.deepEqual(await new DokployProvider({ ...options, fetch: limited }).list({ instance: "abc123" }), [])
+  assert.equal(calls, 2)
+})
+
+test("snapshotContainers reports which containers run and pass their health check", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  const [container] = await adapter.snapshotContainers(app)
+  assert.equal(container?.running, true)
+  assert.equal(container?.healthy, true)
+})
+
+test("image prune is refused unless the server is declared preview-only", async () => {
+  const { fake, adapter } = await setup()
+  await assert.rejects(adapter.pruneImages(), ProviderError)
+  assert.equal(fake.calls.filter((c) => c.procedure.startsWith("settings.")).length, 0)
 })

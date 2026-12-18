@@ -4,6 +4,7 @@ import {
   type AppRef,
   type AppSpec,
   appName,
+  type ContainerInfo,
   type DeployRef,
   type DeployStatus,
   type InstanceTag,
@@ -16,10 +17,12 @@ import { DokployClient, DokployHttpError } from "./client.ts"
 import {
   appNameBase,
   buildTypeBody,
+  DEFAULT_HEALTH_CHECK,
   DEFAULT_RAILPACK_VERSION,
   type DomainSettings,
   domainBody,
   environmentBody,
+  type SwarmHealthCheck,
   updateBody,
 } from "./requests.ts"
 
@@ -39,6 +42,7 @@ export interface DokployOptions {
   environmentId: string
   serverId?: string
   fetch?: typeof fetch
+  rateLimitRetries?: number
   WebSocket?: WebSocketWithHeaders
   railpackVersion?: string
   domain?: Partial<DomainSettings>
@@ -49,6 +53,12 @@ export interface DokployOptions {
   /** How long streamLogs waits for the socket's first bytes once the build is over before reading the log file instead. */
   logGraceMs?: number
   teardownTimeoutMs?: number
+  /** Health check Swarm runs inside the preview image; see `SwarmHealthCheck`. */
+  healthCheck?: Partial<SwarmHealthCheck>
+  /** A build running longer than this keeps `building` but carries an `error` note: Dokploy cannot stop it and it holds the build slot. */
+  stuckBuildMs?: number
+  /** The Dokploy server runs nothing but previews, which is the only case where `pruneImages` is safe. */
+  dedicatedPreviewServer?: boolean
 }
 
 interface DokployDomain {
@@ -89,7 +99,7 @@ interface QueueJob {
   id: string | number
   state: string
   timestamp?: number | string
-  data?: { applicationId?: string }
+  data?: { applicationId?: string; serverId?: string | null }
 }
 
 interface Inspection {
@@ -105,21 +115,6 @@ const goneIsEmpty = <T>(work: Promise<T[]>): Promise<T[]> =>
     if (error instanceof NotFoundError) return []
     throw error
   })
-
-function rowStatus(row: DeploymentRow): DeployStatus {
-  const id = row.deploymentId
-  switch (row.status) {
-    case "done":
-      return { state: "ready", id }
-    case "error":
-      return { state: "failed", id, ...(row.errorMessage ? { error: row.errorMessage } : {}) }
-    case "cancelled":
-    case "canceled":
-      return { state: "canceled", id }
-    default:
-      return { state: "building", id }
-  }
-}
 
 /** Splits socket chunks into lines; a line cut across two chunks is held until its end arrives. */
 class LineBuffer {
@@ -146,8 +141,14 @@ class LineBuffer {
  */
 export class DokployProvider implements ProviderAdapter {
   readonly name = "dokploy"
-  /** Only queued builds can be cancelled; Dokploy has no way to stop a running drop build. */
-  readonly capabilities = { pinCommit: true, cancel: true, logStream: "stream", compose: false } as const
+  /** `application.cleanQueues` drops waiting jobs; Dokploy has no way to stop a running drop build. */
+  readonly capabilities = {
+    pinCommit: true,
+    cancelQueued: true,
+    cancelRunning: false,
+    logStream: "stream",
+    compose: false,
+  } as const
 
   readonly client: DokployClient
   private readonly options: DokployOptions
@@ -165,6 +166,30 @@ export class DokployProvider implements ProviderAdapter {
     this.domain = { https: true, certificateType: "letsencrypt", ...options.domain }
   }
 
+  private rowStatus(row: DeploymentRow): DeployStatus {
+    const id = row.deploymentId
+    switch (row.status) {
+      case "done":
+        return { state: "ready", id }
+      case "error":
+        return { state: "failed", id, ...(row.errorMessage ? { error: row.errorMessage } : {}) }
+      case "cancelled":
+        // Dokploy cancels every running row when it boots, so the build died with a restart.
+        return { state: "lost", id, error: "dokploy restarted during the build" }
+      default: {
+        const runningMs = Date.now() - time(row.createdAt)
+        const stuckMs = this.options.stuckBuildMs ?? 60 * 60_000
+        return runningMs > stuckMs
+          ? {
+              state: "building",
+              id,
+              error: `build running for ${Math.round(runningMs / 60_000)} min and cannot be cancelled`,
+            }
+          : { state: "building", id }
+      }
+    }
+  }
+
   async ensureApp(spec: AppSpec): Promise<AppRef> {
     const name = appName(spec, spec)
     if (spec.protect) throw new ProviderError("dokploy: basic auth (protect) is not supported yet")
@@ -172,7 +197,7 @@ export class DokployProvider implements ProviderAdapter {
     const writes = (id: string): Array<[string, unknown]> => [
       ["application.saveBuildType", buildTypeBody(id, spec.build, railpackVersion)],
       ["application.saveEnvironment", environmentBody(id, spec)],
-      ["application.update", updateBody(id, spec)],
+      ["application.update", updateBody(id, spec, { ...DEFAULT_HEALTH_CHECK, ...this.options.healthCheck })],
     ]
     writes("")
 
@@ -185,10 +210,17 @@ export class DokployProvider implements ProviderAdapter {
     return { instance: spec.instance, repoId: spec.repoId, pr: spec.pr, app: spec.app, id: app.applicationId, name }
   }
 
+  /**
+   * Refuses while the app has a job queued or running: the upload wipes and replaces the app's code directory, so it would
+   * change what a queued job builds or pull files from under a running one.
+   */
   async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
     if (source.archive.length > this.maxArchiveBytes)
       throw new ArchiveTooLargeError(source.archive.length, this.maxArchiveBytes)
-    const startedAt = Date.now()
+    if ((await this.queue()).some((j) => j.data?.applicationId === ref.id))
+      throw new ProviderError(`dokploy: ${ref.name} already has a build queued or running`)
+    const prior = (await this.rows(ref.id)).map((r) => r.deploymentId)
+    const submittedAt = Date.now()
     const timeoutMs = this.options.uploadTimeoutMs ?? 60_000
     try {
       await this.client.upload(ref.id, source.archive, this.maxArchiveBytes, AbortSignal.timeout(timeoutMs))
@@ -201,12 +233,7 @@ export class DokployProvider implements ProviderAdapter {
         )
       throw error
     }
-    // The job's enqueue time is on Dokploy's clock, the same one that stamps deployment rows.
-    const job = (await this.queue())
-      .filter((j) => j.data?.applicationId === ref.id)
-      .sort((a, b) => time(b.timestamp) - time(a.timestamp))[0]
-    const enqueuedAt = time(job?.timestamp)
-    return { app: ref, sha: source.sha, submittedAt: Number.isNaN(enqueuedAt) ? startedAt : enqueuedAt }
+    return { app: ref, sha: source.sha, submittedAt, cursor: JSON.stringify({ prior }) }
   }
 
   async status(ref: DeployRef): Promise<DeployStatus> {
@@ -219,6 +246,7 @@ export class DokployProvider implements ProviderAdapter {
     if (TERMINAL_STATES.has(before.state)) return
     if (before.state !== "queued") throw new ProviderError("dokploy cannot cancel a build that is already running")
     await this.client.post("application.cleanQueues", { applicationId: ref.app.id })
+    // cleanQueues reports nothing and only drops waiting jobs, so the job may have started in between.
     const after = (await this.inspect(ref)).status
     if (after.state !== "lost") throw new ProviderError("dokploy started the build before it could be cancelled")
     this.canceled.add(jobKey(ref))
@@ -234,15 +262,15 @@ export class DokployProvider implements ProviderAdapter {
       if (TERMINAL_STATES.has(seen.status.state)) return
       if (!(await this.wait(this.pollMs, signal))) return
     }
+    // Rows Dokploy fails before the build starts have no log file.
+    if (!row.logPath) return
     let yielded = 0
-    if (row.logPath) {
-      const socket = this.follow(ref, row.logPath, signal)
-      for await (const line of socket.lines) {
-        yielded += 1
-        yield line
-      }
-      if (signal.aborted || socket.complete()) return
+    const socket = this.follow(ref, row.logPath, signal)
+    for await (const line of socket.lines) {
+      yielded += 1
+      yield line
     }
+    if (signal.aborted || socket.complete()) return
     for await (const line of this.pollLogs(ref, row.deploymentId, yielded, signal)) yield line
   }
 
@@ -259,8 +287,8 @@ export class DokployProvider implements ProviderAdapter {
   async teardown(ref: AppRef): Promise<void> {
     const deadline = Date.now() + (this.options.teardownTimeoutMs ?? 30 * 60_000)
     for (;;) {
-      const rows = await goneIsEmpty(this.rows(ref.id))
       const queued = (await this.queue()).some((j) => j.data?.applicationId === ref.id)
+      const rows = await goneIsEmpty(this.rows(ref.id))
       if (!queued && !rows.some((r) => r.status === "running")) break
       if (Date.now() > deadline) throw new ProviderError(`dokploy: ${ref.name} still has a build in flight`)
       await sleep(this.pollMs)
@@ -279,14 +307,35 @@ export class DokployProvider implements ProviderAdapter {
     throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
   }
 
-  async snapshotContainers(ref: AppRef): Promise<string[]> {
+  async snapshotContainers(ref: AppRef): Promise<ContainerInfo[]> {
     const app = await this.client.get<DokployApp>("application.one", { applicationId: ref.id })
     if (!app.appName) throw new ProviderError(`dokploy returned ${ref.name} without its appName`)
-    const containers = await this.client.get<Array<{ containerId: string }>>("docker.getContainersByAppNameMatch", {
-      appName: app.appName,
-      serverId: this.options.serverId,
+    const containers = await this.client.get<Array<{ containerId: string; state?: string; status?: string }>>(
+      "docker.getContainersByAppNameMatch",
+      { appName: app.appName, serverId: this.options.serverId },
+    )
+    return containers.map((c) => {
+      const health = /\((healthy|unhealthy|health: starting)\)/.exec(c.status ?? "")?.[1]
+      return {
+        id: c.containerId,
+        running: c.state === "running",
+        ...(health ? { healthy: health === "healthy" } : {}),
+      }
     })
-    return containers.map((c) => c.containerId).sort()
+  }
+
+  /**
+   * Dokploy only offers server-wide prunes (`docker image prune --all`, `docker builder prune --all`), which also remove
+   * images of stopped production services, so this refuses unless the server is declared preview-only.
+   */
+  async pruneImages(): Promise<void> {
+    if (!this.options.dedicatedPreviewServer)
+      throw new ProviderError(
+        "dokploy: image prune is server-wide; set dedicatedPreviewServer only for a preview-only server",
+      )
+    const target = this.options.serverId ? { serverId: this.options.serverId } : {}
+    await this.client.post("settings.cleanUnusedImages", target)
+    await this.client.post("settings.cleanDockerBuilder", target)
   }
 
   private rows(applicationId: string): Promise<DeploymentRow[]> {
@@ -299,32 +348,32 @@ export class DokployProvider implements ProviderAdapter {
   }
 
   /**
-   * A row only appears when the job starts, so until then the job is read from the queue. Each upload is one job and
-   * one row, so a deploy is the oldest row (or job) after its enqueue time: the newest would be a later deploy's.
+   * A row only appears when the job starts, so until then the job is read from the queue. The queue is read first: a job
+   * leaves it only after its row exists, so a deploy is never missed between the two reads. The deploy's row is the
+   * oldest one that did not exist before its upload, which needs no clock shared with Dokploy.
    */
   private async inspect(ref: DeployRef): Promise<Inspection> {
-    const pick = (rows: DeploymentRow[]): DeploymentRow | undefined =>
-      ref.id
-        ? rows.find((r) => r.deploymentId === ref.id)
-        : rows
-            .filter((r) => time(r.createdAt) >= ref.submittedAt)
-            .sort((a, b) => time(a.createdAt) - time(b.createdAt))[0]
-    const row = pick(await this.rows(ref.app.id))
-    if (row) return { status: rowStatus(row), row }
+    const prior = priorIds(ref)
+    const queue = await this.queue()
+    const rows = await this.rows(ref.app.id)
+    const row = ref.id
+      ? rows.find((r) => r.deploymentId === ref.id)
+      : rows.filter((r) => !prior.has(r.deploymentId)).sort((a, b) => time(a.createdAt) - time(b.createdAt))[0]
+    if (row) return { status: this.rowStatus(row), row }
     if (ref.id) return { status: { state: "lost", id: ref.id, error: "dokploy no longer has this deployment" } }
 
-    const queue = await this.queue()
     const job = queue
-      .filter((j) => j.data?.applicationId === ref.app.id && time(j.timestamp) >= ref.submittedAt)
+      .filter((j) => j.data?.applicationId === ref.app.id)
       .sort((a, b) => time(a.timestamp) - time(b.timestamp))[0]
     if (job?.state === "active") return { status: { state: "building" } }
     if (job) {
-      const ahead = queue.filter((j) => j !== job && time(j.timestamp) < time(job.timestamp)).length
+      // Jobs of other servers sit in other partitions, and Dokploy hides jobs the key can't see: a lower bound.
+      const partition = job.data?.serverId ?? null
+      const ahead = queue.filter(
+        (j) => j !== job && (j.data?.serverId ?? null) === partition && time(j.timestamp) < time(job.timestamp),
+      ).length
       return { status: { state: "queued", ahead } }
     }
-    // The job may have started and finished between the two reads.
-    const late = pick(await this.rows(ref.app.id))
-    if (late) return { status: rowStatus(late), row: late }
     return { status: { state: "lost", error: "dokploy dropped the job, likely restarted" } }
   }
 
@@ -346,6 +395,7 @@ export class DokployProvider implements ProviderAdapter {
     const url = new URL("listen-deployment", this.client.base)
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
     url.searchParams.set("logPath", logPath)
+    if (this.options.serverId) url.searchParams.set("serverId", this.options.serverId)
     const WS = this.options.WebSocket ?? (globalThis.WebSocket as unknown as WebSocketWithHeaders)
     const socket = new WS(url, { headers: { "x-api-key": this.options.apiKey } })
     socket.binaryType = "arraybuffer"
@@ -512,3 +562,10 @@ export class DokployProvider implements ProviderAdapter {
 }
 
 const jobKey = (ref: DeployRef): string => `${ref.app.id}@${ref.submittedAt}`
+
+function priorIds(ref: DeployRef): Set<string> {
+  if (!ref.cursor) throw new ProviderError("dokploy: deploy ref has no cursor; persist the one deploy returned")
+  const parsed = JSON.parse(ref.cursor) as { prior?: unknown }
+  if (!Array.isArray(parsed.prior)) throw new ProviderError("dokploy: deploy ref cursor is not one this adapter wrote")
+  return new Set(parsed.prior.map(String))
+}

@@ -42,11 +42,17 @@ One container. Webhook receiver (HMAC) -> job queue (node:sqlite, keyed by PR, a
 ```ts
 export interface ProviderAdapter {
   name: string
-  capabilities: { pinCommit: boolean; cancel: boolean; logStream: "stream" | "poll"; compose: boolean }
+  capabilities: {
+    pinCommit: boolean
+    cancelQueued: boolean
+    cancelRunning: boolean
+    logStream: "stream" | "poll"
+    compose: boolean
+  }
   ensureApp(spec: AppSpec): Promise<AppRef> // create or update by name: build, env, build args, limits, domains
   deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> // returns once the provider accepted the job
   status(ref: DeployRef): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
-  cancel?(ref: DeployRef): Promise<void> // only when capabilities.cancel
+  cancel?(ref: DeployRef): Promise<void> // only when cancelQueued or cancelRunning
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
   list(owner: InstanceTag): Promise<AppRef[]> // every app this instance owns, for sweep and reconcile
   teardown(ref: AppRef): Promise<void> // only after a terminal status; verify gone
@@ -60,7 +66,7 @@ Dokploy v0.31.4:
 - ensureApp: `application.create` (with `serverId`), `saveBuildType`, `saveEnvironment` (env + build args), `update` (memory limit), `domain.create`. Dockerfile and static builds in M1; railpack/nixpacks only after the spike maps a monorepo build command.
 - deploy: fetch commit tarball, repack to zip, `application.dropDeployment`. Symlinks inside the repo dereferenced, ones pointing outside dropped and listed in the comment (Dokploy rejects symlink entries). Zips over 200 MB fail with a clear message (Dokploy buffers the whole upload).
 - status: `deployment.all`, newest by `createdAt` after submit time. A job waiting in Dokploy's in-memory queue leaves no trace, so Pullcast watches its own polling of Dokploy's health and version endpoints for downtime during the wait (the API exposes no start time), and sets a ceiling of 2 x last build time x jobs ahead (min 30 min); either marks `lost` and the same SHA is resubmitted once. A different SHA is never submitted over a possibly queued job (the upload overwrites its code).
-- cancel: unsupported (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host). `capabilities.cancel = false`.
+- cancel: queued jobs only, via `application.cleanQueues`, then re-read the queue to confirm the job is gone. Running builds can't be stopped (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host). `cancelQueued = true`, `cancelRunning = false`.
 - streamLogs: WebSocket `/listen-deployment?logPath=` with `x-api-key`, fallback `deployment.readLogs`. Only once a deployment row exists; before that the log page shows queue position.
 - list: `project.one` on the instance's project.
 - teardown: wait for terminal status, `application.delete`, then `application.one` must 404. Never delete under a running build.

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises"
 import {
   ArchiveRejectedError,
   ArchiveTooLargeError,
@@ -20,7 +21,11 @@ export interface DokployClientOptions {
   url: string
   apiKey: string
   fetch?: typeof fetch
+  /** Retries after a 429, waiting what `Retry-After` asks (capped at 30 s), before giving up with `RateLimitedError`. */
+  rateLimitRetries?: number
 }
+
+const MAX_RETRY_WAIT_MS = 30_000
 
 type Query = Record<string, string | number | undefined>
 
@@ -37,11 +42,13 @@ export class DokployClient {
   readonly base: URL
   private readonly apiKey: string
   private readonly fetch: typeof fetch
+  private readonly rateLimitRetries: number
 
   constructor(options: DokployClientOptions) {
     this.base = new URL(options.url.endsWith("/") ? options.url : `${options.url}/`)
     this.apiKey = options.apiKey
     this.fetch = options.fetch ?? globalThis.fetch
+    this.rateLimitRetries = options.rateLimitRetries ?? 3
   }
 
   get<T>(procedure: string, query: Query = {}): Promise<T> {
@@ -63,10 +70,14 @@ export class DokployClient {
     const form = new FormData()
     form.set("applicationId", applicationId)
     form.set("zip", new Blob([archive as Uint8Array<ArrayBuffer>], { type: "application/zip" }), "source.zip")
+    // Dokploy answers 411 to a chunked multipart body, so the form is encoded up front and sent with its length.
+    const encoded = new Response(form)
+    const body = new Uint8Array(await encoded.arrayBuffer())
     try {
       await this.send("application.dropDeployment", new URL("api/application.dropDeployment", this.base), {
         method: "POST",
-        body: form,
+        headers: { "content-type": encoded.headers.get("content-type")! },
+        body,
         ...(signal ? { signal } : {}),
       })
     } catch (error) {
@@ -77,6 +88,18 @@ export class DokployClient {
   }
 
   private async send<T>(procedure: string, url: URL, init: RequestInit): Promise<T> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.sendOnce<T>(procedure, url, init)
+      } catch (error) {
+        if (!(error instanceof RateLimitedError) || attempt >= this.rateLimitRetries) throw error
+        const wait = Math.min(error.retryAfterMs ?? 1000, MAX_RETRY_WAIT_MS)
+        await sleep(wait, undefined, init.signal ? { signal: init.signal } : {})
+      }
+    }
+  }
+
+  private async sendOnce<T>(procedure: string, url: URL, init: RequestInit): Promise<T> {
     let res: Response
     try {
       res = await this.fetch(url, {
