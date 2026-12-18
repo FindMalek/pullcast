@@ -1,11 +1,16 @@
 import { parentPort } from "node:worker_threads"
-import { ConfigError, encode, evaluateConfigSync, type WorkerReply } from "./evaluate.ts"
+import { ConfigError, encode, evaluateConfigSync, LIMITS, type WorkerReply } from "./walk.ts"
+
+// stripTypeScriptTypes is still experimental and warns on first use
+process.removeAllListeners("warning")
 
 parentPort?.on("message", (source: string) => {
   let reply: WorkerReply
   let recycle = false
   try {
-    reply = { value: encode(evaluateConfigSync(source)) }
+    const value = encode(evaluateConfigSync(source))
+    if (JSON.stringify(value).length > LIMITS.wireChars) throw new ConfigError("config is too large", "", 1)
+    reply = { value }
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error
     reply = { error: { reason: error.reason, path: error.path, line: error.line } }

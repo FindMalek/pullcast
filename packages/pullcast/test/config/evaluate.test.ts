@@ -68,7 +68,7 @@ const hostile: Record<string, string> = {
   "deep nesting": `export default ${"[".repeat(40)}${"]".repeat(40)}`,
   "huge array": `export default [${Array(1001).fill(0).join(",")}]`,
   "oversized source": `export default "${"a".repeat(300 * 1024)}"`,
-  "deep brackets": `export default ${"[".repeat(65)}`,
+  "deep brackets": `export default ${"[".repeat(100_000)}${"]".repeat(100_000)}`,
   "infinite number": `export default { port: 1e999 }`,
   "negative infinite number": `export default { port: -1e999 }`,
   "renamed unknown export": `import { exec as qr } from "pullcast/plugins"\nexport default { plugins: [qr()] }`,
@@ -114,6 +114,36 @@ test("charges every use of a const, so aliasing cannot grow past the limits", as
   const chain = ["const c0 = []"]
   for (let i = 1; i < 9000; i++) chain.push(`const c${i} = [c${i - 1}]`)
   await assert.rejects(evaluateConfig(`${chain.join("\n")}\nexport default c8999`), /nested too deeply/)
+})
+
+test("charges string length at every use of a const", async () => {
+  const uses = Array(5)
+    .fill(`[${Array(1000).fill("s").join(",")}]`)
+    .join(",")
+  await assert.rejects(evaluateConfig(`const s = "${"x".repeat(200_000)}"\nexport default [${uses}]`), /too large/)
+})
+
+test("brackets inside strings are plain data", async () => {
+  const notes = Array.from({ length: 70 }, (_, i) => `"step ${i} (optional"`).join(", ")
+  const config = (await evaluateConfig(`export default { notes: [${notes}] }`)) as Obj
+  assert.equal((config.notes as string[]).length, 70)
+})
+
+test("long paths in errors are cut short", async () => {
+  await assert.rejects(evaluateConfig(`export default { ${"k".repeat(2000)}: process.env }`), (error: ConfigError) => {
+    assert.ok(error.path.length < 510)
+    return true
+  })
+})
+
+test("the timeout starts when a worker picks the config up", async () => {
+  const slow = `export default () => /${"(?:(?<a>x)|(?<a>y))".repeat(13_000)}/`
+  const results = await Promise.allSettled([
+    evaluateConfig(slow, { timeoutMs: 400 }),
+    evaluateConfig(slow, { timeoutMs: 400 }),
+    evaluateConfig(`export default { a: 1 }`, { timeoutMs: 400 }),
+  ])
+  assert.equal(results[2].status, "fulfilled")
 })
 
 test("a reused const is copied, not shared", async () => {
