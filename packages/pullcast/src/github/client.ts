@@ -167,7 +167,7 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
 
   function installationToken(installationId: number): Promise<string> {
     const cached = tokens.get(installationId)
-    if (cached && now() < cached.expiresAt - TOKEN_REFRESH_MARGIN_MS) return Promise.resolve(cached.token)
+    if (cached && now() + skewMs < cached.expiresAt - TOKEN_REFRESH_MARGIN_MS) return Promise.resolve(cached.token)
     let inflight = pending.get(installationId)
     if (!inflight) {
       inflight = fetchToken(installationId).finally(() => pending.delete(installationId))

@@ -1,5 +1,5 @@
 import type { GitHubClient } from "./client.ts"
-import { escapeMarkdown, linkOrNull, type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
+import { codeBlock, linkOrNull, type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
 
 type CheckConclusion = "success" | "failure" | "neutral" | "cancelled"
 
@@ -51,7 +51,7 @@ export async function upsertCheckRun(client: GitHubClient, input: CheckRunInput)
     `**${state.title}**`,
     previewUrl ? `Preview: <${previewUrl}>` : null,
     logUrl ? `Logs: <${logUrl}>` : null,
-    input.detail ? escapeMarkdown(input.detail) : null,
+    input.detail ? codeBlock(input.detail) : null,
   ]
     .filter((line) => line !== null)
     .join("\n\n")

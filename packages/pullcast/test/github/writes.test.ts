@@ -189,15 +189,15 @@ test("untrusted detail and urls cannot inject markdown, and descriptions keep su
     app: "web",
     status: "failed",
     checkRunId: 1,
-    detail: "@team [x](https://evil.example) <img src=x>",
+    detail: "@team fixes #1 mailto:a@b.co $x$\r\n===\n```\n</pre>\u202e\u0007",
     previewUrl: "javascript:alert(1)",
-    logUrl: "https://pullcast.example.com/logs/1?t=a>b",
+    logUrl: "https://user:pw@pullcast.example.com/logs/1?t=a>b",
   })
   const { output, details_url } = apiCalls().at(-1)!.body as { output: { summary: string }; details_url: string }
   assert.equal(
     output.summary,
     "**Failed**\n\nLogs: <https://pullcast.example.com/logs/1?t=a%3Eb>\n\n" +
-      "\\@team \\[x\\]\\(https\\://evil\\.example\\) \\<img src=x\\>",
+      "````text\n@team fixes #1 mailto:a@b.co $x$\n===\n```\n</pre>\n````",
   )
   assert.equal(details_url, "https://pullcast.example.com/logs/1?t=a%3Eb")
 

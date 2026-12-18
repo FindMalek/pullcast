@@ -30,15 +30,23 @@ export function environmentName(app: string): string {
   return `Preview / ${app}`
 }
 
-/** Backslash-escapes markdown punctuation so untrusted text renders as text, with no links, html or mentions. */
-export function escapeMarkdown(text: string): string {
-  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~@&:]/g, "\\$&")
+/**
+ * Untrusted text as a fenced code block, the only markdown context where GitHub renders no mentions, issue links,
+ * autolinks, headings or math. The fence outgrows any backtick run inside; control and bidi characters are dropped.
+ */
+export function codeBlock(text: string): string {
+  const clean = text.replace(/\r\n?/g, "\n").replace(/[^\P{Cc}\n\t]|\p{Cf}/gu, "")
+  const longest = Math.max(0, ...Array.from(clean.matchAll(/`+/g), (match) => match[0].length))
+  const fence = "`".repeat(Math.max(3, longest + 1))
+  return `${fence}text\n${clean}\n${fence}`
 }
 
-/** The URL normalised (so `<` `>` and spaces are percent-encoded) when it is http(s), else null. */
+/** The URL normalised (credentials removed; `<` `>` and spaces percent-encoded) when it is http(s), else null. */
 export function linkOrNull(value: string | undefined): string | null {
   if (!value || !URL.canParse(value)) return null
   const url = new URL(value)
+  url.username = ""
+  url.password = ""
   return url.protocol === "https:" || url.protocol === "http:" ? url.href : null
 }
 

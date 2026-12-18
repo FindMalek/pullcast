@@ -119,9 +119,9 @@ test("a 401 drops the cached installation token and retries once with a fresh on
   assert.equal(revoked.apiCalls().length, 2)
 })
 
-test("a jwt rejected for clock skew is re-signed on GitHub's clock once", async () => {
+test("a jwt rejected for clock skew is re-signed on GitHub's clock, which then judges token expiry", async () => {
   const serverNow = T0 - 5 * 60 * 1000
-  const { app, calls } = fakeGitHub([], {
+  const { app, calls, clock } = fakeGitHub([], {
     token: (call) => {
       const iat = JSON.parse(Buffer.from(call.authorization.split(".")[1]!, "base64url").toString()).iat
       return iat * 1000 > serverNow
@@ -133,7 +133,11 @@ test("a jwt rejected for clock skew is re-signed on GitHub's clock once", async 
         : undefined
     },
   })
-  assert.match(await app.installationToken(7), /^tok-/)
+  const token = await app.installationToken(7)
+  assert.equal(calls.length, 2)
+
+  clock.now += 58 * 60 * 1000
+  assert.equal(await app.installationToken(7), token, "expiry is judged on GitHub's clock, 53 min in")
   assert.equal(calls.length, 2)
 })
 
