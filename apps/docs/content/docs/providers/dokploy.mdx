@@ -1,0 +1,43 @@
+---
+title: Dokploy
+description: The first provider, targeting Dokploy v0.31.4.
+---
+
+<Callout title="Ships in M1">The Dokploy adapter is the first one built, against Dokploy v0.31.4.</Callout>
+
+## Connection
+
+On the Pullcast admin page, add a connection with:
+
+- the Dokploy URL and an API key
+- an optional `serverId`, to build and run previews on a remote server
+- the wildcard domain for preview hosts, for example `preview.example.com`
+- which installations or repos may use it
+
+Each Pullcast instance gets its own Dokploy project. Everything it creates lives there.
+
+<Callout title="Recommended">
+  Add a Dokploy remote server for previews and set its `serverId`. Previews then don't share CPU, memory, network or
+  the build queue with production.
+</Callout>
+
+## How it deploys
+
+- **Create**: `application.create`, then build type, environment and build args, memory limit, and a domain.
+- **Deploy**: Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
+- **Status**: the newest deployment after submit time. A job waiting in Dokploy's queue leaves no trace, so Pullcast watches Dokploy's health during the wait and gives up after twice the last build time per job ahead (at least 30 minutes), then resubmits the same commit once.
+- **Logs**: streamed from Dokploy's deployment log WebSocket, with a polling fallback.
+- **Teardown**: waits for a terminal status, deletes the application, then checks it is gone.
+
+## Limits
+
+- **No cancel.** Dokploy's cancel is cloud-only and `killBuild` kills every build on the host, so a running build always finishes.
+- **One queue per server.** Dokploy builds one job at a time per server (with `buildsConcurrency: 1`), shared with production. Pullcast submits one build per server at a time and keeps its own queue, which is where "newest commit wins" happens.
+- **Symlinks.** Dokploy rejects symlink entries in the zip. Links inside the repo are dereferenced; links pointing outside are dropped and listed in the comment.
+- **Size.** Zips over 200 MB fail with a clear message, because Dokploy buffers the whole upload.
+- **Builds.** Dockerfile and static builds. Railpack and nixpacks wait for the spike to map a monorepo build command.
+- **Duplicate hosts.** Dokploy doesn't check for them and Traefik would split traffic, so Pullcast refuses a host already in use.
+
+## Why not Dokploy's own previews
+
+Dokploy's built-in previews use its GitHub App, post their own comment, cover one app per repo and have no API to create them. Git-source apps can't pin a commit and log the clone URL with its token. Pullcast uses neither.

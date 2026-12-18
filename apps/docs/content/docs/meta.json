@@ -1,0 +1,24 @@
+{
+  "pages": [
+    "---Start---",
+    "index",
+    "quickstart",
+    "how-it-works",
+    "---Configuration---",
+    "configuration",
+    "apps",
+    "env-and-secrets",
+    "hooks",
+    "fields",
+    "---Providers---",
+    "providers",
+    "---Plugins---",
+    "plugins",
+    "---Self-hosting---",
+    "self-hosting",
+    "security",
+    "---Project---",
+    "roadmap",
+    "contributing"
+  ]
+}

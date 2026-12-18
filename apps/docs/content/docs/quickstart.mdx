@@ -1,0 +1,101 @@
+---
+title: Quickstart
+description: From an empty server to the first preview on a pull request.
+---
+
+<Callout type="warn" title="Not released yet">
+  The server ships in M1. `init` exists from M2 in a local build of the repo, and `npx pullcast init` works from the
+  first npm release in M3. Until then, follow along to see what setup will look like, or watch the
+  [roadmap](/docs/roadmap).
+</Callout>
+
+You need:
+
+- a Dokploy server (v0.31.4 or newer) with an API key, ideally a separate remote server for previews
+- a wildcard DNS record such as `*.preview.example.com` pointing at it, with a wildcard certificate
+- a GitHub account that can create GitHub Apps on the user or org that owns the repos
+
+<Steps>
+<Step>
+
+## Run the Pullcast server
+
+Deploy the image with a volume for its SQLite database:
+
+```bash
+docker run -d --name pullcast \
+  -p 3000:3000 \
+  -v pullcast-data:/data \
+  -e PULLCAST_DATA_DIR=/data \
+  -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
+  ghcr.io/findmalek/pullcast
+```
+
+Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
+
+</Step>
+<Step>
+
+## Claim it and create the GitHub App
+
+The first boot prints a one-time setup token to the container log (`docker logs pullcast`). Open `https://pullcast.example.com/setup?token=<token>`. It posts a GitHub App manifest, so one click on GitHub creates the App with the right permissions and webhook. After that the admin page needs GitHub sign-in as the App owner. See [GitHub App](/docs/self-hosting/github-app).
+
+</Step>
+<Step>
+
+## Add a provider connection
+
+In the admin page, add a connection: a name (say `the-keep`), the Dokploy URL, an API key, an optional `serverId`, the wildcard domain, and which installations or repos may use it.
+
+</Step>
+<Step>
+
+## Install the App on a repo
+
+Install the App from its GitHub page on the repos you want previews for. A repo with no `pullcast.config.ts` gets nothing, so installing on all repos is safe.
+
+</Step>
+<Step>
+
+## Write the config
+
+In the repo root:
+
+```bash
+npx pullcast init
+```
+
+`init` (M2 from a local build, `npx` from the M3 release) detects the apps in your pnpm or turborepo workspace, writes them explicitly into `pullcast.config.ts`, sets a `health` path per app and calls the server's `/api/doctor` to check the connection, DNS and certificate. You can also write the file by hand:
+
+```ts title="pullcast.config.ts"
+import { definePreview } from "pullcast"
+
+export default definePreview({
+  provider: "the-keep",
+  apps: {
+    web: {
+      build: { dockerfile: "apps/web/Dockerfile" },
+      port: 3000,
+      health: "/",
+    },
+  },
+})
+```
+
+</Step>
+<Step>
+
+## Open a pull request
+
+Commit the config on a branch and open a PR. The config is read from the PR head, so this first PR previews itself. Within a few seconds the comment shows every app `Queued`, then `Building`, then `Ready` with the URL `web-<repo>-pr<n>.preview.example.com`.
+
+Close the PR and everything is deleted.
+
+</Step>
+</Steps>
+
+## Next
+
+- Add more apps, `dependsOn` and env: [Apps](/docs/apps)
+- Keep secrets out of the repo: [Env and secrets](/docs/env-and-secrets)
+- Seed a login after deploy: [Hooks](/docs/hooks) and [Fields](/docs/fields)
