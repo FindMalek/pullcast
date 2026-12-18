@@ -177,6 +177,13 @@ importers:
         version: 7.0.2
 
   packages/pullcast:
+    dependencies:
+      '@hono/node-server':
+        specifier: 2.1.12
+        version: 2.1.12(hono@5.0.3)
+      hono:
+        specifier: 5.0.3
+        version: 5.0.3
     devDependencies:
       '@types/node':
         specifier: ^26
@@ -255,6 +262,12 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
+
+  '@hono/node-server@2.1.12':
+    resolution: {integrity: sha512-OgjlUO5pFUPNRYfymDdtefyUZyzD8cEf5PspbyL/zypoJpQnJVpkllrVA52JUhIM4te4f7atommq9hqij4MqHQ==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      hono: ^4 || ^5.0.0-0
 
   '@turbo/darwin-64@2.11.14':
     resolution: {integrity: sha512-ti7YYdhZf2RemBVwDAl1fp3GfpnmSX/mT6tfMzAroFhg6r/b4fB+bTUGLCH8sHDe4Bg2uy91mM4ASsrc84NDRg==}
@@ -409,6 +422,10 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  hono@5.0.3:
+    resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
+    engines: {node: '>=22.12.0'}
+
   turbo@2.11.14:
     resolution: {integrity: sha512-Gbr1JioMrSQDTDOsDiyTslb5SHtmsoG51U9N10umeX/in6wvQL0Ph978WyMR1e4nc6L9j/xPFLdq/wMJRuEHbw==}
     hasBin: true
@@ -465,6 +482,10 @@ snapshots:
 
   '@biomejs/cli-win32-x64@2.6.11':
     optional: true
+
+  '@hono/node-server@2.1.12(hono@5.0.3)':
+    dependencies:
+      hono: 5.0.3
 
   '@turbo/darwin-64@2.11.14':
     optional: true
@@ -547,6 +568,8 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
+
+  hono@5.0.3: {}
 
   turbo@2.11.14:
     optionalDependencies:
