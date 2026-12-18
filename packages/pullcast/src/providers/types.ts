@@ -23,6 +23,10 @@ export interface AppSpec extends InstanceTag, AppKey {
   host: string
   env: Record<string, EnvVar>
   memoryMb: number
+  /** Path the orchestrator probes before reporting Ready; adapters only route it. */
+  health?: string
+  /** Basic auth in front of the preview host; the probe sends the same credentials. */
+  protect?: { username: string; password: string }
 }
 
 export interface AppRef extends InstanceTag, AppKey {
@@ -48,13 +52,22 @@ export interface DeployRef {
 
 export type DeployState = "pending" | "queued" | "building" | "ready" | "failed" | "canceled" | "lost"
 
+/** `ready` means the provider finished the build, not that the app is healthy: the orchestrator gates Ready on its probe. */
 export interface DeployStatus {
   state: DeployState
   id?: string
+  /** The commit the provider built, when it can tell; differs from the submitted sha if a later upload overwrote a queued job. */
+  sha?: string
   error?: string
 }
 
+/** States the orchestrator stops polling at. */
 export const TERMINAL_STATES: ReadonlySet<DeployState> = new Set(["ready", "failed", "canceled", "lost"])
+
+/** A `lost` job may still sit in the provider's queue, so it does not make teardown safe. */
+export function canTeardown(state: DeployState): boolean {
+  return state === "ready" || state === "failed" || state === "canceled"
+}
 
 export interface ProviderCapabilities {
   pinCommit: boolean
@@ -72,17 +85,41 @@ export interface ProviderAdapter {
   cancel?(ref: DeployRef): Promise<void>
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
   list(owner: InstanceTag): Promise<AppRef[]>
+  /** Waits until no build of the app is running, deletes it, verifies it is gone. A gone app is not an error. */
   teardown(ref: AppRef): Promise<void>
+  /** Ids of the app's running containers; the orchestrator snapshots them before deploy and probes only once they change. */
+  snapshotContainers?(ref: AppRef): Promise<string[]>
 }
 
-/** `pc-<instance>-<repoId>-pr<n>-<app>`: stable across retries, unique per server, repo, PR and app. */
+export const MAX_APP_NAME_LENGTH = 63
+
+const INSTANCE = /^[a-z0-9]{6}$/
+const APP_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
+const NAME = /^pc-([a-z0-9]{6})-([1-9]\d{0,15})-pr([1-9]\d{0,15})-([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)$/
+
+const isId = (n: number): boolean => Number.isSafeInteger(n) && n > 0
+
+/**
+ * `pc-<instance>-<repoId>-pr<n>-<app>`: stable across retries, unique per server, repo, PR and app.
+ * Throws on anything `parseAppName` would not read back, so every app created can be found by `list`.
+ */
 export function appName(tag: InstanceTag, key: AppKey): string {
-  return `pc-${tag.instance}-${key.repoId}-pr${key.pr}-${key.app}`
+  if (!INSTANCE.test(tag.instance))
+    throw new Error(`instance must be 6 chars of [a-z0-9], got ${JSON.stringify(tag.instance)}`)
+  if (!isId(key.repoId)) throw new Error(`repoId must be a positive safe integer, got ${key.repoId}`)
+  if (!isId(key.pr)) throw new Error(`pr must be a positive safe integer, got ${key.pr}`)
+  if (!APP_SLUG.test(key.app)) throw new Error(`app must be a lowercase [a-z0-9-] slug, got ${JSON.stringify(key.app)}`)
+  const name = `pc-${tag.instance}-${key.repoId}-pr${key.pr}-${key.app}`
+  if (name.length > MAX_APP_NAME_LENGTH) throw new Error(`app name ${name} is longer than ${MAX_APP_NAME_LENGTH} chars`)
+  return name
 }
 
+/** Reads a name written by `appName`; anything else, including aliases with leading zeros, is foreign. */
 export function parseAppName(name: string): (InstanceTag & AppKey) | null {
-  const match = /^pc-([a-z0-9]{6})-(\d+)-pr(\d+)-([a-z0-9][a-z0-9-]*)$/.exec(name)
+  if (name.length > MAX_APP_NAME_LENGTH) return null
+  const match = NAME.exec(name)
   if (!match) return null
   const [, instance, repoId, pr, app] = match
-  return { instance: instance!, repoId: Number(repoId), pr: Number(pr), app: app! }
+  const parsed = { instance: instance!, repoId: Number(repoId), pr: Number(pr), app: app! }
+  return isId(parsed.repoId) && isId(parsed.pr) ? parsed : null
 }

@@ -1,62 +1,232 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { type AppSpec, type ProviderAdapter, TERMINAL_STATES } from "../../src/providers/types.ts"
+import { setTimeout as sleep } from "node:timers/promises"
+import { HostConflictError } from "../../src/providers/errors.ts"
+import {
+  type AppKey,
+  type AppRef,
+  type AppSpec,
+  MAX_APP_NAME_LENGTH,
+  type ProviderAdapter,
+} from "../../src/providers/types.ts"
 
 export interface ContractHarness {
   adapter: ProviderAdapter
+  /** A new adapter over the same provider, as after a server crash and restart. */
+  restart(): Promise<ProviderAdapter>
+  /** The next app create succeeds on the provider but its response never reaches the adapter. */
+  loseNextCreateResponse(): void
   /** Waits until the provider has finished every submitted build (polls a real provider, drains a fake). */
   settle(): Promise<void>
   /** A zip that builds into an app answering on `spec.port`. */
   archive: Uint8Array
+  /** A zip whose build fails. */
+  failingArchive: Uint8Array
+  /** A spec with a host derived from its key, so specs for different keys never collide. */
   spec(overrides?: Partial<AppSpec>): AppSpec
+  /** The app's settings as the provider stores them. */
+  describe(ref: AppRef): Promise<{ port: number; host: string }>
+  /** Every app name the provider holds in the instance's scope, Pullcast's or not. */
+  names(): Promise<string[]>
+}
+
+const sha = (c: string): string => c.repeat(40)
+
+async function within<T>(ms: number, work: Promise<T>, what: string): Promise<T> {
+  const timeout = new AbortController()
+  try {
+    return await Promise.race([
+      work,
+      sleep(ms, undefined, { signal: timeout.signal }).then(() => {
+        throw new Error(`${what} did not finish in ${ms} ms`)
+      }),
+    ])
+  } finally {
+    timeout.abort()
+  }
+}
+
+async function drainLogs(logs: AsyncIterable<string>): Promise<string[]> {
+  const lines: string[] = []
+  for await (const line of logs) lines.push(line)
+  return lines
 }
 
 /** The behaviour every adapter must have. Run it against a fake in CI and against real providers on dispatch. */
-export function providerContract(name: string, make: () => Promise<ContractHarness>): void {
-  test(`${name}: ensureApp is idempotent by name`, async () => {
+export function providerContract(name: string, make: () => Promise<ContractHarness>, timeoutMs = 2000): void {
+  /** Runs `body`, then settles builds and tears down every app it created, even when an assertion failed. */
+  const contract = (title: string, body: (h: ContractHarness, track: (ref: AppRef) => AppRef) => Promise<void>) =>
+    test(`${name}: ${title}`, async () => {
+      const h = await make()
+      const created: AppRef[] = []
+      try {
+        await body(h, (ref) => {
+          created.push(ref)
+          return ref
+        })
+      } finally {
+        await h.settle()
+        const adapter = await h.restart()
+        for (const spec of [h.spec(), h.spec({ instance: "zzzzzz" })]) {
+          for (const ref of await adapter.list(spec)) created.push(ref)
+        }
+        for (const ref of created) await adapter.teardown(ref).catch(() => {})
+      }
+    })
+
+  test(`${name}: cancel is offered exactly when the capability says so`, async () => {
     const h = await make()
-    const first = await h.adapter.ensureApp(h.spec())
+    assert.equal(typeof h.adapter.cancel === "function", h.adapter.capabilities.cancel)
+  })
+
+  contract("ensureApp is idempotent by name and applies spec updates", async (h, track) => {
+    const first = track(await h.adapter.ensureApp(h.spec()))
     const again = await h.adapter.ensureApp(h.spec({ port: 4000 }))
     assert.equal(again.id, first.id)
+    assert.equal((await h.describe(first)).port, 4000)
     assert.equal((await h.adapter.list(h.spec())).filter((r) => r.name === first.name).length, 1)
-    await h.adapter.teardown(first)
   })
 
-  test(`${name}: a retry after a lost create response finds the app instead of duplicating it`, async () => {
-    const h = await make()
-    const created = await h.adapter.ensureApp(h.spec())
-    // the caller crashed before persisting `created`; the retry only knows the spec
-    const retried = await h.adapter.ensureApp(h.spec())
+  contract("ensureApp after a restart finds the app instead of duplicating it", async (h, track) => {
+    const created = track(await h.adapter.ensureApp(h.spec()))
+    const fresh = await h.restart()
+    const retried = await fresh.ensureApp(h.spec())
     assert.equal(retried.id, created.id)
-    await h.adapter.teardown(retried)
+    assert.equal((await fresh.list(h.spec())).filter((r) => r.name === created.name).length, 1)
   })
 
-  test(`${name}: deploy reaches a terminal state for the submitted sha`, async () => {
-    const h = await make()
-    const app = await h.adapter.ensureApp(h.spec())
-    const deploy = await h.adapter.deploy(app, { sha: "a".repeat(40), archive: h.archive })
-    await h.settle()
-    const status = await h.adapter.status(deploy)
-    assert.ok(TERMINAL_STATES.has(status.state), `state ${status.state} is not terminal`)
-    assert.equal(status.state, "ready")
-    await h.adapter.teardown(app)
+  contract("a crash between create and persist leaves one app that the retry finds", async (h, track) => {
+    h.loseNextCreateResponse()
+    await assert.rejects(h.adapter.ensureApp(h.spec()))
+    const fresh = await h.restart()
+    const retried = track(await fresh.ensureApp(h.spec()))
+    assert.deepEqual(
+      (await fresh.list(h.spec())).filter((r) => r.name === retried.name).map((r) => r.id),
+      [retried.id],
+    )
   })
 
-  test(`${name}: list only returns apps of the asking instance`, async () => {
-    const h = await make()
-    const mine = await h.adapter.ensureApp(h.spec())
-    const theirs = await h.adapter.ensureApp(h.spec({ instance: "zzzzzz" }))
+  contract("every name ensureApp writes is listed, and invalid keys write nothing", async (h, track) => {
+    const prefix = `pc-${h.spec().instance}-`
+    const longest = MAX_APP_NAME_LENGTH - `${prefix}${Number.MAX_SAFE_INTEGER}-pr1-`.length
+    const valid: Partial<AppKey>[] = [
+      { app: "a" },
+      { app: "web-admin-2" },
+      { app: "pr9-web" },
+      { repoId: Number.MAX_SAFE_INTEGER, pr: 1, app: "x".repeat(longest) },
+    ]
+    for (const key of valid) track(await h.adapter.ensureApp(h.spec(key)))
+    const invalid: Partial<AppSpec>[] = [
+      { app: "Web" },
+      { app: "web_admin" },
+      { app: "web.admin" },
+      { app: "" },
+      { app: "-x" },
+      { app: "x-" },
+      { repoId: Number.MAX_SAFE_INTEGER, pr: 1, app: "x".repeat(longest + 1) },
+      { repoId: 2 ** 53 + 2 },
+      { pr: 0 },
+      { pr: -1 },
+      { pr: 1.5 },
+      { pr: Number.NaN },
+      { instance: "abc" },
+      { instance: "ABC123" },
+    ]
+    for (const spec of invalid) {
+      await assert.rejects(h.adapter.ensureApp(h.spec(spec)), Error, JSON.stringify(spec))
+    }
+    const listed = new Set((await h.adapter.list(h.spec())).map((r) => r.name))
+    const ours = (await h.names()).filter((n) => n.startsWith("pc-"))
+    assert.equal(ours.length, valid.length)
+    for (const n of ours) assert.ok(listed.has(n), `${n} was written but list does not return it`)
+  })
+
+  contract("ensureApp refuses a host another app already uses", async (h, track) => {
+    track(await h.adapter.ensureApp(h.spec({ app: "web", host: "taken.preview.test" })))
+    await assert.rejects(h.adapter.ensureApp(h.spec({ app: "api", host: "taken.preview.test" })), HostConflictError)
+    assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.app === "api"))
+  })
+
+  contract("list only returns apps of the asking instance", async (h, track) => {
+    const mine = track(await h.adapter.ensureApp(h.spec()))
+    const theirs = track(await h.adapter.ensureApp(h.spec({ instance: "zzzzzz" })))
     const listed = await h.adapter.list(h.spec())
     assert.ok(listed.some((r) => r.id === mine.id))
     assert.ok(!listed.some((r) => r.id === theirs.id))
-    await h.adapter.teardown(mine)
-    await h.adapter.teardown(theirs)
   })
 
-  test(`${name}: teardown removes the app from list`, async () => {
-    const h = await make()
-    const app = await h.adapter.ensureApp(h.spec())
+  contract("deploy builds the submitted sha to ready", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("a"), archive: h.archive })
+    assert.equal(deploy.sha, sha("a"))
+    await h.settle()
+    const status = await h.adapter.status(deploy)
+    assert.equal(status.state, "ready")
+    if (status.sha !== undefined) assert.equal(status.sha, sha("a"))
+  })
+
+  contract("a failing build reaches failed", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("b"), archive: h.failingArchive })
+    await h.settle()
+    assert.equal((await h.adapter.status(deploy)).state, "failed")
+  })
+
+  contract("status of a second deploy is its own, not the first's", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const first = await h.adapter.deploy(app, { sha: sha("c"), archive: h.failingArchive })
+    await h.settle()
+    const second = await h.adapter.deploy(app, { sha: sha("d"), archive: h.archive })
+    await h.settle()
+    assert.equal((await h.adapter.status(first)).state, "failed")
+    assert.equal((await h.adapter.status(second)).state, "ready")
+  })
+
+  contract("streamLogs yields the build log and ends with the build", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("e"), archive: h.archive })
+    await h.settle()
+    const lines = await within(
+      timeoutMs,
+      drainLogs(h.adapter.streamLogs(deploy, new AbortController().signal)),
+      "streamLogs",
+    )
+    assert.ok(lines.length > 0)
+  })
+
+  contract("streamLogs stops when aborted mid-build", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("f"), archive: h.archive })
+    const abort = new AbortController()
+    const following = drainLogs(h.adapter.streamLogs(deploy, abort.signal))
+    await sleep(20)
+    abort.abort()
+    await within(timeoutMs, following, "aborted streamLogs")
+  })
+
+  contract("teardown during a running build waits for it to finish, then deletes", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    await h.adapter.deploy(app, { sha: sha("g"), archive: h.archive })
+    let done = false
+    const teardown = h.adapter.teardown(app).then(() => {
+      done = true
+    })
+    await sleep(20)
+    assert.equal(done, false, "teardown returned while the build was running")
+    assert.ok(
+      (await h.adapter.list(h.spec())).some((r) => r.id === app.id),
+      "app deleted under a running build",
+    )
+    await h.settle()
+    await within(timeoutMs, teardown, "teardown")
+    assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
+  })
+
+  contract("teardown removes the app and is a no-op once it is gone", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
     await h.adapter.teardown(app)
     assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
+    await h.adapter.teardown(app)
+    await (await h.restart()).teardown(app)
   })
 }

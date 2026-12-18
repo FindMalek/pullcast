@@ -1,37 +1,89 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { FakeProvider } from "../../src/providers/fake/index.ts"
-import { type AppSpec, appName, parseAppName } from "../../src/providers/types.ts"
-import { providerContract } from "./contract.ts"
+import { ArchiveTooLargeError, NotFoundError } from "../../src/providers/errors.ts"
+import { FAKE_FAILING_ARCHIVE, FakeProvider, FakeStore } from "../../src/providers/fake/index.ts"
+import { type AppSpec, appName, canTeardown, parseAppName } from "../../src/providers/types.ts"
+import { type ContractHarness, providerContract } from "./contract.ts"
 
-const spec = (overrides: Partial<AppSpec> = {}): AppSpec => ({
-  instance: "abc123",
-  repoId: 42,
-  pr: 7,
-  app: "web",
-  build: { kind: "dockerfile", dockerfile: "apps/web/Dockerfile" },
-  port: 3000,
-  host: "web-pr7.preview.test",
-  env: {},
-  memoryMb: 512,
-  ...overrides,
-})
+const spec = (overrides: Partial<AppSpec> = {}): AppSpec => {
+  const key = { instance: "abc123", repoId: 42, pr: 7, app: "web", ...overrides }
+  return {
+    ...key,
+    build: { kind: "dockerfile", dockerfile: "apps/web/Dockerfile" },
+    port: 3000,
+    host: `${key.app}-${key.repoId}-pr${key.pr}.${key.instance}.preview.test`,
+    env: {},
+    memoryMb: 512,
+    ...overrides,
+  }
+}
 
-providerContract("fake", async () => {
-  const adapter = new FakeProvider()
-  return { adapter, archive: new Uint8Array(), spec, settle: async () => adapter.drain() }
-})
+/** Contract harness over a fake; `make` builds each adapter over the shared store, so mutants can reuse it. */
+export function fakeHarness(
+  make: (store: FakeStore) => FakeProvider = (store) => new FakeProvider({ store }),
+): ContractHarness {
+  const store = new FakeStore()
+  const adapter = make(store)
+  return {
+    adapter,
+    restart: async () => make(store),
+    loseNextCreateResponse: () => {
+      store.loseNextCreate = true
+    },
+    settle: async () => adapter.drain(),
+    archive: new TextEncoder().encode("ok"),
+    failingArchive: FAKE_FAILING_ARCHIVE,
+    spec,
+    describe: async (ref) => {
+      const app = store.apps.get(ref.id)
+      if (!app) throw new NotFoundError(ref.name)
+      return { port: app.spec.port, host: app.spec.host }
+    },
+    names: async () => [...store.apps.values()].map((a) => a.ref.name),
+  }
+}
 
-test("fake refuses teardown while a build runs, like the spec forbids", async () => {
+providerContract("fake", async () => fakeHarness())
+
+test("an upload over a queued job replaces the code it builds, like Dokploy", async () => {
   const fake = new FakeProvider()
   const app = await fake.ensureApp(spec())
-  await fake.deploy(app, { sha: "b".repeat(40), archive: new Uint8Array() })
-  await assert.rejects(fake.teardown(app), /while a build is running/)
+  const first = await fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array([1]) })
+  await fake.deploy(app, { sha: "b".repeat(40), archive: new Uint8Array([2]) })
+  fake.drain()
+  assert.equal((await fake.status(first)).sha, "b".repeat(40))
 })
 
-test("app names round-trip and reject foreign names", () => {
+test("deploy refuses archives over the limit and apps that are gone", async () => {
+  const fake = new FakeProvider({ maxArchiveBytes: 4 })
+  const app = await fake.ensureApp(spec())
+  await assert.rejects(fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array(5) }), ArchiveTooLargeError)
+  await fake.teardown(app)
+  await assert.rejects(fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array(1) }), NotFoundError)
+})
+
+test("a lost job does not make teardown safe", () => {
+  assert.equal(canTeardown("lost"), false)
+  assert.equal(canTeardown("failed"), true)
+})
+
+test("app names round-trip one to one", () => {
   const name = appName({ instance: "abc123" }, { repoId: 42, pr: 7, app: "web-admin" })
   assert.equal(name, "pc-abc123-42-pr7-web-admin")
   assert.deepEqual(parseAppName(name), { instance: "abc123", repoId: 42, pr: 7, app: "web-admin" })
-  assert.equal(parseAppName("website-production"), null)
+  assert.deepEqual(parseAppName("pc-abc123-42-pr7-pr9-web"), { instance: "abc123", repoId: 42, pr: 7, app: "pr9-web" })
+})
+
+test("parseAppName rejects foreign names and aliases", () => {
+  for (const name of [
+    "website-production",
+    "pc-abc123-0042-pr0007-web",
+    "pc-abc123-42-pr07-web",
+    "pc-abc123-99999999999999999999-pr1-web",
+    "pc-abc123-9007199254740993-pr1-web",
+    "pc-abc123-42-pr7-web-",
+    `pc-abc123-42-pr7-${"a".repeat(50)}`,
+  ]) {
+    assert.equal(parseAppName(name), null, name)
+  }
 })
