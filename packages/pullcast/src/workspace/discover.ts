@@ -1,7 +1,7 @@
 import { posix } from "node:path"
 import type { WorkspaceFs } from "./fs.ts"
-import { isGlob, matches, type Pattern, parsePattern, parsePnpmWorkspace } from "./globs.ts"
-import { slugify } from "./slug.ts"
+import { GLOB_LIMITS, isGlob, matches, type Pattern, parsePattern, parsePnpmWorkspace } from "./globs.ts"
+import { appKey, slugify } from "./slug.ts"
 
 export type Framework =
   "next" | "nuxt" | "astro" | "sveltekit" | "react-router" | "remix" | "vite" | "hono" | "fastify" | "express"
@@ -31,7 +31,7 @@ export interface Discovery {
   warnings: string[]
 }
 
-export const DISCOVERY_LIMITS = { depth: 8, dirs: 5000, packages: 500, healthFiles: 200 }
+export const DISCOVERY_LIMITS = { depth: 8, dirs: 5000, packages: 500, healthFiles: 200, healthDirs: 500 }
 
 interface PackageJson {
   name?: unknown
@@ -55,7 +55,8 @@ const FRAMEWORK_PORT: Record<Framework, number> = {
   express: 3000,
 }
 const API_FRAMEWORKS = new Set<Framework>(["hono", "fastify", "express"])
-const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "coverage", ".next", ".turbo", "public"])
+/** Not searched for health routes or Next pages inside a package; workspace globs only skip node_modules. */
+const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "coverage", "public"])
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
 const HEALTH_PREFERENCE = ["/health", "/healthz", "/api/health", "/api/healthz"]
 
@@ -68,8 +69,11 @@ export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string
 
   let rawPatterns: string[] | undefined
   if (rootNames.has("pnpm-workspace.yaml")) {
-    rawPatterns = parsePnpmWorkspace((await fs.readFile("pnpm-workspace.yaml")) ?? "")
-    if (rawPatterns.length === 0) warnings.push("pnpm-workspace.yaml has no packages list")
+    const parsed = parsePnpmWorkspace((await fs.readFile("pnpm-workspace.yaml")) ?? "")
+    rawPatterns = parsed.patterns
+    if (parsed.error) {
+      warnings.push(`pnpm-workspace.yaml packages not read (${clean(parsed.error)}), write it as a plain list`)
+    } else if (rawPatterns.length === 0) warnings.push("pnpm-workspace.yaml has no packages list")
   } else if (rootPkg?.workspaces !== undefined) {
     rawPatterns = workspaceList(rootPkg.workspaces)
     if (!rawPatterns) warnings.push("package.json workspaces is neither a list nor { packages: [...] }")
@@ -90,7 +94,7 @@ export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string
   if (rawPatterns?.length) {
     for (const dir of await expand(fs, rawPatterns, warnings)) {
       const pkg = parseJson(await fs.readFile(posix.join(dir, "package.json")))
-      if (!pkg) warnings.push(`${dir}/package.json is not valid JSON, skipped`)
+      if (!pkg) warnings.push(`${clean(dir)}/package.json is not valid JSON, skipped`)
       else packages.push({ dir, pkg })
     }
   } else {
@@ -101,8 +105,9 @@ export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string
     const fallback = dir === "." ? (options.rootName ?? "app") : posix.basename(dir)
     const packageName = typeof pkg?.name === "string" && pkg.name !== "" ? pkg.name : undefined
     const result = await classify(fs, dir, pkg, packageName ?? fallback, fallback)
-    if ("reason" in result) discovery.skipped.push({ name: packageName ?? fallback, dir, reason: result.reason })
-    else discovery.apps.push(packageName ? { ...result, packageName } : result)
+    if ("reason" in result) {
+      discovery.skipped.push({ name: clean(packageName ?? fallback), dir, reason: result.reason })
+    } else discovery.apps.push(packageName ? { ...result, packageName } : result)
   }
   discovery.collisions = dedupeNames(discovery.apps)
   return discovery
@@ -127,9 +132,12 @@ function detectManager(rootNames: Set<string>, pkg: PackageJson | undefined): Di
 async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]): Promise<string[]> {
   const positives: Pattern[] = []
   const negatives: Pattern[] = []
-  for (const raw of rawPatterns) {
+  if (rawPatterns.length > GLOB_LIMITS.patterns) {
+    warnings.push(`only the first ${GLOB_LIMITS.patterns} of ${rawPatterns.length} workspace patterns are read`)
+  }
+  for (const raw of rawPatterns.slice(0, GLOB_LIMITS.patterns)) {
     const pattern = parsePattern(raw)
-    if (!pattern) warnings.push(`workspace pattern ${raw} points outside the repo, ignored`)
+    if (!pattern) warnings.push(`workspace pattern ${clean(raw)} points outside the repo or is too long, ignored`)
     else (pattern.negated ? negatives : positives).push(pattern)
   }
 
@@ -165,13 +173,15 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
       }
       if (logical.length >= maxDepth) continue
       for (const entry of (await fs.list(real)) ?? []) {
-        if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name) || entry.type === "file") continue
+        if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.type === "file") continue
         const childLogical = [...logical, entry.name]
         let childReal = posix.join(real, entry.name)
         if (entry.type === "symlink") {
           const target = await fs.realpath(childReal)
           if (target === undefined) {
-            warnings.push(`${childLogical.join("/")} is a symlink to outside the repo, ignored`)
+            warnings.push(
+              `${clean(childLogical.join("/"))} is a symlink that does not resolve inside the repo, ignored`,
+            )
             continue
           }
           if ((await fs.list(target)) === undefined) continue
@@ -191,36 +201,52 @@ async function classify(
   rawName: string,
   dirName: string,
 ): Promise<Omit<DiscoveredApp, "packageName"> | { reason: string }> {
-  const name = slugify(rawName) || slugify(dirName) || "app"
+  const name = appKey(slugify(rawName) || slugify(dirName) || "app")
   const dockerfile = await findDockerfile(fs, dir, [name, slugify(dirName)])
   const hasIndexHtml = (await fs.readFile(posix.join(dir, "index.html"))) !== undefined
-  const framework = detectFramework(pkg, hasIndexHtml)
+  const framework = await detectFramework(fs, dir, pkg, hasIndexHtml)
   if (!dockerfile && !framework && !hasIndexHtml) {
     return { reason: "no Dockerfile, known framework or index.html" }
   }
   const kind = dockerfile ? "dockerfile" : framework ? "framework" : "static"
-  const exposed = dockerfile ? exposedPort((await fs.readFile(dockerfile)) ?? "") : undefined
+  const dockerText = dockerfile ? ((await fs.readFile(dockerfile)) ?? "") : ""
+  const exposed = exposedPort(dockerText)
   const port = exposed ?? (framework ? FRAMEWORK_PORT[framework] : kind === "static" ? 80 : 3000)
 
   const app: Omit<DiscoveredApp, "packageName"> = { name, dir, kind, port, health: "/" }
   if (dockerfile) app.dockerfile = dockerfile
   if (framework) app.framework = framework
-  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework))
+  const healthcheck = healthcheckPath(dockerText)
+  if (healthcheck) return { ...app, health: healthcheck }
+
+  const apiOnlyNext = framework === "next" && !(await hasNextPages(fs, dir))
+  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework) && !apiOnlyNext)
   if (isWeb) return app
 
   const route = await findHealthRoute(fs, dir)
   if (route) return { ...app, health: route }
-  const why = framework
-    ? `no /health or /healthz route found in this ${framework} API`
-    : "could not tell if this is a web app or an API"
+  const why = apiOnlyNext
+    ? "this Next app has route handlers but no pages, and no /health or /healthz route"
+    : framework
+      ? `no /health or /healthz route found in this ${framework} API`
+      : "could not tell if this is a web app or an API"
   return { ...app, health: null, healthReason: `${why}; set health to a route that returns 2xx` }
 }
 
-function detectFramework(pkg: PackageJson | undefined, hasIndexHtml: boolean): Framework | undefined {
+async function detectFramework(
+  fs: WorkspaceFs,
+  dir: string,
+  pkg: PackageJson | undefined,
+  hasIndexHtml: boolean,
+): Promise<Framework | undefined> {
   if (!pkg) return undefined
   const deps = { ...asRecord(pkg.dependencies), ...asRecord(pkg.devDependencies) }
   const has = (name: string) => Object.hasOwn(deps, name)
-  if (has("next")) return "next"
+  const scripts = Object.values(asRecord(pkg.scripts)).filter((v): v is string => typeof v === "string")
+  // A ui or rpc library often depends on next for types; an app runs next or has a next.config.
+  if (has("next") && (scripts.some((s) => /(^|[\s;&|(])next(\s|$)/.test(s)) || (await hasNextConfig(fs, dir)))) {
+    return "next"
+  }
   if (has("nuxt")) return "nuxt"
   if (has("astro")) return "astro"
   if (has("@sveltejs/kit")) return "sveltekit"
@@ -229,12 +255,40 @@ function detectFramework(pkg: PackageJson | undefined, hasIndexHtml: boolean): F
   // Vite library builds (a ui package) have no index.html, so they are not apps.
   if (has("vite") && hasIndexHtml) return "vite"
   // A package that only imports a server framework is a library; an app has something to run.
-  const scripts = asRecord(pkg.scripts)
-  if (!Object.hasOwn(scripts, "start") && !Object.hasOwn(scripts, "dev")) return undefined
+  const named = asRecord(pkg.scripts)
+  if (!Object.hasOwn(named, "start") && !Object.hasOwn(named, "dev")) return undefined
   if (has("hono") || has("@hono/node-server")) return "hono"
   if (has("fastify")) return "fastify"
   if (has("express")) return "express"
   return undefined
+}
+
+async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
+  const names = new Set((await fs.list(dir))?.map((e) => e.name))
+  return ["js", "mjs", "cjs", "ts", "mts"].some((ext) => names.has(`next.config.${ext}`))
+}
+
+/** True when the app renders pages (pages router, or a page file under the app router). */
+async function hasNextPages(fs: WorkspaceFs, dir: string): Promise<boolean> {
+  for (const base of ["pages", "src/pages"]) {
+    if ((await fs.list(posix.join(dir, base)))?.length) return true
+  }
+  let dirs = DISCOVERY_LIMITS.healthDirs
+  const walk = async (path: string, depth: number): Promise<boolean> => {
+    if (dirs-- <= 0) return true
+    for (const entry of (await fs.list(path)) ?? []) {
+      if (entry.type === "file" && /^page\.(?:[jt]sx?|mdx?)$/.test(entry.name)) return true
+      if (entry.type === "dir" && depth < 8 && !SKIP_DIRS.has(entry.name)) {
+        if (await walk(posix.join(path, entry.name), depth + 1)) return true
+      }
+    }
+    return false
+  }
+  for (const base of ["app", "src/app"]) {
+    const appDir = posix.join(dir, base)
+    if ((await fs.list(appDir)) !== undefined) return walk(appDir, 0)
+  }
+  return true
 }
 
 async function findDockerfile(fs: WorkspaceFs, dir: string, names: string[]): Promise<string | undefined> {
@@ -250,11 +304,15 @@ async function findDockerfile(fs: WorkspaceFs, dir: string, names: string[]): Pr
   return undefined
 }
 
-/** First numeric EXPOSE of the final stage. */
-function exposedPort(dockerfile: string): number | undefined {
+function finalStage(dockerfile: string): string[] {
   const lines = dockerfile.replace(/\\\r?\n/g, " ").split(/\r?\n/)
   const lastFrom = lines.findLastIndex((line) => /^\s*FROM\s/i.test(line))
-  for (const line of lines.slice(Math.max(lastFrom, 0))) {
+  return lines.slice(Math.max(lastFrom, 0))
+}
+
+/** First numeric EXPOSE of the final stage. */
+function exposedPort(dockerfile: string): number | undefined {
+  for (const line of finalStage(dockerfile)) {
     const expose = /^\s*EXPOSE\s+(.+)$/i.exec(line)
     if (!expose) continue
     for (const token of expose[1]!.trim().split(/\s+/)) {
@@ -266,12 +324,24 @@ function exposedPort(dockerfile: string): number | undefined {
   return undefined
 }
 
+/** Path of an http URL in the final stage's HEALTHCHECK, e.g. `curl -f http://localhost:3000/health`. */
+function healthcheckPath(dockerfile: string): string | undefined {
+  for (const line of finalStage(dockerfile)) {
+    if (!/^\s*HEALTHCHECK\s/i.test(line) || /^\s*HEALTHCHECK\s+NONE\b/i.test(line)) continue
+    const url = /https?:\/\/[^/\s"'`]+(\/[A-Za-z0-9._~\-/]*)/.exec(line)
+    if (url && url[1]!.length <= 200) return url[1]
+  }
+  return undefined
+}
+
 async function findHealthRoute(fs: WorkspaceFs, dir: string): Promise<string | undefined> {
   const found = new Set<string>()
-  let budget = DISCOVERY_LIMITS.healthFiles
+  let files = DISCOVERY_LIMITS.healthFiles
+  let dirs = DISCOVERY_LIMITS.healthDirs
   const walk = async (path: string, depth: number): Promise<void> => {
+    if (dirs-- <= 0) return
     for (const entry of (await fs.list(path)) ?? []) {
-      if (budget <= 0) return
+      if (files <= 0) return
       if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name) || entry.type === "symlink") continue
       const child = posix.join(path, entry.name)
       if (entry.type === "dir") {
@@ -279,11 +349,19 @@ async function findHealthRoute(fs: WorkspaceFs, dir: string): Promise<string | u
         continue
       }
       if (!SOURCE_FILE.test(entry.name)) continue
-      budget -= 1
+      files -= 1
       const text = (await fs.readFile(child)) ?? ""
       for (const match of text.matchAll(/["'`](\/(?:api\/)?healthz?)["'`]/g)) found.add(match[1]!)
       const base = entry.name.replace(SOURCE_FILE, "")
       if (base === "health" || base === "healthz") found.add(`/${base}`)
+      // Next app router: app/api/health/route.ts serves /api/health; (groups) are not in the URL.
+      const handler = /(?:^|\/)app\/((?:[^/]+\/)*?)(healthz?)\/route\.[cm]?[jt]sx?$/.exec(
+        dir === "." ? child : child.slice(dir.length),
+      )
+      if (handler) {
+        const prefix = handler[1]!.split("/").filter((s) => s !== "" && !/^\(.*\)$/.test(s))
+        found.add(`/${[...prefix, handler[2]].join("/")}`)
+      }
     }
   }
   await walk(dir, 0)
@@ -300,18 +378,24 @@ function dedupeNames(apps: DiscoveredApp[]): Discovery["collisions"] {
     collisions.push({ slug, dirs: group.map((app) => app.dir) })
     let n = 2
     for (const app of group.slice(1)) {
-      while (taken.has(`${slug}-${n}`)) n += 1
-      app.name = `${slug}-${n}`
+      while (taken.has(appKey(slug, `-${n}`))) n += 1
+      app.name = appKey(slug, `-${n}`)
       taken.add(app.name)
     }
   }
   return collisions
 }
 
+/** Repo-controlled text shown to a terminal: no control characters, bounded length. */
+function clean(text: string): string {
+  const unsafe = (c: number) => c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029
+  return Array.from(text.slice(0, 200), (ch) => (unsafe(ch.codePointAt(0)!) ? "?" : ch)).join("")
+}
+
 function parseJson(text: string | undefined): PackageJson | undefined {
   if (text === undefined) return undefined
   try {
-    const value: unknown = JSON.parse(text)
+    const value: unknown = JSON.parse(text.replace(/^\uFEFF/, ""))
     return value && typeof value === "object" && !Array.isArray(value) ? (value as PackageJson) : undefined
   } catch {
     return undefined

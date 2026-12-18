@@ -13,7 +13,8 @@ const turboMonorepo = {
     "# workspace\npackages:\n  - 'apps/*'\n  - \"packages/*\" # shared\n  - '!**/test/**'\ncatalog:\n  react: 19.0.0\n",
   "turbo.json": "{}",
   "apps/web/package.json": pkg({ name: "@acme/web", scripts: { dev: "next dev" }, dependencies: { next: "15.0.0" } }),
-  "apps/web/Dockerfile": "FROM node:22 AS build\nEXPOSE 9999\nFROM node:22-slim\nEXPOSE 8080/tcp\n",
+  "apps/web/Dockerfile":
+    "FROM node:22 AS build\nEXPOSE 9999\nFROM node:22-slim\nEXPOSE 8080/tcp\nHEALTHCHECK --interval=5s CMD curl -f http://localhost:8080/api/ping || exit 1\n",
   "apps/api/package.json": pkg({
     name: "@acme/api",
     scripts: { dev: "tsx src/index.ts" },
@@ -22,7 +23,7 @@ const turboMonorepo = {
   "apps/api/src/index.ts": 'app.get("/health", (c) => c.text("ok"))\n',
   "apps/docs/package.json": pkg({ name: "docs" }),
   "apps/docs/index.html": "<h1>docs</h1>",
-  "packages/ui/package.json": pkg({ name: "@acme/ui", devDependencies: { vite: "6", react: "19" } }),
+  "packages/ui/package.json": pkg({ name: "@acme/ui", devDependencies: { next: "15", vite: "6", react: "19" } }),
   "packages/ui/test/package.json": pkg({ name: "ui-test", dependencies: { next: "15" } }),
 }
 
@@ -50,7 +51,7 @@ test("finds the deployable apps of a pnpm and turbo monorepo", async () => {
       dockerfile: "apps/web/Dockerfile",
       framework: "next",
       port: 8080,
-      health: "/",
+      health: "/api/ping",
     },
   ])
   assert.deepEqual(result.skipped, [
@@ -76,8 +77,16 @@ test("expands npm workspaces with ** and negations, and finds a root Dockerfile.
       "package-lock.json": "{}",
       "services/edge/worker/package.json": pkg({ name: "worker" }),
       "Dockerfile.worker": "FROM node:22\nEXPOSE 4000\n",
-      "services/edge/worker/fixtures/app/package.json": pkg({ name: "fixture", dependencies: { next: "15" } }),
-      "services/node_modules/dep/package.json": pkg({ name: "dep", dependencies: { next: "15" } }),
+      "services/edge/worker/fixtures/app/package.json": pkg({
+        name: "fixture",
+        scripts: { dev: "next dev" },
+        dependencies: { next: "15" },
+      }),
+      "services/node_modules/dep/package.json": pkg({
+        name: "dep",
+        scripts: { dev: "next dev" },
+        dependencies: { next: "15" },
+      }),
     }),
   )
   assert.equal(result.manager, "npm")
@@ -88,9 +97,12 @@ test("expands npm workspaces with ** and negations, and finds a root Dockerfile.
 })
 
 test("treats a repo without a workspace file as a single app", async () => {
-  const result = await discoverApps(memoryFs({ "package.json": pkg({ name: "site", dependencies: { next: "15" } }) }), {
-    rootName: "ignored",
-  })
+  const result = await discoverApps(
+    memoryFs({ "package.json": pkg({ name: "site", scripts: { build: "next build" }, dependencies: { next: "15" } }) }),
+    {
+      rootName: "ignored",
+    },
+  )
   assert.equal(result.monorepo, false)
   assert.deepEqual(result.apps, [
     { name: "site", packageName: "site", dir: ".", kind: "framework", framework: "next", port: 3000, health: "/" },
@@ -101,7 +113,7 @@ test("ignores a symlink that points outside the repo", async () => {
   const fs = memoryFs(
     {
       "pnpm-workspace.yaml": "packages: [apps/*]\n",
-      "apps/web/package.json": pkg({ name: "web", dependencies: { next: "15" } }),
+      "apps/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
     },
     { "apps/evil": "../../outside", "apps/web/Dockerfile": "../../../etc/Dockerfile" },
   )
@@ -110,7 +122,7 @@ test("ignores a symlink that points outside the repo", async () => {
     result.apps.map((a) => [a.name, a.kind]),
     [["web", "framework"]],
   )
-  assert.deepEqual(result.warnings, ["apps/evil is a symlink to outside the repo, ignored"])
+  assert.deepEqual(result.warnings, ["apps/evil is a symlink that does not resolve inside the repo, ignored"])
 })
 
 test("the node filesystem refuses to read through a symlink out of the repo", async (t) => {
@@ -120,7 +132,10 @@ test("the node filesystem refuses to read through a symlink out of the repo", as
   await mkdir(join(base, "outside/app"), { recursive: true })
   await writeFile(join(base, "outside/app/package.json"), pkg({ name: "outside", dependencies: { next: "15" } }))
   await writeFile(join(base, "repo/pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
-  await writeFile(join(base, "repo/apps/web/package.json"), pkg({ name: "web", dependencies: { next: "15" } }))
+  await writeFile(
+    join(base, "repo/apps/web/package.json"),
+    pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+  )
   await symlink(join(base, "outside/app"), join(base, "repo/apps/evil"))
 
   const result = await discoverApps(nodeFs(join(base, "repo")))
@@ -129,13 +144,14 @@ test("the node filesystem refuses to read through a symlink out of the repo", as
     ["apps/web"],
   )
   assert.equal(await nodeFs(join(base, "repo")).readFile("apps/evil/package.json"), undefined)
+  assert.deepEqual((await discoverApps(nodeFs(join(base, "missing")))).apps, [])
 })
 
 test("reports apps whose names collide and gives the later ones a suffix", async () => {
   const result = await discoverApps(
     memoryFs({
       "pnpm-workspace.yaml": "packages:\n- apps/*\n- sites/*\n",
-      "apps/web/package.json": pkg({ name: "@acme/web", dependencies: { next: "15" } }),
+      "apps/web/package.json": pkg({ name: "@acme/web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
       "sites/web/package.json": pkg({ name: "@other/Web", dependencies: { astro: "5" } }),
     }),
   )
@@ -153,6 +169,7 @@ test("slugifies names to the preview host alphabet", () => {
   assert.equal(slugify("@acme/My_App.v2"), "my-app-v2")
   assert.equal(slugify("--Web__Site--"), "web-site")
   assert.equal(slugify("@scope/"), "")
+  assert.equal(slugify(`${"a".repeat(39)}-b`), "a".repeat(39))
 })
 
 test("suggests a config of plain literals", async () => {
@@ -186,10 +203,96 @@ export default definePreview({
     web: {
       build: { dockerfile: "apps/web/Dockerfile" },
       port: 8080,
-      health: "/",
+      health: "/api/ping",
     },
   },
 })
 `,
   )
+})
+
+test("names that the config evaluator refuses are renamed", async () => {
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": "packages: [apps/*]\n",
+      "apps/a/package.json": pkg({ name: "prototype", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+      "apps/b/package.json": pkg({
+        name: "@x/Constructor",
+        scripts: { dev: "next dev" },
+        dependencies: { next: "15" },
+      }),
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => a.name),
+    ["prototype-app", "constructor-app"],
+  )
+})
+
+test("an API-only Next app gets its route handler as health, or none with a reason", async () => {
+  const next = (name: string) => pkg({ name, scripts: { build: "next build" }, dependencies: { next: "15" } })
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      "apps/build/package.json": next("rpc"),
+      "apps/build/src/app/(v1)/api/health/route.ts": "export const GET = () => new Response()",
+      "apps/hooks/package.json": next("hooks"),
+      "apps/hooks/app/api/github/route.ts": "export const POST = () => new Response()",
+      "apps/lib/package.json": pkg({ name: "lib\u001b[2J" }),
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => [a.name, a.health]),
+    [
+      ["rpc", "/api/health"],
+      ["hooks", null],
+    ],
+  )
+  assert.match(result.apps[1]?.healthReason ?? "", /route handlers but no pages/)
+  assert.equal(result.skipped[0]?.name, "lib?[2J")
+})
+
+test("reads multi-line flow lists and refuses YAML it does not understand", async () => {
+  const run = (yaml: string) =>
+    discoverApps(
+      memoryFs({
+        "pnpm-workspace.yaml": yaml,
+        "a,b/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+        "c/api/package.json": pkg({ name: "api", scripts: { start: "node ." }, dependencies: { hono: "4" } }),
+      }),
+    )
+  const flow = await run('packages: [\n  "a,b/*", # quoted comma\n  c/*,\n]\n')
+  assert.deepEqual(
+    flow.apps.map((a) => a.name),
+    ["web", "api"],
+  )
+  const anchored = await run("packages: &list\n  - c/*\n")
+  assert.deepEqual(anchored.apps, [])
+  assert.match(anchored.warnings[0] ?? "", /pnpm-workspace.yaml packages not read/)
+})
+
+test("hostile globs finish quickly", { timeout: 2000 }, async () => {
+  const name = "a".repeat(250)
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": `packages:\n  - "${Array(60).fill("**").join("/")}/zzz"\n  - "p/${"*a".repeat(12)}*b"\n`,
+      [`p/${name}/package.json`]: pkg({ name: "x" }),
+      "a/b/c/d/e/f/g/package.json": pkg({ name: "y" }),
+    }),
+  )
+  assert.deepEqual(result.apps, [])
+})
+
+test("caps the suggested config and never writes a refused key", async () => {
+  const apps = Array.from({ length: 400 }, (_, i) => ({
+    name: i === 0 ? "prototype" : `app-${String(i).padStart(3, "0")}`,
+    dir: `p/${"x".repeat(250)}/${i}`,
+    kind: "framework" as const,
+    port: 3000,
+    health: "/",
+  }))
+  const source = suggestConfig(apps)
+  assert.ok(source.length < 200 * 1024)
+  assert.doesNotMatch(source, /^\s*"?(prototype|constructor|__proto__)"?:/m)
+  assert.match(source, /\/\/ 350 more apps found/)
 })

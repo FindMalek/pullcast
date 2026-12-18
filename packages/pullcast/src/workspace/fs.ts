@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, realpath } from "node:fs/promises"
+import { constants } from "node:fs"
+import { open, readdir, realpath } from "node:fs/promises"
 import { isAbsolute, posix, relative, resolve, sep } from "node:path"
 
 export interface Entry {
@@ -21,9 +22,11 @@ export interface WorkspaceFs {
 const MAX_FILE_BYTES = 1024 * 1024
 
 export function nodeFs(root: string): WorkspaceFs {
-  const rootReal = realpath(resolve(root))
+  let rootReal: Promise<string | undefined> | undefined
   const locate = async (path: string): Promise<{ abs: string; rel: string } | undefined> => {
+    rootReal ??= realpath(resolve(root)).catch(() => undefined)
     const base = await rootReal
+    if (base === undefined) return undefined
     let abs: string
     try {
       abs = await realpath(resolve(base, path))
@@ -38,9 +41,17 @@ export function nodeFs(root: string): WorkspaceFs {
     async readFile(path) {
       const found = await locate(path)
       if (!found) return undefined
-      const stat = await lstat(found.abs)
-      if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return undefined
-      return readFile(found.abs, "utf8")
+      // O_NOFOLLOW: the path may be swapped for a symlink after realpath. O_NONBLOCK: a FIFO must not hang.
+      const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+      const handle = await open(found.abs, flags).catch(() => undefined)
+      if (!handle) return undefined
+      try {
+        const stat = await handle.stat()
+        if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return undefined
+        return await handle.readFile("utf8")
+      } finally {
+        await handle.close()
+      }
     },
     async list(path) {
       const found = await locate(path)
