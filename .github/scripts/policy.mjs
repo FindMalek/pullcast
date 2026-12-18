@@ -34,10 +34,10 @@ const COMMIT_TYPES = ["feat", "fix", "perf", "refactor", "chore", "test", "docs"
 export const COMMIT_RE = new RegExp(`^(?:${COMMIT_TYPES.join("|")})\\([\\w./@-]+\\)!?: (.+)$`)
 export const MAX_SUBJECT_WORDS = 5
 
-/** `closes #12`, `fixes owner/repo#12` or a full issue url. */
-const CLOSING = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
+/** `closes #12`, `fixes owner/repo#12`, `part of #12` or a full issue url. `part of` and `refs` link without closing. */
+const LINK_VERB = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\\s+of|refs?)"
 const ISSUE_REF = "(?:[\\w.-]+/[\\w.-]+)?#\\d+|https://github\\.com/[\\w.-]+/[\\w.-]+/issues/\\d+"
-export const ISSUE_LINK_RE = new RegExp(`\\b${CLOSING}\\s*:?\\s+(?:${ISSUE_REF})`, "i")
+export const ISSUE_LINK_RE = new RegExp(`\\b${LINK_VERB}\\s*:?\\s+(?:${ISSUE_REF})`, "i")
 
 /** Bot accounts (dependabot, renovate) write their own commit messages and PR bodies. */
 export const isBot = (login) => /\[bot\]$/i.test(login ?? "")
