@@ -1,0 +1,196 @@
+import assert from "node:assert/strict"
+import { createHmac } from "node:crypto"
+import { test } from "node:test"
+import { createApp } from "../../src/server/app.ts"
+import { openDatabase } from "../../src/server/db.ts"
+import { createJobStore } from "../../src/server/jobs.ts"
+import { createLogger } from "../../src/server/log.ts"
+
+const SECRET = "webhook-secret"
+
+function setup(options: { maxBodyBytes?: number; secret?: string; maxAttempts?: number } = {}) {
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db, { maxAttempts: options.maxAttempts })
+  const lines: string[] = []
+  const secret = "secret" in options ? options.secret : SECRET
+  const app = createApp({
+    db,
+    jobs,
+    log: createLogger((line) => lines.push(line)),
+    webhookSecret: () => secret,
+    maxBodyBytes: options.maxBodyBytes,
+  })
+  const jobCount = () => (db.prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }).n
+  return { app, db, jobs, lines, jobCount }
+}
+
+const sign = (body: string, secret = SECRET) => `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`
+
+function deliver(
+  app: ReturnType<typeof setup>["app"],
+  event: string,
+  payload: unknown,
+  headers: Record<string, string | undefined> = {},
+) {
+  const body = JSON.stringify(payload)
+  const all: Record<string, string | undefined> = {
+    "content-type": "application/json",
+    "x-github-event": event,
+    "x-github-delivery": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+    "x-hub-signature-256": sign(body),
+    ...headers,
+  }
+  const clean = Object.fromEntries(Object.entries(all).filter(([, v]) => v !== undefined)) as Record<string, string>
+  return app.request("/webhooks/github", { method: "POST", body, headers: clean })
+}
+
+const opened = { action: "opened", number: 12, pull_request: { head: { sha: "a1b2c3" } }, repository: { id: 1 } }
+
+test("valid signature enqueues a job and returns 202", async () => {
+  const { app, jobs, jobCount } = setup()
+  const res = await deliver(app, "pull_request", opened)
+  assert.equal(res.status, 202)
+  assert.equal(jobCount(), 1)
+  const job = jobs.claim("w", 1000)!
+  assert.equal(job.kind, "github.pull_request")
+  assert.deepEqual((job.payload as { payload: unknown }).payload, opened)
+})
+
+test("invalid signature is rejected without storing anything", async () => {
+  const { app, db, jobCount } = setup()
+  const res = await deliver(app, "pull_request", opened, { "x-hub-signature-256": sign("other body") })
+  assert.equal(res.status, 401)
+  assert.equal(jobCount(), 0)
+  assert.equal((db.prepare("SELECT count(*) AS n FROM deliveries").get() as { n: number }).n, 0)
+})
+
+test("signature from a different secret is rejected", async () => {
+  const { app, jobCount } = setup()
+  const body = JSON.stringify(opened)
+  const res = await deliver(app, "pull_request", opened, { "x-hub-signature-256": sign(body, "wrong") })
+  assert.equal(res.status, 401)
+  assert.equal(jobCount(), 0)
+})
+
+test("missing or malformed signature header is rejected", async () => {
+  const { app, jobCount } = setup()
+  for (const header of [undefined, "", "sha1=abc", "sha256=zz", `${sign(JSON.stringify(opened))}00`]) {
+    const res = await deliver(app, "pull_request", opened, { "x-hub-signature-256": header })
+    assert.equal(res.status, 401, `header ${header}`)
+  }
+  assert.equal(jobCount(), 0)
+})
+
+test("no configured webhook secret refuses every delivery", async () => {
+  const { app, jobCount } = setup({ secret: undefined })
+  const res = await deliver(app, "pull_request", opened, { "x-hub-signature-256": sign(JSON.stringify(opened), "") })
+  assert.equal(res.status, 503)
+  assert.equal(jobCount(), 0)
+})
+
+test("redelivery of the same GUID enqueues once", async () => {
+  const { app, jobCount } = setup()
+  assert.equal((await deliver(app, "pull_request", opened)).status, 202)
+  const again = await deliver(app, "pull_request", opened)
+  assert.equal(again.status, 200)
+  assert.deepEqual(await again.json(), { ok: true, duplicate: true })
+  assert.equal(jobCount(), 1)
+})
+
+test("redelivering a permanently failed job requeues it with fresh attempts", async () => {
+  const { app, jobs, jobCount } = setup({ maxAttempts: 1 })
+  await deliver(app, "pull_request", opened)
+  const job = jobs.claim("w", 1000)!
+  jobs.fail(job.id, "w", "provider down", job.attempts)
+  assert.equal(jobs.get(job.id)?.status, "failed")
+
+  assert.equal((await deliver(app, "pull_request", opened)).status, 202)
+  assert.equal(jobCount(), 1)
+  const revived = jobs.get(job.id)!
+  assert.equal(revived.status, "queued")
+  assert.equal(revived.attempts, 0)
+})
+
+test("oversized body is rejected with 413, declared or streamed", async () => {
+  const { app, jobCount } = setup({ maxBodyBytes: 64 })
+  const big = { ...opened, padding: "x".repeat(200) }
+  assert.equal((await deliver(app, "pull_request", big)).status, 413)
+
+  const body = JSON.stringify(big)
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(body))
+      controller.close()
+    },
+  })
+  const res = await app.request("/webhooks/github", {
+    method: "POST",
+    body: stream,
+    duplex: "half",
+    headers: { "x-github-event": "pull_request", "x-github-delivery": "d-1", "x-hub-signature-256": sign(body) },
+  } as RequestInit)
+  assert.equal(res.status, 413)
+  assert.equal(jobCount(), 0)
+})
+
+test("unknown events and unhandled actions return 204 without a job", async () => {
+  const { app, jobCount } = setup()
+  assert.equal((await deliver(app, "star", { action: "created" }, { "x-github-delivery": "d-1" })).status, 204)
+  const labeled = { ...opened, action: "labeled" }
+  assert.equal((await deliver(app, "pull_request", labeled, { "x-github-delivery": "d-2" })).status, 204)
+  assert.equal(jobCount(), 0)
+})
+
+test("issue comments enqueue only for /pullcast deploy on a pull request", async () => {
+  const { app, jobCount } = setup()
+  const comment = (body: string, pr = true) => ({
+    action: "created",
+    issue: pr ? { number: 3, pull_request: { url: "x" } } : { number: 3 },
+    comment: { body },
+  })
+  assert.equal((await deliver(app, "issue_comment", comment("nice"), { "x-github-delivery": "c-1" })).status, 204)
+  const onIssue = comment("/pullcast deploy", false)
+  assert.equal((await deliver(app, "issue_comment", onIssue, { "x-github-delivery": "c-2" })).status, 204)
+  const lookalike = comment("/pullcast deployed")
+  assert.equal((await deliver(app, "issue_comment", lookalike, { "x-github-delivery": "c-3" })).status, 204)
+  const ok = comment("  /pullcast deploy\n")
+  assert.equal((await deliver(app, "issue_comment", ok, { "x-github-delivery": "c-4" })).status, 202)
+  assert.equal(jobCount(), 1)
+})
+
+test("installation events enqueue and ping answers without a job", async () => {
+  const { app, jobCount } = setup()
+  const install = { action: "created", installation: { id: 9 } }
+  assert.equal((await deliver(app, "installation", install, { "x-github-delivery": "i-1" })).status, 202)
+  const repos = { action: "added", installation: { id: 9 } }
+  assert.equal((await deliver(app, "installation_repositories", repos, { "x-github-delivery": "i-2" })).status, 202)
+  assert.equal((await deliver(app, "ping", { zen: "hi" }, { "x-github-delivery": "i-3" })).status, 200)
+  assert.equal(jobCount(), 2)
+})
+
+test("signed but malformed requests are rejected", async () => {
+  const { app, jobCount } = setup()
+  assert.equal((await deliver(app, "pull_request", opened, { "x-github-delivery": undefined })).status, 400)
+  assert.equal((await deliver(app, "pull_request", [1, 2])).status, 400)
+  const body = "{not json"
+  const res = await app.request("/webhooks/github", {
+    method: "POST",
+    body,
+    headers: { "x-github-event": "pull_request", "x-github-delivery": "m-1", "x-hub-signature-256": sign(body) },
+  })
+  assert.equal(res.status, 400)
+  assert.equal(jobCount(), 0)
+})
+
+test("healthz answers and no route sends CORS headers", async () => {
+  const { app } = setup()
+  const res = await app.request("/healthz", { headers: { origin: "https://evil.example" } })
+  assert.equal(res.status, 200)
+  const preflight = await app.request("/webhooks/github", {
+    method: "OPTIONS",
+    headers: { origin: "https://evil.example", "access-control-request-method": "POST" },
+  })
+  for (const r of [res, preflight]) {
+    assert.equal([...r.headers.keys()].filter((k) => k.startsWith("access-control-")).length, 0)
+  }
+})
