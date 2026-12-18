@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { ConfigError, evaluateConfig } from "../../src/config/evaluate.ts"
+import { ConfigError, type ConfigValue, evaluateConfig, FunctionMarker, PluginCall } from "../../src/config/evaluate.ts"
+
+type Obj = Record<string, ConfigValue>
 
 const header = `import { definePreview } from "pullcast"\nimport { qr } from "pullcast/plugins"\n`
 
-test("evaluates the spec's example config as data and keeps functions unrun", () => {
+test("evaluates the spec's example config as data and keeps functions unrun", async () => {
   globalThis.__pullcastRan = false
-  const config = evaluateConfig(`${header}
+  const config = await evaluateConfig(`${header}
 const port = 3000
 export default definePreview({
   provider: "the-keep",
@@ -28,9 +30,11 @@ export default definePreview({
   assert.equal(web.port, 3000)
   assert.equal(web.env.NEG, -1)
   assert.equal(web.fields[0].value, "{{url}}/admin")
-  assert.equal(web.fields[1].kind, "function")
+  assert.ok(web.fields[1] instanceof FunctionMarker)
   assert.match(web.fields[1].source, /__pullcastRan = true/)
-  assert.deepEqual(web.plugins[0], { kind: "plugin", name: "qr", options: null })
+  assert.ok(web.plugins[0] instanceof PluginCall)
+  assert.equal(web.plugins[0].name, "qr")
+  assert.equal(web.plugins[0].options, null)
   assert.equal(globalThis.__pullcastRan, false)
 })
 
@@ -64,18 +68,22 @@ const hostile: Record<string, string> = {
   "deep nesting": `export default ${"[".repeat(40)}${"]".repeat(40)}`,
   "huge array": `export default [${Array(1001).fill(0).join(",")}]`,
   "oversized source": `export default "${"a".repeat(300 * 1024)}"`,
+  "deep brackets": `export default ${"[".repeat(65)}`,
+  "infinite number": `export default { port: 1e999 }`,
+  "negative infinite number": `export default { port: -1e999 }`,
+  "renamed unknown export": `import { exec as qr } from "pullcast/plugins"\nexport default { plugins: [qr()] }`,
   "invalid syntax": `export default {`,
 }
 
 for (const [name, source] of Object.entries(hostile)) {
-  test(`rejects ${name}`, () => {
-    assert.throws(() => evaluateConfig(source), ConfigError)
+  test(`rejects ${name}`, async () => {
+    await assert.rejects(evaluateConfig(source), ConfigError)
   })
 }
 
-test("errors name the path and line", () => {
+test("errors name the path and line", async () => {
   try {
-    evaluateConfig(`export default {\n  apps: {\n    web: { port: process.env.PORT },\n  },\n}`)
+    await evaluateConfig(`export default {\n  apps: {\n    web: { port: process.env.PORT },\n  },\n}`)
     assert.fail("expected an error")
   } catch (error) {
     assert.ok(error instanceof ConfigError)
@@ -84,10 +92,47 @@ test("errors name the path and line", () => {
   }
 })
 
-test("the evaluated object has no prototype tricks", () => {
-  const config = evaluateConfig(`export default { toString: "x", hasOwnProperty: 1 }`) as Record<string, unknown>
+test("the evaluated objects have no prototype", async () => {
+  const config = (await evaluateConfig(`export default { apps: { web: {} }, toString: "x" }`)) as Obj
   assert.equal(config.toString, "x")
-  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(Object.getPrototypeOf(config), null)
+  assert.equal((config.apps as Obj).constructor, undefined)
+})
+
+test("objects shaped like markers stay plain data", async () => {
+  const config = (await evaluateConfig(
+    `export default { x: { kind: "function", source: "fetch()", line: 1 }, y: { kind: "plugin", name: "exec" } }`,
+  )) as Obj
+  assert.ok(!(config.x instanceof FunctionMarker))
+  assert.ok(!(config.y instanceof PluginCall))
+})
+
+test("charges every use of a const, so aliasing cannot grow past the limits", async () => {
+  const ref = (name: string) => Array(1000).fill(name).join(",")
+  const bomb = `const a0 = [${ref("0")}]\nconst a1 = [${ref("a0")}]\nconst a2 = [${ref("a1")}]\nexport default a2`
+  await assert.rejects(evaluateConfig(bomb), /too large/)
+  const chain = ["const c0 = []"]
+  for (let i = 1; i < 9000; i++) chain.push(`const c${i} = [c${i - 1}]`)
+  await assert.rejects(evaluateConfig(`${chain.join("\n")}\nexport default c8999`), /nested too deeply/)
+})
+
+test("a reused const is copied, not shared", async () => {
+  const config = (await evaluateConfig(`const base = { port: 3000 }\nexport default { api: base, web: base }`)) as Obj
+  assert.deepEqual(config.api, config.web)
+  assert.notEqual(config.api, config.web)
+})
+
+test("a config that breaks type stripping does not break the next one", async () => {
+  const hostile = `export default ${"!".repeat(100_000)}1`
+  await assert.rejects(evaluateConfig(hostile), ConfigError)
+  await assert.rejects(evaluateConfig(hostile), ConfigError)
+  assert.deepEqual({ ...((await evaluateConfig(`export default { a: 1 }`)) as object) }, { a: 1 })
+})
+
+test("a config that is slow to parse times out", async () => {
+  const slow = `export default () => /${"(?:(?<a>x)|(?<a>y))".repeat(13_000)}/`
+  await assert.rejects(evaluateConfig(slow, { timeoutMs: 500 }), /took longer than 500 ms/)
+  assert.deepEqual({ ...((await evaluateConfig(`export default { a: 1 }`)) as object) }, { a: 1 })
 })
 
 declare global {
