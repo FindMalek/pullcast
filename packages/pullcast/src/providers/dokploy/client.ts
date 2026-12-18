@@ -111,8 +111,23 @@ export class DokployClient {
       throw new ProviderError(`dokploy ${procedure}: request failed`, { cause: error })
     }
     const text = await res.text()
-    if (res.ok) return (text ? JSON.parse(text) : undefined) as T
+    if (res.ok) {
+      if (!text) return undefined as T
+      try {
+        return JSON.parse(text) as T
+      } catch (error) {
+        throw new ProviderError(`dokploy ${procedure}: answered ${res.status} with a body that is not JSON`, {
+          cause: error,
+        })
+      }
+    }
     const message = errorMessage(text) || res.statusText
+    if (res.status === 401 || res.status === 403)
+      throw new DokployHttpError(
+        procedure,
+        res.status,
+        `${message} (the API key must belong to a Dokploy owner or admin)`,
+      )
     if (res.status === 404) throw new NotFoundError(`dokploy ${procedure}: ${message}`)
     if (res.status === 429)
       throw new RateLimitedError(`dokploy ${procedure}: ${message}`, retryAfterMs(res.headers.get("retry-after")))

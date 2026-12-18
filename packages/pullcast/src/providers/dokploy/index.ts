@@ -211,7 +211,8 @@ export class DokployProvider implements ProviderAdapter {
   }
 
   /**
-   * Refuses while the app has a job queued or running: the upload wipes and replaces the app's code directory, so it would
+   * The check and the upload are not atomic, so callers must not deploy one app twice at once (the orchestrator keeps one
+   * build in flight per server). Refuses while the app has a job queued or running: the upload wipes and replaces the app's code directory, so it would
    * change what a queued job builds or pull files from under a running one.
    */
   async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
@@ -298,13 +299,9 @@ export class DokployProvider implements ProviderAdapter {
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error
     }
-    try {
-      await this.client.get("application.one", { applicationId: ref.id })
-    } catch (error) {
-      if (error instanceof NotFoundError) return
-      throw error
-    }
-    throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
+    // A wrong base URL also 404s, so "gone" is confirmed by the project listing, not by the 404 alone.
+    const listed = (await this.projectApps()).some((a) => a.applicationId === ref.id)
+    if (listed) throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
   }
 
   async snapshotContainers(ref: AppRef): Promise<ContainerInfo[]> {

@@ -93,7 +93,7 @@ test("railpack in a pnpm workspace builds and starts only the app's package", ()
   assert.throws(() => environmentBody("a", { build: { kind: "railpack", package: "web; rm" }, env: {} }), ProviderError)
 })
 
-test("secrets stay runtime-only unless marked as build args, and values survive dotenv parsing", () => {
+test("secrets stay runtime-only unless marked as build args, and values are quoted for dotenv", () => {
   const body = environmentBody("a", {
     build: { kind: "dockerfile", dockerfile: "Dockerfile" },
     env: {
@@ -107,6 +107,7 @@ test("secrets stay runtime-only unless marked as build args, and values survive 
   const line = (value: string) => () =>
     environmentBody("a", { build: { kind: "static", dir: "dist" }, env: { X: { value, buildArg: false } } })
   assert.throws(line("a\nb"), ProviderError)
+  assert.throws(line("pa${{ss"), ProviderError)
   assert.throws(line("'`\""), ProviderError)
 })
 

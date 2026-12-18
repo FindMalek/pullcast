@@ -310,3 +310,14 @@ test("image prune is refused unless the server is declared preview-only", async 
   await assert.rejects(adapter.pruneImages(), ProviderError)
   assert.equal(fake.calls.filter((c) => c.procedure.startsWith("settings.")).length, 0)
 })
+
+test("teardown does not take a 404 from delete as proof the app is gone", async () => {
+  const notFound: typeof fetch = (input, init) =>
+    String(input).includes("application.delete")
+      ? Promise.resolve(new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }))
+      : fetch(input, init)
+  const { fake, adapter } = await setup({ fetch: notFound })
+  const app = await adapter.ensureApp(spec())
+  await assert.rejects(adapter.teardown(app), ProviderError)
+  assert.ok(fake.apps.has(app.id))
+})

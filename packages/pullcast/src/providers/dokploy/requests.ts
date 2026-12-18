@@ -54,6 +54,8 @@ function railpackEnv(build: BuildSpec): Record<string, EnvVar> {
 /** Dokploy reads env with dotenv: quote so `#`, spaces and `$` survive, and refuse what dotenv can't carry. */
 function envLine(key: string, value: string): string {
   if (!ENV_KEY.test(key)) throw new ProviderError(`env name ${JSON.stringify(key)} is not a valid variable name`)
+  if (value.includes("${{"))
+    throw new ProviderError(`env ${key} contains \`\${{\`, which Dokploy resolves as a reference to another service`)
   if (/[\r\n]/.test(value)) throw new ProviderError(`env ${key} contains a line break, which Dokploy cannot store`)
   if (!value.includes("'")) return `${key}='${value}'`
   if (!value.includes("`")) return `${key}=\`${value}\``

@@ -382,7 +382,11 @@ export class FakeDokploy {
           .map(({ applicationId: _, ...row }) => row)
           .reverse()
       case "deployment.queueList":
-        return [...this.queue].reverse().map(({ code: _, ...job }) => job)
+        // Dokploy hides jobs of apps it can no longer resolve, such as one deleted mid-build.
+        return [...this.queue]
+          .reverse()
+          .filter((j) => this.apps.has(j.data.applicationId))
+          .map(({ code: _, ...job }) => job)
       case "deployment.readLogs": {
         const row = this.rows.find((r) => r.deploymentId === query.deploymentId)
         if (!row) throw new Fail(404, "Deployment not found")
