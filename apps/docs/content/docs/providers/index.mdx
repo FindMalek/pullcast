@@ -1,0 +1,41 @@
+---
+title: Providers
+description: The adapter contract every deployment platform implements.
+---
+
+A provider is the platform that builds and runs your previews. Pullcast talks to it through an adapter, and the orchestrator relies only on what the adapter declares.
+
+| Provider | Status |
+| --- | --- |
+| [Dokploy](/docs/providers/dokploy) | M1, first and primary target |
+| [Coolify](/docs/providers/coolify) | M3, claimed only after the contract suite passes on a live box |
+
+Kubernetes, Vercel, Railway and Fly adapters are out of scope.
+
+## The contract
+
+```ts
+export interface ProviderAdapter {
+  name: string
+  capabilities: { pinCommit: boolean; cancel: boolean; logStream: "stream" | "poll"; compose: boolean }
+  ensureApp(spec: AppSpec): Promise<AppRef> // create or update by name
+  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> // returns once the provider accepted the job
+  status(ref: DeployRef): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
+  cancel?(ref: DeployRef): Promise<void> // only when capabilities.cancel
+  streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
+  list(owner: InstanceTag): Promise<AppRef[]> // every app this instance owns
+  teardown(ref: AppRef): Promise<void> // only after a terminal status; verify gone
+}
+```
+
+- `ensureApp` looks up by name before creating, so a crash between create and saving the id finds the app on retry.
+- `list` returns every app this server instance owns. It drives reconcile and the idle sweep.
+- `teardown` is only called after a terminal status, and checks the app is really gone.
+
+## App names
+
+Provider apps are named `pc-<instance>-<repoId>-pr<n>-<app>`: a 6-character id minted at setup, the GitHub numeric repo id, the PR number and the app name. Two Pullcast servers can share one provider without touching each other's apps.
+
+## Adding a provider
+
+See [Contributing](/docs/contributing#adding-a-provider). Every adapter runs the same contract suite as the fake provider used in tests.

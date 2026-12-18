@@ -8,7 +8,7 @@ Every pull request gets a live URL per app, one sticky comment that updates in p
 npx pullcast init
 ```
 
-> Pre-release. The design lives in [SPEC.md](SPEC.md), progress on the [project board](https://github.com/users/FindMalek/projects).
+> Pre-release. Docs at [pullcast.findmalek.engineer](https://pullcast.findmalek.engineer), the design lives in [SPEC.md](SPEC.md), progress on the [project board](https://github.com/users/FindMalek/projects).
 
 ## What a PR gets
 
@@ -21,7 +21,7 @@ Plus custom fields (seeded logins, secrets folded away), plugins (Lighthouse, sc
 
 ## Self-hosting
 
-Pullcast is one container you run next to your provider. It registers its own GitHub App from a manifest, so setup is one click. See the docs (coming with the first release).
+Pullcast is one container you run next to your provider. It registers its own GitHub App from a manifest, so setup is one click. See the [self-hosting docs](https://pullcast.findmalek.engineer/docs/self-hosting).
 
 ## License
 
