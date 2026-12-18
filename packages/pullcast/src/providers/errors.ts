@@ -29,6 +29,9 @@ export class ArchiveTooLargeError extends ProviderError {
   }
 }
 
+/** The provider refused the archive's contents, such as symlink entries. */
+export class ArchiveRejectedError extends ProviderError {}
+
 /** Another app on the provider already serves the host; Traefik would split traffic between them. */
 export class HostConflictError extends ProviderError {
   readonly host: string

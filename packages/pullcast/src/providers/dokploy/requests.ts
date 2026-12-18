@@ -1,0 +1,128 @@
+import { ProviderError } from "../errors.ts"
+import type { AppSpec, BuildSpec, EnvVar } from "../types.ts"
+
+/** The railpack binary bundled with Dokploy v0.31.4; `null` makes Dokploy download `railpack-vnull` and fail. */
+export const DEFAULT_RAILPACK_VERSION = "0.15.4"
+
+/** Dokploy appends `-<6 random chars>` to `appName`, and Docker service names stop at 63. */
+const APP_NAME_BASE_LENGTH = 63 - 7
+
+const SECOND_NS = 1_000_000_000
+/** The path goes into a shell command, so it is kept to characters no shell reads. */
+const SHELL_SAFE_PATH = /^\/[A-Za-z0-9._~/-]*$/
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+const PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
+
+export function appNameBase(name: string): string {
+  return name.slice(0, APP_NAME_BASE_LENGTH).replace(/-+$/, "")
+}
+
+export function buildTypeBody(applicationId: string, build: BuildSpec, railpackVersion: string) {
+  const common = {
+    applicationId,
+    dockerfile: null as string | null,
+    dockerContextPath: null as string | null,
+    dockerBuildStage: null,
+    herokuVersion: null,
+    railpackVersion,
+  }
+  switch (build.kind) {
+    case "dockerfile":
+      return {
+        ...common,
+        buildType: "dockerfile",
+        dockerfile: build.dockerfile,
+        dockerContextPath: build.context ?? ".",
+      }
+    case "static":
+      return { ...common, buildType: "static", publishDirectory: build.dir, isStaticSpa: false }
+    case "railpack":
+      return { ...common, buildType: "railpack" }
+  }
+}
+
+/** Railpack runs the root build and finds no start command in a pnpm workspace unless both are set. */
+function railpackEnv(build: BuildSpec): Record<string, EnvVar> {
+  if (build.kind !== "railpack" || !build.package) return {}
+  if (!PACKAGE.test(build.package)) throw new ProviderError(`${JSON.stringify(build.package)} is not a package name`)
+  return {
+    RAILPACK_BUILD_CMD: { value: `pnpm --filter ${build.package}... build`, buildArg: false },
+    RAILPACK_START_CMD: { value: `pnpm --filter ${build.package} start`, buildArg: false },
+  }
+}
+
+/** Dokploy reads env with dotenv: quote so `#`, spaces and `$` survive, and refuse what dotenv can't carry. */
+function envLine(key: string, value: string): string {
+  if (!ENV_KEY.test(key)) throw new ProviderError(`env name ${JSON.stringify(key)} is not a valid variable name`)
+  if (/[\r\n]/.test(value)) throw new ProviderError(`env ${key} contains a line break, which Dokploy cannot store`)
+  if (!value.includes("'")) return `${key}='${value}'`
+  if (!value.includes("`")) return `${key}=\`${value}\``
+  if (!value.includes('"') && !value.includes("\\")) return `${key}="${value}"`
+  throw new ProviderError(`env ${key} mixes quote characters Dokploy's env parser cannot keep`)
+}
+
+export function environmentBody(applicationId: string, spec: Pick<AppSpec, "env" | "build">) {
+  const env = { ...spec.env, ...railpackEnv(spec.build) }
+  const keys = Object.keys(env).sort()
+  return {
+    applicationId,
+    env: keys.map((k) => envLine(k, env[k]!.value)).join("\n"),
+    buildArgs: keys
+      .filter((k) => env[k]!.buildArg)
+      .map((k) => envLine(k, env[k]!.value))
+      .join("\n"),
+    buildSecrets: null,
+    createEnvFile: false,
+  }
+}
+
+/**
+ * Without a check, Swarm swaps in a new container before it listens (502s) and keeps a crashing one.
+ * The probe tries wget, curl, then node, since previews ship whichever their base image has.
+ */
+export function healthCheckSwarm(port: number, health: string | undefined) {
+  if (!health) return { Test: ["NONE"] }
+  const path = health.startsWith("/") ? health : `/${health}`
+  if (!SHELL_SAFE_PATH.test(path))
+    throw new ProviderError(`health path ${JSON.stringify(health)} may only use letters, digits and ._~/-`)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ProviderError(`port ${port} is out of range`)
+  const url = `http://127.0.0.1:${port}${path}`
+  const probe = [
+    `wget -q -O /dev/null ${url}`,
+    `curl -fsS -o /dev/null ${url}`,
+    `node -e "fetch('${url}').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`,
+  ].join(" || ")
+  return {
+    Test: ["CMD-SHELL", `${probe} || exit 1`],
+    Interval: 5 * SECOND_NS,
+    Timeout: 3 * SECOND_NS,
+    StartPeriod: 60 * SECOND_NS,
+    Retries: 3,
+  }
+}
+
+export function updateBody(applicationId: string, spec: Pick<AppSpec, "memoryMb" | "port" | "health">) {
+  if (!Number.isSafeInteger(spec.memoryMb) || spec.memoryMb <= 0)
+    throw new ProviderError(`memoryMb must be a positive integer, got ${spec.memoryMb}`)
+  return {
+    applicationId,
+    memoryLimit: String(spec.memoryMb * 1024 * 1024),
+    healthCheckSwarm: healthCheckSwarm(spec.port, spec.health),
+  }
+}
+
+export interface DomainSettings {
+  https: boolean
+  certificateType: "letsencrypt" | "none" | "custom"
+}
+
+export function domainBody(spec: Pick<AppSpec, "host" | "port">, settings: DomainSettings) {
+  return {
+    host: spec.host,
+    path: "/",
+    port: spec.port,
+    https: settings.https,
+    certificateType: settings.certificateType,
+    domainType: "application",
+  }
+}

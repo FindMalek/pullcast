@@ -9,7 +9,11 @@ export interface AppKey {
   app: string
 }
 
-export type BuildSpec = { kind: "dockerfile"; dockerfile: string; context?: string } | { kind: "static"; dir: string }
+export type BuildSpec =
+  | { kind: "dockerfile"; dockerfile: string; context?: string }
+  | { kind: "static"; dir: string }
+  /** `package` scopes a pnpm workspace build and start to one package and its dependencies. */
+  | { kind: "railpack"; package?: string }
 
 export interface EnvVar {
   value: string
@@ -58,6 +62,8 @@ export interface DeployStatus {
   id?: string
   /** The commit the provider built, when it can tell; differs from the submitted sha if a later upload overwrote a queued job. */
   sha?: string
+  /** Builds ahead of this one in the provider's queue, when it exposes one. */
+  ahead?: number
   error?: string
 }
 
