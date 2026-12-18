@@ -148,7 +148,7 @@ M1: one provider app per PR per app, redeployed in place; the stable URL serves 
 - Previews share the provider network: documented; separate `serverId` recommended.
 - Cost caps per server: 20 live preview apps, 1 build in flight, `memory` per app (default 512 MB), drafts and bot PRs skipped by default, 14-day idle sweep with image prune.
 - Previews are same-site with the server: `__Host-` host-only cookies for session and OAuth state, non-GET and API requests rejected unless `Sec-Fetch-Site: same-origin` (Origin check when the header is absent); exempt: the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links opened from GitHub; CSRF tokens on mutations, no CORS. Docs recommend a separate registrable domain for previews; on the-keep sharing `findmalek.engineer` is an accepted personal-lab risk.
-- At rest: App key, webhook secret, provider keys, repo secrets encrypted with `PULLCAST_SECRET` (AES-256-GCM).
+- At rest: App key, webhook secret, provider keys, repo secrets encrypted with `PULLCAST_SECRET_KEY` (32 bytes, base64; AES-256-GCM). Without it, first boot generates a 0600 `secret.key` in the data dir; a wrong key, or a missing one once encrypted data exists, refuses to start.
 - App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, installation, installation_repositories.
 
 ## Repo layout
