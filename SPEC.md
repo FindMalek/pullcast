@@ -41,21 +41,15 @@ One container. Webhook receiver (HMAC) -> job queue (node:sqlite, keyed by PR, a
 
 ```ts
 export interface ProviderAdapter {
-  name: string;
-  capabilities: {
-    pinCommit: boolean;
-    cancelQueued: boolean;
-    cancelRunning: boolean;
-    logStream: "stream" | "poll";
-    compose: boolean;
-  };
-  ensureApp(spec: AppSpec): Promise<AppRef>; // create or update by name: build, env, build args, limits, domains
-  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef>; // returns once the provider accepted the job
-  status(ref: DeployRef): Promise<DeployStatus>; // pending | queued | building | ready | failed | canceled | lost
-  cancel?(ref: DeployRef): Promise<void>; // only when cancelQueued (job still waiting) or cancelRunning
-  streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>;
-  list(owner: InstanceTag): Promise<AppRef[]>; // every app this instance owns, for sweep and reconcile
-  teardown(ref: AppRef): Promise<void>; // only after a terminal status; verify gone
+  name: string
+  capabilities: { pinCommit: boolean; cancelQueued: boolean; cancelRunning: boolean; logStream: "stream" | "poll"; compose: boolean }
+  ensureApp(spec: AppSpec): Promise<AppRef> // create or update by name: build, env, build args, limits, domains
+  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> // returns once the provider accepted the job
+  status(ref: DeployRef): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
+  cancel?(ref: DeployRef): Promise<void> // only when cancelQueued (job still waiting) or cancelRunning
+  streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
+  list(owner: InstanceTag): Promise<AppRef[]> // every app this instance owns, for sweep and reconcile
+  teardown(ref: AppRef): Promise<void> // only after a terminal status; verify gone
 }
 ```
 
@@ -80,8 +74,8 @@ Coolify v4 (source-verified, no live box): create via `POST /applications/privat
 The server never executes it: types are stripped and the default export is evaluated as data (objects, arrays, strings, numbers, template literals, calls to known plugin factories). Functions are valid TypeScript but run only in the optional GitHub Action on the user's runner. Same-repo PRs read config from head (so a config PR previews itself); forks read it from base.
 
 ```ts
-import { definePreview } from "pullcast";
-import { qr, screenshot } from "pullcast/plugins";
+import { definePreview } from "pullcast"
+import { qr, screenshot } from "pullcast/plugins"
 
 export default definePreview({
   provider: "the-keep", // a connection the server allows for this repo
@@ -100,25 +94,18 @@ export default definePreview({
       dependsOn: ["api"],
       env: { NEXT_PUBLIC_API_URL: "{{apps.api.url}}" }, // non-secret, so also a build arg
       hooks: {
-        afterDeploy: {
-          request: "POST /api/dev/seed",
-          headers: { "x-seed-key": { secret: "SEED_KEY" } },
-        },
+        afterDeploy: { request: "POST /api/dev/seed", headers: { "x-seed-key": { secret: "SEED_KEY" } } },
       },
       fields: [
         { label: "Admin", value: "{{url}}/admin" },
         { label: "Login", value: "{{hooks.afterDeploy.email}}" },
-        {
-          label: "Password",
-          value: "{{hooks.afterDeploy.password}}",
-          secret: true,
-        },
+        { label: "Password", value: "{{hooks.afterDeploy.password}}", secret: true },
         async (ctx) => [{ label: "Bundle", value: await bundleSize(ctx) }], // Action only
       ],
       plugins: [qr(), screenshot({ paths: ["/", "/pricing"] })],
     },
   },
-});
+})
 ```
 
 - Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.<hook>.<key>}}`; `apps.<name>.url` is the dependency's preview URL for the same PR; unknown keys fail validation.
