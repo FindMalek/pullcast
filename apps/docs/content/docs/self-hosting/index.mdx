@@ -4,8 +4,8 @@ description: Run the Pullcast server as one Docker container next to your provid
 ---
 
 <Callout title="Ships in M1">
-  The image is published to `ghcr.io/findmalek/pullcast` from `main` once the server lands. Environment variable names
-  other than `PULLCAST_SECRET` may still change before then.
+  The image is published to `ghcr.io/findmalek/pullcast` from `main` once the server lands. The variables below match
+  the server code; anything not listed here may still change before M1.
 </Callout>
 
 Pullcast is one container: webhook receiver, queue, orchestrator, admin page and log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
@@ -29,14 +29,24 @@ services:
     volumes:
       - pullcast-data:/data
     environment:
-      PULLCAST_SECRET: ${PULLCAST_SECRET}
-      PULLCAST_URL: https://pullcast.example.com
+      PULLCAST_DATA_DIR: /data
+      PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY}
 
 volumes:
   pullcast-data:
 ```
 
-`PULLCAST_SECRET` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it once with `openssl rand -base64 32` and keep it: losing it means re-creating the App and re-entering every secret.
+## Environment
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `3000` | Port the server listens on. |
+| `HOST` | `0.0.0.0` | Interface to bind. |
+| `PULLCAST_DATA_DIR` | `./data` | Where the SQLite database lives. Use `/data` in the image and mount a volume there. |
+| `PULLCAST_SECRET_KEY` | generated | 32 bytes, base64. Encrypts secrets at rest. |
+| `PULLCAST_WEBHOOK_SECRET` | none | Webhook secret used until setup stores the App's own. |
+
+`PULLCAST_SECRET_KEY` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it with `openssl rand -base64 32`; it must decode to exactly 32 bytes. If it is unset, the server creates a random key in `secret.key` inside the data directory (mode `0600`) and reuses it on later boots, so the volume alone is enough. Either way, keep it: losing the key means re-creating the App and re-entering every secret.
 
 ## First boot
 

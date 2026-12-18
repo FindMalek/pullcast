@@ -49,7 +49,7 @@ Previews run on the provider's network next to whatever else runs there. Put pre
 
 ## Encryption at rest
 
-The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET` using AES-256-GCM.
+The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory.
 
 ## Reporting a vulnerability
 

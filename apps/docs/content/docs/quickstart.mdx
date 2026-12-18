@@ -19,18 +19,18 @@ You need:
 
 ### Run the Pullcast server
 
-Deploy the image with a volume for its SQLite database and a `PULLCAST_SECRET`:
+Deploy the image with a volume for its SQLite database:
 
 ```bash
 docker run -d --name pullcast \
   -p 3000:3000 \
   -v pullcast-data:/data \
-  -e PULLCAST_SECRET="$(openssl rand -base64 32)" \
-  -e PULLCAST_URL=https://pullcast.example.com \
+  -e PULLCAST_DATA_DIR=/data \
+  -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
   ghcr.io/findmalek/pullcast
 ```
 
-Put it behind HTTPS (Dokploy, Traefik, Caddy). GitHub has to reach `PULLCAST_URL` to deliver webhooks. Variable names other than `PULLCAST_SECRET` may still change before M1 ships; [Self-hosting](/docs/self-hosting) has the current list.
+Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe, or leave it out and the server keeps a generated one in the volume. All variables are in [Self-hosting](/docs/self-hosting#environment).
 
 </Step>
 <Step>
