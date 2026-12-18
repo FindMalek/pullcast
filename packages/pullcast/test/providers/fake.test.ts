@@ -31,6 +31,18 @@ export function fakeHarness(
       store.loseNextCreate = true
     },
     settle: async () => adapter.drain(),
+    untilBuilding: async (deploy) => {
+      while (store.deploys.find((d) => d.id === deploy.id)?.state === "queued" && adapter.advance()) {}
+    },
+    createForeignApp: async (host) => {
+      const id = store.id("foreign")
+      const ref = { instance: "", repoId: 0, pr: 0, app: "website", id, name: "website-production" }
+      store.apps.set(id, { ref, spec: { ...spec(), ...ref, host } })
+      return async () => {
+        store.apps.delete(id)
+      }
+    },
+    overwritesQueuedUpload: true,
     archive: new TextEncoder().encode("ok"),
     failingArchive: FAKE_FAILING_ARCHIVE,
     spec,

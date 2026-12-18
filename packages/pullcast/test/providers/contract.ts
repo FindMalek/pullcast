@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
-import { HostConflictError } from "../../src/providers/errors.ts"
+import { HostConflictError, NotFoundError } from "../../src/providers/errors.ts"
 import {
   type AppKey,
   type AppRef,
   type AppSpec,
+  type DeployRef,
   MAX_APP_NAME_LENGTH,
   type ProviderAdapter,
 } from "../../src/providers/types.ts"
@@ -18,6 +19,12 @@ export interface ContractHarness {
   loseNextCreateResponse(): void
   /** Waits until the provider has finished every submitted build (polls a real provider, drains a fake). */
   settle(): Promise<void>
+  /** Waits until `deploy` is building (polls a real provider, steps a fake), leaving it unfinished. */
+  untilBuilding(deploy: DeployRef): Promise<void>
+  /** Creates an app outside Pullcast's naming that serves `host`; returns its cleanup. */
+  createForeignApp(host: string): Promise<() => Promise<void>>
+  /** Whether an upload replaces the code of a job still queued for the same app (Dokploy does). */
+  overwritesQueuedUpload: boolean
   /** A zip that builds into an app answering on `spec.port`. */
   archive: Uint8Array
   /** A zip whose build fails. */
@@ -84,6 +91,8 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     const again = await h.adapter.ensureApp(h.spec({ port: 4000 }))
     assert.equal(again.id, first.id)
     assert.equal((await h.describe(first)).port, 4000)
+    await h.adapter.ensureApp(h.spec({ host: "moved.preview.test" }))
+    assert.equal((await h.describe(first)).host, "moved.preview.test")
     assert.equal((await h.adapter.list(h.spec())).filter((r) => r.name === first.name).length, 1)
   })
 
@@ -97,13 +106,22 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
 
   contract("a crash between create and persist leaves one app that the retry finds", async (h, track) => {
     h.loseNextCreateResponse()
-    await assert.rejects(h.adapter.ensureApp(h.spec()))
+    const before = await h.adapter.ensureApp(h.spec()).catch(() => undefined)
     const fresh = await h.restart()
     const retried = track(await fresh.ensureApp(h.spec()))
+    if (before) assert.equal(before.id, retried.id)
     assert.deepEqual(
       (await fresh.list(h.spec())).filter((r) => r.name === retried.name).map((r) => r.id),
       [retried.id],
     )
+  })
+
+  contract("concurrent ensureApp calls for one name create one app", async (h, track) => {
+    const [a, b] = await Promise.all([h.adapter.ensureApp(h.spec()), h.adapter.ensureApp(h.spec())])
+    track(a)
+    track(b)
+    assert.equal(a.id, b.id)
+    assert.equal((await h.adapter.list(h.spec())).filter((r) => r.name === a.name).length, 1)
   })
 
   contract("every name ensureApp writes is listed, and invalid keys write nothing", async (h, track) => {
@@ -145,6 +163,19 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     track(await h.adapter.ensureApp(h.spec({ app: "web", host: "taken.preview.test" })))
     await assert.rejects(h.adapter.ensureApp(h.spec({ app: "api", host: "taken.preview.test" })), HostConflictError)
     assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.app === "api"))
+    await assert.rejects(
+      h.adapter.ensureApp(h.spec({ instance: "zzzzzz", host: "taken.preview.test" })),
+      HostConflictError,
+    )
+  })
+
+  contract("ensureApp refuses a host a non-Pullcast app uses", async (h) => {
+    const remove = await h.createForeignApp("foreign.preview.test")
+    try {
+      await assert.rejects(h.adapter.ensureApp(h.spec({ host: "foreign.preview.test" })), HostConflictError)
+    } finally {
+      await remove()
+    }
   })
 
   contract("list only returns apps of the asking instance", async (h, track) => {
@@ -163,6 +194,21 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     const status = await h.adapter.status(deploy)
     assert.equal(status.state, "ready")
     if (status.sha !== undefined) assert.equal(status.sha, sha("a"))
+  })
+
+  contract("deploy to an app that is gone throws NotFoundError", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    await h.adapter.teardown(app)
+    await assert.rejects(h.adapter.deploy(app, { sha: sha("a"), archive: h.archive }), NotFoundError)
+  })
+
+  contract("status reports the sha actually built when an upload overwrote a queued job", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const first = await h.adapter.deploy(app, { sha: sha("1"), archive: h.archive })
+    await h.adapter.deploy(app, { sha: sha("2"), archive: h.archive })
+    await h.settle()
+    const built = (await h.adapter.status(first)).sha
+    if (built !== undefined) assert.equal(built, h.overwritesQueuedUpload ? sha("2") : sha("1"))
   })
 
   contract("a failing build reaches failed", async (h, track) => {
@@ -194,6 +240,21 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     assert.ok(lines.length > 0)
   })
 
+  contract("streamLogs follows a running build until it ends", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("f"), archive: h.archive })
+    const following = drainLogs(h.adapter.streamLogs(deploy, new AbortController().signal))
+    await sleep(20)
+    await h.settle()
+    const followed = await within(timeoutMs, following, "streamLogs")
+    const full = await within(
+      timeoutMs,
+      drainLogs(h.adapter.streamLogs(deploy, new AbortController().signal)),
+      "streamLogs",
+    )
+    assert.deepEqual(followed, full)
+  })
+
   contract("streamLogs stops when aborted mid-build", async (h, track) => {
     const app = track(await h.adapter.ensureApp(h.spec()))
     const deploy = await h.adapter.deploy(app, { sha: sha("f"), archive: h.archive })
@@ -204,13 +265,14 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     await within(timeoutMs, following, "aborted streamLogs")
   })
 
-  contract("teardown during a running build waits for it to finish, then deletes", async (h, track) => {
+  contract("teardown waits through queued and building, then deletes", async (h, track) => {
     const app = track(await h.adapter.ensureApp(h.spec()))
-    await h.adapter.deploy(app, { sha: sha("g"), archive: h.archive })
+    const deploy = await h.adapter.deploy(app, { sha: sha("g"), archive: h.archive })
     let done = false
     const teardown = h.adapter.teardown(app).then(() => {
       done = true
     })
+    await h.untilBuilding(deploy)
     await sleep(20)
     assert.equal(done, false, "teardown returned while the build was running")
     assert.ok(
