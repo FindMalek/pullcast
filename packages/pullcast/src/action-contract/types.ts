@@ -17,6 +17,7 @@ export const LIMITS = {
   itemPath: 200,
   imageBytes: 2 * 1024 * 1024,
   imageBytesTotal: 8 * 1024 * 1024,
+  imagesPerRequest: 20,
   repoFullName: 140,
 } as const
 
@@ -83,6 +84,7 @@ export type ActionErrorCode =
   | "invalid_token"
   | "token_expired"
   | "replayed_token"
+  | "keys_unavailable"
   | "claims_mismatch"
   | "repo_not_installed"
   | "preview_not_found"
@@ -99,6 +101,7 @@ export const ACTION_ERROR_STATUS: Record<ActionErrorCode, number> = {
   invalid_token: 401,
   token_expired: 401,
   replayed_token: 401,
+  keys_unavailable: 503,
   claims_mismatch: 403,
   repo_not_installed: 403,
   preview_not_found: 404,

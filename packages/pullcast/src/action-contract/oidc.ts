@@ -4,6 +4,8 @@ import { ActionContractError } from "./types.ts"
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 export const GITHUB_OIDC_JWKS_URL = `${GITHUB_OIDC_ISSUER}/.well-known/jwks`
 
+export const DEFAULT_SKEW_SECONDS = 60
+
 const MAX_TOKEN_LENGTH = 8192
 const MAX_JWKS_BYTES = 256 * 1024
 const B64URL_RE = /^[A-Za-z0-9_-]+$/
@@ -33,6 +35,7 @@ export interface JwksCacheOptions {
   url?: string
   fetch?: typeof fetch
   ttlMs?: number
+  maxStaleMs?: number
   minRefetchIntervalMs?: number
   timeoutMs?: number
   now?: () => number
@@ -42,11 +45,13 @@ export class JwksCache {
   readonly #url: string
   readonly #fetch: typeof fetch
   readonly #ttlMs: number
+  readonly #maxStaleMs: number
   readonly #minRefetchIntervalMs: number
   readonly #timeoutMs: number
   readonly #now: () => number
   #keys = new Map<string, KeyObject>()
-  #fetchedAt = Number.NEGATIVE_INFINITY
+  #loadedAt = Number.NEGATIVE_INFINITY
+  #nextRefreshAt = Number.NEGATIVE_INFINITY
   #missRefetchAt = Number.NEGATIVE_INFINITY
   #inflight: Promise<void> | null = null
 
@@ -54,15 +59,23 @@ export class JwksCache {
     this.#url = options.url ?? GITHUB_OIDC_JWKS_URL
     this.#fetch = options.fetch ?? globalThis.fetch
     this.#ttlMs = options.ttlMs ?? 60 * 60 * 1000
+    this.#maxStaleMs = options.maxStaleMs ?? 24 * 60 * 60 * 1000
     this.#minRefetchIntervalMs = options.minRefetchIntervalMs ?? 60 * 1000
     this.#timeoutMs = options.timeoutMs ?? 5000
     this.#now = options.now ?? Date.now
   }
 
   async getKey(kid: string): Promise<KeyObject | null> {
-    if (this.#now() - this.#fetchedAt >= this.#ttlMs) await this.#refresh()
+    let refreshed = false
+    if (this.#now() >= this.#nextRefreshAt) {
+      await this.#refresh()
+      refreshed = true
+    }
+    if (this.#now() - this.#loadedAt > this.#maxStaleMs) {
+      throw new ActionContractError("keys_unavailable", "could not load GitHub's signing keys")
+    }
     const cached = this.#keys.get(kid)
-    if (cached) return cached
+    if (cached || refreshed) return cached ?? null
     if (this.#now() - this.#missRefetchAt < this.#minRefetchIntervalMs) return null
     this.#missRefetchAt = this.#now()
     await this.#refresh()
@@ -76,8 +89,7 @@ export class JwksCache {
     try {
       await this.#inflight
     } catch {
-      this.#fetchedAt = Math.max(this.#fetchedAt, this.#now() - this.#ttlMs + this.#minRefetchIntervalMs)
-      if (this.#keys.size === 0) throw new ActionContractError("invalid_token", "could not load signing keys")
+      this.#nextRefreshAt = Math.max(this.#nextRefreshAt, this.#now() + this.#minRefetchIntervalMs)
     }
   }
 
@@ -102,7 +114,8 @@ export class JwksCache {
     }
     if (keys.size === 0) throw new Error("JWKS has no usable keys")
     this.#keys = keys
-    this.#fetchedAt = this.#now()
+    this.#loadedAt = this.#now()
+    this.#nextRefreshAt = this.#loadedAt + this.#ttlMs
   }
 }
 
@@ -155,7 +168,7 @@ export async function verifyGithubOidcToken(token: string, options: VerifyOidcOp
   if (!audOk) invalid("wrong audience")
 
   const now = Math.floor((options.now ?? Date.now)() / 1000)
-  const skew = options.skewSeconds ?? 60
+  const skew = options.skewSeconds ?? DEFAULT_SKEW_SECONDS
   for (const name of ["exp", "iat"] as const) {
     if (typeof claims[name] !== "number" || !Number.isFinite(claims[name])) invalid(`missing ${name}`)
   }

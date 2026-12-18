@@ -1,6 +1,11 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { LIMITS, parseActionResultsJson, parseActionResultsRequest } from "../../src/action-contract/index.ts"
+import {
+  checkContentLength,
+  LIMITS,
+  parseActionResultsJson,
+  parseActionResultsRequest,
+} from "../../src/action-contract/index.ts"
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]).toString("base64")
 
@@ -91,4 +96,24 @@ test("rejects images over the total budget", () => {
 
 test("rejects an oversized raw body before parsing", () => {
   assert.throws(() => parseActionResultsJson(" ".repeat(LIMITS.bodyBytes + 1)), { code: "payload_too_large" })
+})
+
+test("rejects control, bidi, lone surrogate and comment text in fields", () => {
+  for (const value of ["a\u0000b", "a‮b", "a\ud800b", "x<!--y", "line\nbreak"]) {
+    invalid(body({ api: { fields: [{ label: "a", value }], plugins: [] } }), /value/)
+  }
+})
+
+test("caps images per request", () => {
+  const item = { label: "x", image: { contentType: "image/png", base64: PNG } }
+  const plugins = [
+    { plugin: "screenshot", items: Array(10).fill(item) },
+    { plugin: "shots", items: Array(10).fill(item) },
+  ]
+  invalid(body({ api: { fields: [], plugins } }), /at most 20 images/)
+})
+
+test("rejects a Content-Length over the cap before reading", () => {
+  assert.throws(() => checkContentLength(String(LIMITS.bodyBytes + 1)), { code: "payload_too_large" })
+  assert.throws(() => checkContentLength("-1"), { code: "invalid_request" })
 })

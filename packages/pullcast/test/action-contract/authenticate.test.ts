@@ -5,6 +5,7 @@ import {
   type ActionPreviewLookup,
   type ActionTarget,
   authorizeAction,
+  checkActionClaims,
   GITHUB_OIDC_ISSUER,
   JwksCache,
   MemoryReplayStore,
@@ -49,6 +50,7 @@ function mint(claims: Record<string, unknown> = {}, key: { kid: string; privateK
     ref: "refs/pull/7/merge",
     head_ref: "feature",
     base_ref: "main",
+    // from GitHub's docs, not yet checked against a real token: for pull_request, `sha` is the merge commit
     sha: MERGE,
     ...claims,
   }
@@ -60,24 +62,30 @@ function mint(claims: Record<string, unknown> = {}, key: { kid: string; privateK
 const FRESH_MERGE = "f".repeat(40)
 
 const lookup: ActionPreviewLookup = {
-  isInstalled: (id) => id === 42,
+  isInstalled: (id) => id === 42 || id === 43,
+  allowsPullRequestTarget: (id) => id === 43,
   findPreview: (_id, pr) =>
-    pr === 7 ? { headSha: HEAD, headRef: "feature", mergeSha: MERGE, baseRef: "main", apps: ["web"] } : null,
+    pr === 7 ? { headSha: HEAD, headRef: "feature", mergeSha: MERGE, defaultBranch: "main", apps: ["web"] } : null,
   isMergeCommitOf: (_id, mergeSha, headSha) => mergeSha === FRESH_MERGE && headSha === HEAD,
 }
 
+const PRT_CLAIMS = { event_name: "pull_request_target", ref: "refs/heads/main", sha: "c".repeat(40) }
+const OPTED_IN = { repository_id: "43", repository: "octo/opted" }
+
 const target: ActionTarget = { repo: { id: 42, fullName: "octo/site" }, pr: 7, sha: HEAD, apps: ["web"] }
+const optedTarget: ActionTarget = { ...target, repo: { id: 43, fullName: "octo/opted" } }
 
 function setup(keys: object[] = [keyA.jwk]) {
   const clock = { now: NOW }
   const now = () => clock.now
   const jwks = fakeJwks(keys, now)
   const replay = new MemoryReplayStore(now)
+  const options = { audience: AUDIENCE, jwks: jwks.cache, now, lookup, replay }
   const auth = async (token: string, t: ActionTarget = target) => {
-    const claims = await verifyActionToken(`Bearer ${token}`, { audience: AUDIENCE, jwks: jwks.cache, now })
-    return { claims, preview: await authorizeAction(claims, t, { lookup, replay }) }
+    const claims = await verifyActionToken(`Bearer ${token}`, options)
+    return { claims, preview: await authorizeAction(claims, t, options) }
   }
-  return { jwks, auth, clock }
+  return { jwks, auth, clock, options }
 }
 
 test("accepts a valid pull_request token bound to the preview", async () => {
@@ -87,9 +95,18 @@ test("accepts a valid pull_request token bound to the preview", async () => {
   assert.equal(preview.headSha, HEAD)
 })
 
-test("accepts pull_request_target from the base branch", async () => {
+test("refuses pull_request_target unless the repo opted in", async () => {
   const { auth } = setup()
-  await auth(mint({ event_name: "pull_request_target", ref: "refs/heads/main", sha: "c".repeat(40) }))
+  await assert.rejects(auth(mint(PRT_CLAIMS)), { code: "claims_mismatch", message: /not enabled/ })
+  await auth(mint({ ...PRT_CLAIMS, ...OPTED_IN }), optedTarget)
+})
+
+test("checks install and event from the claims alone, before the body", async () => {
+  const { options } = setup()
+  const stranger = await verifyActionToken(`Bearer ${mint({ repository_id: "999" })}`, options)
+  await assert.rejects(checkActionClaims(stranger, options), { code: "repo_not_installed" })
+  const dispatch = await verifyActionToken(`Bearer ${mint({ event_name: "workflow_dispatch" })}`, options)
+  await assert.rejects(checkActionClaims(dispatch, options), { code: "claims_mismatch" })
 })
 
 test("rejects a token for another audience", async () => {
@@ -160,10 +177,10 @@ test("rejects a token whose sha is not a merge commit of the head", async () => 
   await assert.rejects(auth(mint({ sha: HEAD })), { code: "claims_mismatch", message: /sha/ })
 })
 
-test("rejects a pull_request_target token from another PR's branch", async () => {
+test("rejects an opted-in pull_request_target token from another PR's branch", async () => {
   const { auth } = setup()
-  const claims = { event_name: "pull_request_target", ref: "refs/heads/main", head_ref: "other" }
-  await assert.rejects(auth(mint(claims)), { code: "claims_mismatch", message: /head_ref/ })
+  const claims = { ...PRT_CLAIMS, ...OPTED_IN, head_ref: "other" }
+  await assert.rejects(auth(mint(claims), optedTarget), { code: "claims_mismatch", message: /head_ref/ })
 })
 
 test("rejects a token for another pull request", async () => {
@@ -202,8 +219,34 @@ test("rejects a replayed jti", async () => {
 })
 
 test("rejects a missing bearer header", async () => {
-  const { jwks } = setup()
-  await assert.rejects(verifyActionToken(undefined, { audience: AUDIENCE, jwks: jwks.cache }), {
-    code: "invalid_token",
-  })
+  const { options } = setup()
+  await assert.rejects(verifyActionToken(undefined, options), { code: "invalid_token" })
+})
+
+test("fetches once when the TTL expired and the kid is unknown", async () => {
+  const { jwks, auth, clock } = setup()
+  await auth(mint())
+  clock.now += 60 * 60 * 1000
+  const token = mint({ iat: clock.now / 1000, exp: clock.now / 1000 + 300 }, keyB)
+  await assert.rejects(auth(token), { message: /unknown signing key/ })
+  assert.equal(jwks.state.calls, 2)
+})
+
+test("fails with keys_unavailable once cached keys are a day stale", async () => {
+  const clock = { now: NOW }
+  const now = () => clock.now
+  let up = true
+  const fetch = (async () => {
+    if (!up) throw new Error("down")
+    return new Response(JSON.stringify({ keys: [keyA.jwk] }))
+  }) as typeof globalThis.fetch
+  const jwks = new JwksCache({ fetch, now })
+  const options = { audience: AUDIENCE, jwks, now, lookup, replay: new MemoryReplayStore(now) }
+  const fresh = () => `Bearer ${mint({ iat: clock.now / 1000, exp: clock.now / 1000 + 300 })}`
+  await verifyActionToken(fresh(), options)
+  up = false
+  clock.now += 2 * 60 * 60 * 1000
+  await verifyActionToken(fresh(), options)
+  clock.now += 23 * 60 * 60 * 1000
+  await assert.rejects(verifyActionToken(fresh(), options), { code: "keys_unavailable" })
 })
