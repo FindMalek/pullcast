@@ -24,7 +24,7 @@ const ROWS: { app: string; status: Status; host?: string; updated: string }[] = 
 const FIELDS: [string, string, boolean][] = [
   ["Admin", "web-shop-pr42.preview.example.com/admin", false],
   ["Login", "demo+pr42@example.com", false],
-  ["Password", "on the log page", true],
+  ["Password", "on the log page (M2)", true],
 ]
 
 const CHECKS: [string, Status][] = [
@@ -42,9 +42,12 @@ function Dot({ status }: { status: Status }) {
 export function PrComment() {
   return (
     <figure className="border-t bg-card">
-      <figcaption className="sr-only">
-        Example of the pull request comment Pullcast keeps up to date: four apps, two ready with preview links, one
-        building, one queued.
+      <figcaption className="flex items-center gap-3 border-b px-4 py-2 font-mono text-muted-foreground text-xs uppercase tracking-widest sm:px-6">
+        <span>Design preview</span>
+        <span aria-hidden className="h-px w-6 bg-border" />
+        <span className="normal-case tracking-normal">
+          a mock of the planned comment, not a live build. Four apps: two ready, one building, one queued.
+        </span>
       </figcaption>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-4 py-3 text-sm sm:px-6">
         <span aria-hidden className="flex size-6 items-center justify-center border bg-foreground">
@@ -117,7 +120,7 @@ export function PrComment() {
 
         <details className="border">
           <summary className="cursor-pointer px-3 py-2 text-muted-foreground outline-offset-[-2px] hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-            Previous deploys (2)
+            Previous deploys (2) · M3
           </summary>
           <ul className="space-y-1 border-t px-3 py-2 font-mono text-xs">
             <li>

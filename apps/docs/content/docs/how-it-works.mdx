@@ -19,7 +19,7 @@ The provider builds the exact commit from a zip Pullcast uploads. Pullcast never
 ## On every push
 
 1. The comment appears with every app `Queued` and its position in the queue, plus a check run per app.
-2. Each app moves to `Building` with a link to its live log.
+2. Each app moves to `Building` with a link to its log. The live log page, streaming the build, ships in M2 ([#16](https://github.com/FindMalek/pullcast/issues/16)).
 3. When the provider reports success and the health probe passes on the new container, the app is `Ready` and the stable URL serves the new commit.
 4. [Hooks](/docs/hooks) run (M2) and [fields](/docs/fields) fill in.
 
@@ -43,7 +43,7 @@ A provider saying "done" is not enough. Before each deploy Pullcast snapshots th
 
 ## The comment
 
-One comment per PR, edited in place, never a new one per push. It holds a row per app (status, stable URL, log link, updated time), your fields, and a "previous deploys" fold.
+One comment per PR, edited in place, never a new one per push. It holds a row per app (status, stable URL, log link, updated time), and your fields. A "previous deploys" fold with a URL per earlier commit comes with per-commit URLs in M3 ([#21](https://github.com/FindMalek/pullcast/issues/21)).
 
 The comment carries a hidden marker with its own state, but it is only a display cache: Pullcast reads it only from comments authored by its own App, and never takes provider ids from it. The database and the provider are the source of truth. Writes are serialised per PR and debounced by 2 seconds.
 
@@ -59,13 +59,13 @@ Preview hosts are `<app>-<repo>-pr<n>` under your wildcard domain, for example `
 In M1 there is one provider app per PR per app, redeployed in place: the URL always serves the newest successful build.
 
 <Callout title="Coming in M3">
-  Immutable per-commit URLs such as `web-pr-12-a1b2c3d`, kept for the last `retain` commits (default 2). Per-commit
+  Immutable per-commit URLs such as `web-shop-pr42-a1b2c3d`, kept for the last `retain` commits (default 2). Per-commit
   previews share backing services, so a migration on a newer commit can break an older one.
 </Callout>
 
 ## Teardown
 
-When the PR closes: unsubmitted jobs are dropped, running builds finish, then every app is deleted on the provider, deployments are marked inactive, the `afterTeardown` hook runs and the comment says `Torn down`. Pullcast never deletes an app while it is building.
+When the PR closes: unsubmitted jobs are dropped, running builds finish, the `beforeTeardown` hook runs while the preview is still up, then every app is deleted on the provider, deployments are marked inactive and the comment says `Torn down`. Pullcast never deletes an app while it is building.
 
 <Callout title="Coming in M2">
   Reconcile on startup and hourly: open PRs are compared against the database and the provider, missed webhooks are

@@ -1,6 +1,6 @@
 ---
 title: Hooks
-description: Declarative HTTP requests to the preview after deploy and before teardown.
+description: Declarative HTTP requests to the preview after each deploy and before teardown.
 ---
 
 <Callout title="Coming in M2">HTTP hooks and the fields they fill in ship in M2.</Callout>
@@ -27,11 +27,11 @@ web: {
 | Hook | When |
 | --- | --- |
 | `afterDeploy` | After the app is `Ready`, on every successful deploy. |
-| `afterTeardown` | After the preview is deleted, when the PR closes. |
+| `beforeTeardown` | When the PR closes, after running builds finish and before the preview is deleted. Use it to clean up external state. |
 
 ## The request
 
-`request` is `"<METHOD> <path>"`. There is no host: the request always goes to the app's own preview host. Header values can be strings, templates or `{ secret: "NAME" }`.
+`request` is `"<METHOD> <path>"`. There is no host: the request always goes to the app's own preview host. That is why there is no hook after teardown: by then the host is gone. Header values can be strings, templates or `{ secret: "NAME" }`.
 
 The response, if it is JSON, becomes `{{hooks.<name>.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`.
 

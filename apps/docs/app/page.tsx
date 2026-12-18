@@ -1,8 +1,8 @@
 import { ArrowRightIcon, ArrowUpRightIcon } from "lucide-react"
 import Link from "next/link"
 import type { ReactNode } from "react"
-import { CopyCommand } from "@/components/copy-command"
 import { Box, Lead } from "@/components/landing/box"
+import { ComingSoon } from "@/components/landing/coming-soon"
 import { PrComment } from "@/components/landing/pr-comment"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { SITE } from "@/lib/site"
@@ -13,12 +13,12 @@ const FOCUS = "outline-offset-[-2px] focus-visible:outline-2 focus-visible:outli
 const FEATURES: { title: string; body: ReactNode; href: string }[] = [
   {
     title: "One preview per app",
-    body: "Reads apps from your pnpm or turborepo workspace. Each app gets its own URL, check run and deployment, built in dependsOn order.",
+    body: "Each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init (M2) writes your workspace apps into the config; the server never guesses.",
     href: "/docs/apps",
   },
   {
     title: "Your server, your bill",
-    body: "Deploys through Dokploy today, Coolify next. One build in flight per server, so previews never flood your build queue.",
+    body: "Dokploy first (M1), Coolify next (M3). At most one preview build in flight per server, queued by Pullcast, not dumped on your provider.",
     href: "/docs/providers",
   },
   {
@@ -89,7 +89,7 @@ export default function HomePage() {
               {SITE.pitch} One GitHub App, one config file, and every PR gets a URL per app and a comment that keeps
               itself up to date.
             </p>
-            <CopyCommand />
+            <ComingSoon />
             <div className="flex flex-wrap justify-center gap-3 font-mono text-xs">
               <Link
                 href="/docs/quickstart"
@@ -116,8 +116,8 @@ export default function HomePage() {
 
         <Box index="01" label="the comment" title="One comment per PR, edited in place.">
           <Lead>
-            Status per app, the stable preview URL, live log links, fields from your hooks and a fold with earlier
-            commits. Secrets never land here: they wait on the log page behind GitHub sign-in.
+            Status per app, the stable preview URL, log links and fields from your hooks. The live log page (M2) and the
+            fold with earlier commits (M3) come later. Secrets never land in the comment.
           </Lead>
           <PrComment />
         </Box>
@@ -146,18 +146,18 @@ export default function HomePage() {
           </div>
         </Box>
 
-        <Box index="03" label="quickstart" title="Init, commit, open a PR.">
+        <Box index="03" label="quickstart" title="Config, commit, open a PR.">
           <Lead>
-            <code className="font-mono text-foreground text-sm">pullcast init</code> finds the apps in your workspace,
-            writes them into <code className="font-mono text-foreground text-sm">pullcast.config.ts</code> and checks
-            the connection to your Pullcast server. The PR that adds the config previews itself.
+            List your apps in <code className="font-mono text-foreground text-sm">pullcast.config.ts</code>. From M2,{" "}
+            <code className="font-mono text-foreground text-sm">pullcast init</code> writes it for you from your
+            workspace and checks the connection to your server. The PR that adds the config previews itself.
           </Lead>
           <div className="grid border-t md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] md:divide-x">
             <ol className="space-y-4 p-6 text-sm sm:p-8">
               {[
                 "Run the Pullcast server next to Dokploy and create its GitHub App in one click.",
                 "Install the App on your repo.",
-                "Run npx pullcast init in the repo root.",
+                "Write pullcast.config.ts, or run npx pullcast init once it ships in M2.",
                 "Open a pull request with the config.",
               ].map((step, i) => (
                 <li key={step} className="grid grid-cols-[1.75rem_1fr] items-baseline">
@@ -185,14 +185,26 @@ export default function HomePage() {
           </h2>
           <p className="relative max-w-md text-muted-foreground text-sm leading-relaxed">
             Pullcast is in early development and not on npm yet. Follow the{" "}
-            <Link href="/docs/roadmap" className="underline underline-offset-2 hover:text-foreground">
+            <Link
+              href="/docs/roadmap"
+              className="underline underline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            >
               roadmap
             </Link>{" "}
             or star the repo to hear about the first release.
           </p>
-          <div className="relative flex w-full justify-center">
-            <CopyCommand />
-          </div>
+          <a
+            href={`${SITE.github}/releases`}
+            target="_blank"
+            rel="noreferrer"
+            className={`group relative flex items-center gap-2 border bg-background px-5 py-2.5 font-mono text-xs transition-colors hover:bg-accent ${FOCUS}`}
+          >
+            Watch releases on GitHub
+            <ArrowUpRightIcon
+              aria-hidden
+              className="size-3.5 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
+            />
+          </a>
         </section>
       </main>
 

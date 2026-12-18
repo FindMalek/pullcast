@@ -272,3 +272,11 @@
     opacity: 1;
   }
 }
+
+/* step headings sit inside the numbered rail, not as section breaks */
+.docs-prose .docs-step h2 {
+  margin: 0 0 0.75rem;
+  padding-top: 0;
+  border-top: 0;
+  font-size: 1.125rem;
+}

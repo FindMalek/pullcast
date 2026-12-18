@@ -52,6 +52,11 @@ Functions are valid TypeScript, for example a function [field](/docs/fields), bu
 | `skip.bots` | `boolean` | `true` | Skip PRs opened by bots (Dependabot, Renovate). |
 | `skip.paths` | `string[]` | `[]` | Skip when every changed file matches one of these globs. |
 
+<Callout title="Coming in M2">
+  The `skip` policy ships in M2 ([#15](https://github.com/FindMalek/pullcast/issues/15)). Until then every non-fork PR
+  of a configured repo deploys.
+</Callout>
+
 ## Templates
 
 String values can use `{{...}}` templates, filled in per PR:

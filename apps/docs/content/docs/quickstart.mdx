@@ -17,7 +17,7 @@ You need:
 <Steps>
 <Step>
 
-### Run the Pullcast server
+## Run the Pullcast server
 
 Deploy the image with a volume for its SQLite database:
 
@@ -35,28 +35,28 @@ Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://p
 </Step>
 <Step>
 
-### Claim it and create the GitHub App
+## Claim it and create the GitHub App
 
 The first boot prints a one-time setup token to the container log (`docker logs pullcast`). Open `https://pullcast.example.com/setup?token=<token>`. It posts a GitHub App manifest, so one click on GitHub creates the App with the right permissions and webhook. After that the admin page needs GitHub sign-in as the App owner. See [GitHub App](/docs/self-hosting/github-app).
 
 </Step>
 <Step>
 
-### Add a provider connection
+## Add a provider connection
 
 In the admin page, add a connection: a name (say `the-keep`), the Dokploy URL, an API key, an optional `serverId`, the wildcard domain, and which installations or repos may use it.
 
 </Step>
 <Step>
 
-### Install the App on a repo
+## Install the App on a repo
 
 Install the App from its GitHub page on the repos you want previews for. A repo with no `pullcast.config.ts` gets nothing, so installing on all repos is safe.
 
 </Step>
 <Step>
 
-### Write the config
+## Write the config
 
 In the repo root:
 
@@ -84,7 +84,7 @@ export default definePreview({
 </Step>
 <Step>
 
-### Open a pull request
+## Open a pull request
 
 Commit the config on a branch and open a PR. The config is read from the PR head, so this first PR previews itself. Within a few seconds the comment shows every app `Queued`, then `Building`, then `Ready` with the URL `web-<repo>-pr<n>.preview.example.com`.
 

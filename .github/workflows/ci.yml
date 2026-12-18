@@ -45,3 +45,9 @@ jobs:
             curl -fsS -o /dev/null "http://127.0.0.1:3000$path"
           done
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/nope)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code} %header{location}' http://127.0.0.1:3000/docs/)" = "301 /docs"
+          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^content-security-policy:.*frame-ancestors'
+          asset=$(curl -fsS http://127.0.0.1:3000/ | grep -o '/_next/static/[^"]*\.js' | head -1)
+          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^x-frame-options: deny'
+          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^cache-control:.*immutable'
+          test "$(docker exec docs id -u)" != 0

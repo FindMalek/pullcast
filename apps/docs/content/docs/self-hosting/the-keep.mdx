@@ -1,11 +1,11 @@
 ---
 title: "Example: the-keep"
-description: The reference install that runs Pullcast's own previews.
+description: The reference install that will run Pullcast's own previews.
 ---
 
-the-keep is a single Dokploy box that runs the maintainer's projects, and the first Pullcast install. It is a worked example, not a recommendation for production: it takes shortcuts an organisation shouldn't.
+the-keep is a single Dokploy box that runs the maintainer's projects, and it will be the first Pullcast install once the server ships in M1. It is a worked example, not a recommendation for production: it takes shortcuts an organisation shouldn't.
 
-## Layout
+## Planned layout
 
 | Host | What |
 | --- | --- |
@@ -17,7 +17,7 @@ Public DNS points `*.pullcast.findmalek.engineer` at the box, and Traefik holds 
 
 ## Deliberate shortcuts
 
-- **Shared queue.** the-keep has `buildsConcurrency: 1` and no separate preview server, so previews wait behind production builds. Pullcast submits one build at a time, so production is never starved for long.
+- **Shared queue.** the-keep has `buildsConcurrency: 1` and no separate preview server, so previews wait behind production builds. Pullcast submits one preview build at a time, but a preview can still delay a production deploy by one build.
 - **Shared site.** Previews and the server share `findmalek.engineer`. The [same-site defences](/docs/security#same-site-previews) cover it, and it is an accepted personal-lab risk. Use a separate registrable domain for previews if others' code runs there.
 
 ## Docs container

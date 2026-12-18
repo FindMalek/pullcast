@@ -8,7 +8,7 @@ description: Run the Pullcast server as one Docker container next to your provid
   the server code; anything not listed here may still change before M1.
 </Callout>
 
-Pullcast is one container: webhook receiver, queue, orchestrator, admin page and log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
+Pullcast is one container: webhook receiver, queue, orchestrator, admin page and, from M2, the live log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ services:
       - pullcast-data:/data
     environment:
       PULLCAST_DATA_DIR: /data
-      PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY}
+      PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
 
 volumes:
   pullcast-data:
@@ -48,6 +48,13 @@ volumes:
 
 `PULLCAST_SECRET_KEY` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it with `openssl rand -base64 32`; it must decode to exactly 32 bytes. If it is unset, the server creates a random key in `secret.key` inside the data directory (mode `0600`) and reuses it on later boots, so the volume alone is enough. Either way, keep it: losing the key means re-creating the App and re-entering every secret.
 
+<Callout type="warn" title="Compose">
+  In compose, `PULLCAST_SECRET_KEY` is required: `${PULLCAST_SECRET_KEY:?set it}` stops compose when it is unset,
+  because an unset variable becomes an empty string, and the server refuses to start with an empty key. If you run
+  the image without the variable and rely on the generated `secret.key`, know that it sits in the same volume as the
+  database, so every backup of the volume holds both the encrypted data and the key that opens it.
+</Callout>
+
 ## First boot
 
 1. The container prints a one-time setup token to its log.
@@ -63,15 +70,19 @@ Use a separate registrable domain for previews, for example the server at `pullc
 
 ## Limits per server
 
+<Callout title="Coming in M2">
+  Caps, the skip policy and the idle sweep ship in M2 ([#15](https://github.com/FindMalek/pullcast/issues/15)).
+</Callout>
+
 | Limit | Default |
 | --- | --- |
 | Live preview apps | 20 |
 | Builds in flight | 1 |
 | Memory per app | 512 MB |
-| Idle preview sweep | 14 days, images pruned (M2) |
+| Idle preview sweep | 14 days, images pruned |
 
 Drafts and bot PRs are skipped by default.
 
 ## Example
 
-[the-keep](/docs/self-hosting/the-keep) is the reference install that runs Pullcast's own previews.
+[the-keep](/docs/self-hosting/the-keep) is the reference install that will run Pullcast's own previews.
