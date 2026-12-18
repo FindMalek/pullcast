@@ -1,9 +1,13 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHmac, randomBytes } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
+import { request } from "node:http"
+import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import { createLogger, type Job, startServer } from "../../src/server/index.ts"
 
 test("a replayed webhook over HTTP reaches the job handler", async (t) => {
@@ -41,4 +45,50 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
   const job = await handled
   assert.equal(job.kind, "github.pull_request")
   assert.ok(!lines.join("\n").includes("s3cret"))
+
+  const declared = await new Promise<{ status: string; closed: boolean }>((resolve) => {
+    const socket = connect(server.address.port, "127.0.0.1")
+    let response = ""
+    socket.on("data", (chunk) => {
+      response += chunk.toString()
+    })
+    socket.on("error", () => {})
+    socket.on("close", () => resolve({ status: response.split("\r\n")[0] ?? "", closed: true }))
+    socket.write("POST /webhooks/github HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")
+  })
+  assert.match(declared.status, / 413 /)
+
+  const sent = await new Promise<number>((resolve) => {
+    const req = request({
+      host: "127.0.0.1",
+      port: server.address.port,
+      method: "POST",
+      path: "/webhooks/github",
+      headers: { "transfer-encoding": "chunked" },
+    })
+    const chunk = Buffer.alloc(256 * 1024, 0x61)
+    let count = 0
+    let closed = false
+    req.on("error", () => {})
+    req.on("close", () => {
+      closed = true
+      resolve(count)
+    })
+    const pump = () => {
+      while (!closed && count < 64) {
+        count++
+        if (!req.write(chunk)) return void req.once("drain", pump)
+      }
+      if (!closed) req.end()
+    }
+    pump()
+  })
+  assert.ok(sent < 64, `server kept reading a chunked flood (${sent} chunks)`)
+})
+
+test("serve refuses an empty PORT instead of binding a random one", () => {
+  const cli = fileURLToPath(new URL("../../src/cli/index.ts", import.meta.url))
+  const result = spawnSync(process.execPath, [cli, "serve"], { env: { ...process.env, PORT: "" }, encoding: "utf8" })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /invalid PORT/)
 })

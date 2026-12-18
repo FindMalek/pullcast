@@ -8,9 +8,9 @@ import { createLogger } from "../../src/server/log.ts"
 
 const SECRET = "webhook-secret"
 
-function setup(options: { maxBodyBytes?: number; secret?: string } = {}) {
+function setup(options: { maxBodyBytes?: number; secret?: string; maxAttempts?: number } = {}) {
   const db = openDatabase(":memory:")
-  const jobs = createJobStore(db)
+  const jobs = createJobStore(db, { maxAttempts: options.maxAttempts })
   const lines: string[] = []
   const secret = "secret" in options ? options.secret : SECRET
   const app = createApp({
@@ -95,6 +95,20 @@ test("redelivery of the same GUID enqueues once", async () => {
   assert.equal(again.status, 200)
   assert.deepEqual(await again.json(), { ok: true, duplicate: true })
   assert.equal(jobCount(), 1)
+})
+
+test("redelivering a permanently failed job requeues it with fresh attempts", async () => {
+  const { app, jobs, jobCount } = setup({ maxAttempts: 1 })
+  await deliver(app, "pull_request", opened)
+  const job = jobs.claim("w", 1000)!
+  jobs.fail(job.id, "w", "provider down", job.attempts)
+  assert.equal(jobs.get(job.id)?.status, "failed")
+
+  assert.equal((await deliver(app, "pull_request", opened)).status, 202)
+  assert.equal(jobCount(), 1)
+  const revived = jobs.get(job.id)!
+  assert.equal(revived.status, "queued")
+  assert.equal(revived.attempts, 0)
 })
 
 test("oversized body is rejected with 413, declared or streamed", async () => {

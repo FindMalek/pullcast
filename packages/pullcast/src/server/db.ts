@@ -1,3 +1,4 @@
+import { chmodSync, closeSync, openSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 
 const MIGRATIONS: readonly string[] = [
@@ -61,6 +62,10 @@ export function transaction<T>(db: DatabaseSync, fn: () => T): T {
 }
 
 export function openDatabase(path: string): DatabaseSync {
+  if (path !== ":memory:") {
+    closeSync(openSync(path, "a", 0o600))
+    chmodSync(path, 0o600)
+  }
   const db = new DatabaseSync(path, { timeout: 5000 })
   try {
     db.exec("PRAGMA journal_mode = WAL")

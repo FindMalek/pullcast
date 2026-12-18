@@ -118,3 +118,48 @@ test("a database from a newer pullcast is refused", (t) => {
   db.close()
   assert.throws(() => openDatabase(path), /newer than this pullcast/)
 })
+
+test("a handler that never settles is timed out and the queue moves on", async () => {
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db)
+  const stuck = jobs.enqueue("k", { n: 1 })
+  const next = jobs.enqueue("k", { n: 2 })
+  const done: number[] = []
+  const runner = createRunner({
+    jobs,
+    log: quiet,
+    jobTimeoutMs: 20,
+    handler: async (job) => {
+      if (job.id === stuck) return new Promise<void>(() => {})
+      done.push(job.id)
+    },
+  })
+  assert.equal(await runner.runOnce(), true)
+  const timedOut = jobs.get(stuck)
+  assert.equal(timedOut?.status, "queued")
+  assert.match(timedOut?.lastError ?? "", /timed out/)
+  assert.equal(await runner.runOnce(), true)
+  assert.deepEqual(done, [next])
+})
+
+test("a heartbeat that throws is logged instead of crashing", async () => {
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db)
+  jobs.enqueue("k", {})
+  const errors: string[] = []
+  const log = createLogger((line) => errors.push(JSON.parse(line).msg))
+  const broken = {
+    ...jobs,
+    heartbeat: () => {
+      throw new Error("SQLITE_FULL")
+    },
+  }
+  const runner = createRunner({
+    jobs: broken,
+    log,
+    leaseMs: 30,
+    handler: () => new Promise((resolve) => setTimeout(resolve, 40)),
+  })
+  assert.equal(await runner.runOnce(), true)
+  assert.ok(errors.includes("job heartbeat failed"))
+})

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { openDatabase } from "../../src/server/db.ts"
 import { createLogger } from "../../src/server/log.ts"
-import { createSecretStore, loadSecretKey } from "../../src/server/secrets.ts"
+import { createSecretStore, hasEncryptedData, loadSecretKey } from "../../src/server/secrets.ts"
 
 function tempDir(t: { after: (fn: () => void) => void }) {
   const dir = mkdtempSync(join(tmpdir(), "pullcast-secrets-"))
@@ -78,4 +78,15 @@ test("logs redact secret-looking fields", () => {
   const out = lines.join("\n")
   assert.ok(out.includes("a/b"))
   for (const leaked of ["ghs_live", '"s"', "Bearer t"]) assert.ok(!out.includes(leaked), leaked)
+})
+
+test("a lost key file is not silently replaced when the database holds secrets", async (t) => {
+  const dir = tempDir(t)
+  const db = openDatabase(join(dir, "pullcast.db"))
+  createSecretStore(db, loadSecretKey({}, dir).key)
+  rmSync(join(dir, "secret.key"))
+  assert.throws(() => loadSecretKey({}, dir, !hasEncryptedData(db)), /restore the original key/)
+  assert.equal(existsSync(join(dir, "secret.key")), false)
+  assert.equal(statSync(join(dir, "pullcast.db")).mode & 0o777, 0o600)
+  db.close()
 })

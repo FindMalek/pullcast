@@ -12,8 +12,9 @@ async function serve(): Promise<void> {
     process.exit(1)
   }
   const { startServer } = await import("../server/index.ts")
-  const port = Number(process.env.PORT ?? 3000)
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  const rawPort = process.env.PORT ?? "3000"
+  const port = Number(rawPort)
+  if (!/^\d{1,5}$/.test(rawPort) || port > 65535) {
     console.error(`invalid PORT: ${process.env.PORT}`)
     process.exit(1)
   }

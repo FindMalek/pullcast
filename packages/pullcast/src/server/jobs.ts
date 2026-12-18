@@ -90,6 +90,10 @@ export function createJobStore(db: DatabaseSync, options: JobStoreOptions = {}) 
        updated_at = ?
      WHERE id = ? AND status = 'running' AND lease_owner = ?`,
   )
+  const revive = db.prepare(
+    `UPDATE jobs SET status = 'queued', attempts = 0, run_after = ?, last_error = NULL, updated_at = ?
+     WHERE id = ? AND status = 'failed'`,
+  )
   const byId = db.prepare("SELECT * FROM jobs WHERE id = ?")
 
   return {
@@ -120,6 +124,10 @@ export function createJobStore(db: DatabaseSync, options: JobStoreOptions = {}) 
     release(id: number, owner: string): boolean {
       const t = now()
       return Number(giveBack.run(t, t, id, owner).changes) > 0
+    },
+    requeueFailed(id: number): boolean {
+      const t = now()
+      return Number(revive.run(t, t, id).changes) > 0
     },
     get(id: number): Job | undefined {
       const row = byId.get(id) as JobRow | undefined

@@ -19,7 +19,15 @@ function decodeKey(text: string, origin: string): Buffer {
   return key
 }
 
-export function loadSecretKey(env: NodeJS.ProcessEnv, dataDir: string): { key: Buffer; source: KeySource } {
+export function hasEncryptedData(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM meta WHERE key = 'key_check'").get() !== undefined
+}
+
+export function loadSecretKey(
+  env: NodeJS.ProcessEnv,
+  dataDir: string,
+  canGenerate = true,
+): { key: Buffer; source: KeySource } {
   const fromEnv = env.PULLCAST_SECRET_KEY
   if (fromEnv !== undefined) return { key: decodeKey(fromEnv, "PULLCAST_SECRET_KEY"), source: "env" }
 
@@ -33,6 +41,11 @@ export function loadSecretKey(env: NodeJS.ProcessEnv, dataDir: string): { key: B
   if (mode !== undefined) {
     if ((mode & 0o077) !== 0) throw new Error(`${path} must not be readable by group or others (chmod 600)`)
     return { key: decodeKey(readFileSync(path, "utf8"), path), source: "file" }
+  }
+  if (!canGenerate) {
+    throw new Error(
+      `no secret key found (${path} or PULLCAST_SECRET_KEY) but the database holds encrypted data; restore the original key`,
+    )
   }
   const key = randomBytes(KEY_BYTES)
   writeFileSync(path, `${key.toString("base64")}\n`, { mode: 0o600, flag: "wx" })

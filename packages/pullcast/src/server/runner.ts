@@ -11,6 +11,7 @@ export interface RunnerOptions {
   owner?: string
   leaseMs?: number
   idleMs?: number
+  jobTimeoutMs?: number
 }
 
 export interface Runner {
@@ -25,6 +26,7 @@ export function createRunner(options: RunnerOptions): Runner {
   const owner = options.owner ?? randomUUID()
   const leaseMs = options.leaseMs ?? 60_000
   const idleMs = options.idleMs ?? 1000
+  const jobTimeoutMs = options.jobTimeoutMs ?? 15 * 60_000
   const controller = new AbortController()
   let loop: Promise<void> | undefined
   let wake: (() => void) | undefined
@@ -33,10 +35,24 @@ export function createRunner(options: RunnerOptions): Runner {
     const job = jobs.claim(owner, leaseMs)
     if (!job) return false
     const beat = setInterval(() => {
-      if (!jobs.heartbeat(job.id, owner, leaseMs)) log.warn("job lease lost", { jobId: job.id })
+      try {
+        if (!jobs.heartbeat(job.id, owner, leaseMs)) log.warn("job lease lost", { jobId: job.id })
+      } catch (error) {
+        log.error("job heartbeat failed", { jobId: job.id, error })
+      }
     }, leaseMs / 3)
+    const jobController = new AbortController()
+    const onStop = () => jobController.abort(new Error("runner stopped"))
+    controller.signal.addEventListener("abort", onStop, { once: true })
+    const deadline = setTimeout(
+      () => jobController.abort(new Error(`job timed out after ${jobTimeoutMs} ms`)),
+      jobTimeoutMs,
+    )
+    const aborted = new Promise<never>((_resolve, reject) => {
+      jobController.signal.addEventListener("abort", () => reject(jobController.signal.reason), { once: true })
+    })
     try {
-      await handler(job, controller.signal)
+      await Promise.race([handler(job, jobController.signal), aborted])
       if (!jobs.complete(job.id, owner)) log.warn("job finished after its lease was lost", { jobId: job.id })
     } catch (error) {
       if (controller.signal.aborted) {
@@ -49,6 +65,8 @@ export function createRunner(options: RunnerOptions): Runner {
       log.error("job failed", { jobId: job.id, kind: job.kind, attempt: job.attempts, error: message })
     } finally {
       clearInterval(beat)
+      clearTimeout(deadline)
+      controller.signal.removeEventListener("abort", onStop)
     }
     return true
   }

@@ -6,15 +6,15 @@ import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
 import { createJobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
-import { createRunner, type JobHandler } from "./runner.ts"
-import { createSecretStore, loadSecretKey } from "./secrets.ts"
+import { createRunner, type JobHandler, type Runner } from "./runner.ts"
+import { createSecretStore, hasEncryptedData, loadSecretKey } from "./secrets.ts"
 
 export { createApp } from "./app.ts"
 export { openDatabase } from "./db.ts"
 export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
-export { createSecretStore, loadSecretKey, type SecretStore } from "./secrets.ts"
+export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 
 export interface ServeOptions {
   dataDir: string
@@ -37,12 +37,13 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
 
   const db = openDatabase(join(options.dataDir, "pullcast.db"))
   let server: ServerType | undefined
+  let runner: Runner | undefined
   try {
-    const { key, source } = loadSecretKey(env, options.dataDir)
+    const { key, source } = loadSecretKey(env, options.dataDir, !hasEncryptedData(db))
     if (source === "generated") log.warn("generated a new secret key file; back it up", { dataDir: options.dataDir })
     const secrets = createSecretStore(db, key)
     const jobs = createJobStore(db)
-    const runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
+    runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
     const app = createApp({
       db,
       jobs,
@@ -51,24 +52,34 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       onEnqueue: () => runner?.wake(),
     })
 
-    if (runner) runner.start()
-    else log.warn("no job handler installed; webhook jobs stay queued")
-
     const address = await new Promise<AddressInfo>((resolve, reject) => {
-      server = listen({ fetch: app.fetch, port: options.port, hostname: options.hostname ?? "0.0.0.0" }, resolve)
+      server = listen(
+        {
+          fetch: app.fetch,
+          port: options.port,
+          hostname: options.hostname ?? "0.0.0.0",
+          serverOptions: { headersTimeout: 10_000, requestTimeout: 30_000 },
+        },
+        resolve,
+      )
       server.once("error", reject)
     })
     log.info("pullcast server listening", { address: address.address, port: address.port })
 
+    if (runner) runner.start()
+    else log.warn("no job handler installed; webhook jobs stay queued")
+    const started = runner
+
     return {
       address,
       async close() {
-        await runner?.stop()
+        await started?.stop()
         await new Promise<void>((resolve) => server?.close(() => resolve()) ?? resolve())
         db.close()
       },
     }
   } catch (error) {
+    await runner?.stop()
     server?.close()
     db.close()
     throw error

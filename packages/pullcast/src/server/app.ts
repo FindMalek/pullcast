@@ -5,7 +5,7 @@ import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
 import { asObject, classifyEvent, verifySignature } from "./webhooks.ts"
 
-export const DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
+export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/
 const EVENT_NAME = /^[a-z_]{1,64}$/
 
@@ -47,6 +47,7 @@ export function createApp(options: AppOptions): Hono {
     "INSERT OR IGNORE INTO deliveries (guid, event, action, received_at) VALUES (?, ?, ?, ?)",
   )
   const linkDelivery = db.prepare("UPDATE deliveries SET job_id = ? WHERE guid = ?")
+  const deliveryJob = db.prepare("SELECT job_id FROM deliveries WHERE guid = ?")
   const ping = db.prepare("SELECT 1 AS ok")
 
   const app = new Hono()
@@ -64,7 +65,7 @@ export function createApp(options: AppOptions): Hono {
     }
 
     const body = await readCapped(c.req.raw, maxBodyBytes)
-    if (!body) return c.json({ error: "payload too large" }, 413)
+    if (!body) return c.json({ error: "payload too large" }, 413, { connection: "close" })
 
     if (!verifySignature(secret, body, c.req.header("x-hub-signature-256"))) {
       log.warn("webhook rejected: bad signature", { delivery: c.req.header("x-github-delivery")?.slice(0, 100) })
@@ -87,7 +88,10 @@ export function createApp(options: AppOptions): Hono {
     const action = typeof payload.action === "string" ? payload.action.slice(0, 64) : null
 
     const outcome = transaction(db, () => {
-      if (Number(insertDelivery.run(delivery, event, action, now()).changes) === 0) return "duplicate" as const
+      if (Number(insertDelivery.run(delivery, event, action, now()).changes) === 0) {
+        const row = deliveryJob.get(delivery) as { job_id: number | null } | undefined
+        return row?.job_id != null && jobs.requeueFailed(row.job_id) ? ("requeued" as const) : ("duplicate" as const)
+      }
       if (decision !== "enqueue") return decision
       const jobId = jobs.enqueue(`github.${event}`, { delivery, event, payload })
       linkDelivery.run(jobId, delivery)
@@ -95,7 +99,7 @@ export function createApp(options: AppOptions): Hono {
     })
 
     log.info("webhook received", { delivery, event, action, outcome })
-    if (outcome === "enqueued") {
+    if (outcome === "enqueued" || outcome === "requeued") {
       options.onEnqueue?.()
       return c.json({ ok: true }, 202)
     }
