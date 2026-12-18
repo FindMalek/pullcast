@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createServer, type IncomingMessage, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { after, before, describe, test } from "node:test"
-import { probeHealth, type Resolver, SafeFetchError, safeFetch } from "../src/net/safe-fetch.ts"
+import { isForbiddenAddress, probeHealth, type Resolver, SafeFetchError, safeFetch } from "../src/net/safe-fetch.ts"
 
 const HOST = "web-repo-pr1.preview.test"
 const LOOPBACK = ["127.0.0.0/8"]
@@ -163,6 +163,14 @@ describe("safeFetch", () => {
     "::ffff:10.0.0.1",
     "0:0:0:0:0:ffff:a9fe:a9fe",
     "::ffff:c0a8:101",
+    "2002:7f00:1::1",
+    "2002:a9fe:a9fe::",
+    "64:ff9b::a00:1",
+    "64:ff9b::127.0.0.1",
+    "64:ff9b:1::a00:1",
+    "64:ff9b:1:c0a8:1:100::",
+    "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+    "2001::1",
   ]
   for (const address of forbidden) {
     test(`refuses ${address}`, async () => {
@@ -172,6 +180,14 @@ describe("safeFetch", () => {
       )
     })
   }
+
+  test("allows 6to4 and nat64 addresses that embed a public ipv4", () => {
+    assert.equal(isForbiddenAddress("2002:5db8:d822::1"), false)
+    assert.equal(isForbiddenAddress("64:ff9b::5db8:d822"), false)
+    assert.equal(isForbiddenAddress("2002:a00:1::1", ["10.0.0.0/8"]), false)
+    assert.equal(isForbiddenAddress("2001:db9::1", ["2001::/16"]), false)
+    assert.equal(isForbiddenAddress("2001:0:4136:e378::1", ["2001::/16"]), true)
+  })
 
   test("refuses when any resolved address is forbidden", async () => {
     await rejectsWith(

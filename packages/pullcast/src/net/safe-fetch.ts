@@ -69,18 +69,38 @@ const METADATA = new Set(["169.254.169.254", "fd00:ec2::254"])
 const forbidden = new BlockList()
 for (const [network, prefix, type] of FORBIDDEN_RANGES) forbidden.addSubnet(network, prefix, type)
 
-function normalizeAddress(address: string): { address: string; type: "ipv4" | "ipv6" } {
+type Candidate = { address: string; type: "ipv4" | "ipv6" }
+
+function ipv6Groups(canonical: string): number[] {
+  const [head = "", tail] = canonical.split("::")
+  const left = head ? head.split(":") : []
+  const right = tail ? tail.split(":") : []
+  const fill = tail === undefined ? [] : Array(8 - left.length - right.length).fill("0")
+  return [...left, ...fill, ...right].map((group) => Number.parseInt(group, 16))
+}
+
+function ipv4From(hi: number, lo: number): Candidate {
+  return { address: `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`, type: "ipv4" }
+}
+
+function candidatesFor(address: string): Candidate[] | "refuse" {
   const family = isIP(address)
-  if (family === 4) return { address, type: "ipv4" }
+  if (family === 4) return [{ address, type: "ipv4" }]
   if (family !== 6) throw new SafeFetchError("dns_failed", `resolver returned a non-ip address: ${address}`)
   const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1)
-  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical)
-  if (mapped?.[1] && mapped[2]) {
-    const hi = Number.parseInt(mapped[1], 16)
-    const lo = Number.parseInt(mapped[2], 16)
-    return { address: `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`, type: "ipv4" }
+  const g = ipv6Groups(canonical) as [number, number, number, number, number, number, number, number]
+  const self: Candidate = { address: canonical, type: "ipv6" }
+  const leadingZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
+  if (leadingZero && g[5] === 0xffff) return [ipv4From(g[6], g[7])]
+  if (g[0] === 0x2001 && g[1] === 0) return "refuse"
+  if (g[0] === 0x2002) return [self, ipv4From(g[1], g[2])]
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return [self, ipv4From(g[6], g[7])]
   }
-  return { address: canonical, type: "ipv6" }
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) {
+    return [self, ipv4From(g[6], g[7]), ipv4From(g[3], ((g[4] & 255) << 8) | (g[5] >> 8))]
+  }
+  return [self]
 }
 
 function buildAllowList(cidrs: string[]): BlockList {
@@ -99,10 +119,12 @@ function buildAllowList(cidrs: string[]): BlockList {
 }
 
 export function isForbiddenAddress(address: string, allowedCidrs: string[] = []): boolean {
-  const normalized = normalizeAddress(address)
-  if (METADATA.has(normalized.address)) return true
-  if (!forbidden.check(normalized.address, normalized.type)) return false
-  return !buildAllowList(allowedCidrs).check(normalized.address, normalized.type)
+  const candidates = candidatesFor(address)
+  if (candidates === "refuse") return true
+  const allowed = buildAllowList(allowedCidrs)
+  return candidates.some(
+    (c) => METADATA.has(c.address) || (forbidden.check(c.address, c.type) && !allowed.check(c.address, c.type)),
+  )
 }
 
 const defaultResolver: Resolver = (host) => dnsLookup(host, { all: true })
