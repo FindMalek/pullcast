@@ -1,6 +1,6 @@
 import type { GitHubClient } from "./client.ts"
 import { GitHubError } from "./errors.ts"
-import { environmentName, type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
+import { environmentName, linkOrNull, type PreviewStatus, type RepoRef, repoPath, truncate } from "./types.ts"
 
 type DeploymentState = "queued" | "in_progress" | "success" | "failure" | "error" | "inactive"
 
@@ -24,8 +24,16 @@ export interface CreateDeploymentInput {
   app: string
 }
 
+/** Returns this App's existing deployment for the SHA and app, or creates one, so a retried job never duplicates it. */
 export async function createDeployment(client: GitHubClient, input: CreateDeploymentInput): Promise<number> {
   const path = `${repoPath(input.repo)}/deployments`
+  const query = new URLSearchParams({ sha: input.sha, environment: environmentName(input.app) })
+  const existing = await client.request<{ id: number; performed_via_github_app?: { id: number } | null }[]>(
+    "GET",
+    `${path}?${query}`,
+  )
+  const ours = existing.find((deployment) => String(deployment.performed_via_github_app?.id) === String(client.appId))
+  if (ours) return ours.id
   const deployment = await client.request<{ id?: number; message?: string }>("POST", path, {
     ref: input.sha,
     environment: environmentName(input.app),
@@ -51,11 +59,13 @@ export interface DeploymentStatusInput {
 
 /** Statuses never retire older deployments (`auto_inactive: false`); teardown passes `torn-down` for `inactive`. */
 export async function setDeploymentStatus(client: GitHubClient, input: DeploymentStatusInput): Promise<void> {
+  const environmentUrl = linkOrNull(input.environmentUrl)
+  const logUrl = linkOrNull(input.logUrl)
   await client.request("POST", `${repoPath(input.repo)}/deployments/${input.deploymentId}/statuses`, {
     state: DEPLOYMENT_STATES[input.status],
     auto_inactive: false,
-    ...(input.environmentUrl ? { environment_url: input.environmentUrl } : {}),
-    ...(input.logUrl ? { log_url: input.logUrl } : {}),
-    ...(input.description ? { description: input.description.slice(0, 140) } : {}),
+    ...(environmentUrl ? { environment_url: environmentUrl } : {}),
+    ...(logUrl ? { log_url: logUrl } : {}),
+    ...(input.description ? { description: truncate(input.description, 140) } : {}),
   })
 }

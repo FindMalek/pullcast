@@ -29,3 +29,23 @@ export function repoPath(repo: RepoRef): string {
 export function environmentName(app: string): string {
   return `Preview / ${app}`
 }
+
+/** Backslash-escapes markdown punctuation so untrusted text renders as text, with no links, html or mentions. */
+export function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~@&:]/g, "\\$&")
+}
+
+/** The URL normalised (so `<` `>` and spaces are percent-encoded) when it is http(s), else null. */
+export function linkOrNull(value: string | undefined): string | null {
+  if (!value || !URL.canParse(value)) return null
+  const url = new URL(value)
+  return url.protocol === "https:" || url.protocol === "http:" ? url.href : null
+}
+
+/** Cuts to at most `max` UTF-16 units without leaving half a surrogate pair. */
+export function truncate(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = text.slice(0, max)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
+}

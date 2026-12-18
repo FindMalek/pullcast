@@ -14,7 +14,12 @@ const API = "https://api.github.com/repos/acme/shop"
 
 test("check run is created on first sight and updated in place", async () => {
   const { client, apiCalls } = fakeGitHub([
-    (call) => (call.method === "POST" ? { status: 201, body: { id: 99 } } : { body: { id: 99 } }),
+    (call) =>
+      call.method === "GET"
+        ? { body: { check_runs: [] } }
+        : call.method === "POST"
+          ? { status: 201, body: { id: 99 } }
+          : { body: { id: 99 } },
   ])
   const id = await upsertCheckRun(client, { repo, sha: "abc123", app: "web", status: "queued" })
   assert.equal(id, 99)
@@ -28,7 +33,8 @@ test("check run is created on first sight and updated in place", async () => {
     logUrl: "https://pullcast.example.com/logs/1?t=sig",
   })
 
-  const [create, update] = apiCalls()
+  const [lookup, create, update] = apiCalls()
+  assert.equal(lookup!.url, `${API}/commits/abc123/check-runs?check_name=pullcast+%2F+web&app_id=4242&filter=latest`)
   assert.equal(create!.method, "POST")
   assert.equal(create!.url, `${API}/check-runs`)
   assert.deepEqual(create!.body, {
@@ -43,7 +49,7 @@ test("check run is created on first sight and updated in place", async () => {
   assert.equal(body.status, "completed")
   assert.equal(body.conclusion, "success")
   assert.equal(body.details_url, "https://pullcast.example.com/logs/1?t=sig")
-  assert.match(body.output.summary, /Preview: https:\/\/web-shop-pr12\.preview\.example\.com/)
+  assert.match(body.output.summary, /Preview: <https:\/\/web-shop-pr12\.preview\.example\.com\/>/)
   assert.equal("head_sha" in body, false)
 })
 
@@ -71,7 +77,12 @@ test("check run status and conclusion per preview status", async () => {
 
 test("deployment goes to the shared per-app environment and never retires older ones", async () => {
   const { client, apiCalls } = fakeGitHub([
-    (call) => (call.url.endsWith("/deployments") ? { status: 201, body: { id: 555 } } : { status: 201, body: {} }),
+    (call) =>
+      call.method === "GET"
+        ? { body: [{ id: 1, performed_via_github_app: { id: 99 } }] }
+        : call.url.endsWith("/deployments")
+          ? { status: 201, body: { id: 555 } }
+          : { status: 201, body: {} },
   ])
   const id = await createDeployment(client, { repo, sha: "abc123", app: "web" })
   assert.equal(id, 555)
@@ -84,7 +95,8 @@ test("deployment goes to the shared per-app environment and never retires older 
   })
   await setDeploymentStatus(client, { repo, deploymentId: id, status: "torn-down" })
 
-  const [create, ready, teardown] = apiCalls()
+  const [lookup, create, ready, teardown] = apiCalls()
+  assert.equal(lookup!.url, `${API}/deployments?sha=abc123&environment=Preview+%2F+web`)
   assert.equal(create!.url, `${API}/deployments`)
   assert.deepEqual(create!.body, {
     ref: "abc123",
@@ -98,7 +110,7 @@ test("deployment goes to the shared per-app environment and never retires older 
   assert.deepEqual(ready!.body, {
     state: "success",
     auto_inactive: false,
-    environment_url: "https://web-shop-pr12.preview.example.com",
+    environment_url: "https://web-shop-pr12.preview.example.com/",
     log_url: "https://pullcast.example.com/logs/1",
   })
   assert.deepEqual(teardown!.body, { state: "inactive", auto_inactive: false })
@@ -142,4 +154,53 @@ test("sticky comment is created once, then edited in place across pages", async 
       ["PATCH", `${API}/issues/comments/31`, { body: "newer" }],
     ],
   )
+})
+
+test("a retried job reuses this App's check run and deployment instead of creating duplicates", async () => {
+  const { client, apiCalls } = fakeGitHub([
+    (call) =>
+      call.url.includes("/check-runs?")
+        ? {
+            body: {
+              check_runs: [
+                { id: 5, name: "pullcast / web", app: { id: 1 } },
+                { id: 6, name: "pullcast / web", app: { id: 4242 } },
+              ],
+            },
+          }
+        : call.url.includes("/deployments?")
+          ? { body: [{ id: 7, performed_via_github_app: { id: 4242 } }] }
+          : { body: { id: 6 } },
+  ])
+  assert.equal(await upsertCheckRun(client, { repo, sha: "abc", app: "web", status: "building" }), 6)
+  assert.equal(await createDeployment(client, { repo, sha: "abc", app: "web" }), 7)
+  const writes = apiCalls().filter((call) => call.method !== "GET")
+  assert.deepEqual(
+    writes.map((call) => [call.method, call.url]),
+    [["PATCH", `${API}/check-runs/6`]],
+  )
+})
+
+test("untrusted detail and urls cannot inject markdown, and descriptions keep surrogate pairs whole", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  await upsertCheckRun(client, {
+    repo,
+    sha: "s",
+    app: "web",
+    status: "failed",
+    checkRunId: 1,
+    detail: "@team [x](https://evil.example) <img src=x>",
+    previewUrl: "javascript:alert(1)",
+    logUrl: "https://pullcast.example.com/logs/1?t=a>b",
+  })
+  const { output, details_url } = apiCalls().at(-1)!.body as { output: { summary: string }; details_url: string }
+  assert.equal(
+    output.summary,
+    "**Failed**\n\nLogs: <https://pullcast.example.com/logs/1?t=a%3Eb>\n\n" +
+      "\\@team \\[x\\]\\(https\\://evil\\.example\\) \\<img src=x\\>",
+  )
+  assert.equal(details_url, "https://pullcast.example.com/logs/1?t=a%3Eb")
+
+  await setDeploymentStatus(client, { repo, deploymentId: 1, status: "failed", description: `${"a".repeat(139)}😀` })
+  assert.equal((apiCalls().at(-1)!.body as { description: string }).description, "a".repeat(139))
 })

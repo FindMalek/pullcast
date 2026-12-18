@@ -1,5 +1,5 @@
 import type { GitHubClient } from "./client.ts"
-import { type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
+import { escapeMarkdown, linkOrNull, type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
 
 type CheckConclusion = "success" | "failure" | "neutral" | "cancelled"
 
@@ -22,7 +22,7 @@ export interface CheckRunInput {
   sha: string
   app: string
   status: PreviewStatus
-  /** Id returned by an earlier call for the same app and SHA; omit to create the check run. */
+  /** Id returned by an earlier call for the same app and SHA; omitted, an existing run of ours is looked up first. */
   checkRunId?: number
   previewUrl?: string
   logUrl?: string
@@ -33,14 +33,25 @@ export function checkRunName(app: string): string {
   return `pullcast / ${app}`
 }
 
+async function findCheckRun(client: GitHubClient, input: CheckRunInput): Promise<number | undefined> {
+  const name = checkRunName(input.app)
+  const query = new URLSearchParams({ check_name: name, app_id: String(client.appId), filter: "latest" })
+  const { check_runs } = await client.request<{
+    check_runs: { id: number; name: string; app?: { id: number } | null }[]
+  }>("GET", `${repoPath(input.repo)}/commits/${encodeURIComponent(input.sha)}/check-runs?${query}`)
+  return check_runs.find((run) => run.name === name && String(run.app?.id) === String(client.appId))?.id
+}
+
 /** Creates or updates the app's check run and returns its id for the caller to keep. */
 export async function upsertCheckRun(client: GitHubClient, input: CheckRunInput): Promise<number> {
   const state = CHECK_STATES[input.status]
+  const previewUrl = linkOrNull(input.previewUrl)
+  const logUrl = linkOrNull(input.logUrl)
   const summary = [
     `**${state.title}**`,
-    input.previewUrl ? `Preview: ${input.previewUrl}` : null,
-    input.logUrl ? `Logs: ${input.logUrl}` : null,
-    input.detail ?? null,
+    previewUrl ? `Preview: <${previewUrl}>` : null,
+    logUrl ? `Logs: <${logUrl}>` : null,
+    input.detail ? escapeMarkdown(input.detail) : null,
   ]
     .filter((line) => line !== null)
     .join("\n\n")
@@ -48,13 +59,14 @@ export async function upsertCheckRun(client: GitHubClient, input: CheckRunInput)
     name: checkRunName(input.app),
     status: state.conclusion ? "completed" : state.inProgress ? "in_progress" : "queued",
     ...(state.conclusion ? { conclusion: state.conclusion } : {}),
-    ...(input.logUrl ? { details_url: input.logUrl } : {}),
+    ...(logUrl ? { details_url: logUrl } : {}),
     output: { title: state.title, summary },
   }
   const base = `${repoPath(input.repo)}/check-runs`
+  const checkRunId = input.checkRunId ?? (await findCheckRun(client, input))
   const run =
-    input.checkRunId === undefined
+    checkRunId === undefined
       ? await client.request<{ id: number }>("POST", base, { ...body, head_sha: input.sha })
-      : await client.request<{ id: number }>("PATCH", `${base}/${input.checkRunId}`, body)
+      : await client.request<{ id: number }>("PATCH", `${base}/${checkRunId}`, body)
   return run.id
 }

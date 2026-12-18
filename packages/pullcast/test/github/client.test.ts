@@ -1,8 +1,14 @@
 import assert from "node:assert/strict"
 import { verify } from "node:crypto"
 import { test } from "node:test"
-import { GitHubNotFoundError, GitHubPermissionError, GitHubRateLimitError } from "../../src/github/index.ts"
-import { fakeGitHub, keys, T0 } from "./fake.ts"
+import {
+  GitHubError,
+  GitHubNotFoundError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
+  GitHubRedirectError,
+} from "../../src/github/index.ts"
+import { fakeGitHub, keys, privateKey, T0 } from "./fake.ts"
 
 test("app jwt is RS256, backdated 60s, expires within 10 minutes", () => {
   const { app } = fakeGitHub([])
@@ -91,5 +97,70 @@ test("paginate follows Link rel=next and refuses foreign hosts", async () => {
             : undefined,
   ])
   assert.deepEqual(await client.paginate<number>("/items"), [1, 2, 3])
-  await assert.rejects(client.paginate("/evil"), /refusing to follow/)
+  await assert.rejects(client.paginate("/evil"), /refusing to send GitHub credentials/)
+})
+
+test("a 401 drops the cached installation token and retries once with a fresh one", async () => {
+  const { client, calls } = fakeGitHub([
+    (call) =>
+      call.authorization === "token tok-1" ? { status: 401, body: { message: "Bad credentials" } } : { body: {} },
+  ])
+  await client.request("GET", "/x")
+  assert.deepEqual(
+    calls.map((call) => call.authorization.replace(/^Bearer .*/, "jwt")),
+    ["jwt", "token tok-1", "jwt", "token tok-3"],
+  )
+
+  const revoked = fakeGitHub([() => ({ status: 401, body: { message: "Bad credentials" } })])
+  await assert.rejects(
+    revoked.client.request("GET", "/x"),
+    (e: unknown) => e instanceof GitHubError && e.status === 401,
+  )
+  assert.equal(revoked.apiCalls().length, 2)
+})
+
+test("a jwt rejected for clock skew is re-signed on GitHub's clock once", async () => {
+  const serverNow = T0 - 5 * 60 * 1000
+  const { app, calls } = fakeGitHub([], {
+    token: (call) => {
+      const iat = JSON.parse(Buffer.from(call.authorization.split(".")[1]!, "base64url").toString()).iat
+      return iat * 1000 > serverNow
+        ? {
+            status: 401,
+            body: { message: "'Issued at' claim ('iat') must be an Integer representing a time in the past" },
+            headers: { date: new Date(serverNow).toUTCString() },
+          }
+        : undefined
+    },
+  })
+  assert.match(await app.installationToken(7), /^tok-/)
+  assert.equal(calls.length, 2)
+})
+
+test("redirects are never followed and surface as a typed error", async () => {
+  const { client, apiCalls } = fakeGitHub([
+    () => ({ status: 301, headers: { location: "https://api.github.com/repositories/777" } }),
+  ])
+  const error = await client.request("POST", "/repos/old/name/check-runs", {}).catch((e: unknown) => e)
+  assert.ok(error instanceof GitHubRedirectError)
+  assert.equal(error.location, "https://api.github.com/repositories/777")
+  assert.equal(apiCalls()[0]!.redirect, "manual")
+})
+
+test("a malformed token response is an error, not a cached `undefined`", async () => {
+  const { app } = fakeGitHub([], { token: () => ({ status: 201, body: {} }) })
+  await assert.rejects(app.installationToken(7), /malformed installation token response/)
+})
+
+test("paths must be rooted so the token never leaves the API host", async () => {
+  const { client, calls } = fakeGitHub([() => ({ body: {} })])
+  await assert.rejects(client.request("GET", "@evil.example/steal"), /must start with one/)
+  await assert.rejects(client.request("GET", "//evil.example/steal"), /must start with one/)
+  assert.equal(calls.length, 0)
+})
+
+test("a private key stored with literal \\n escapes still signs", async () => {
+  const { app } = fakeGitHub([], { privateKey: privateKey.replaceAll("\n", "\\n") })
+  const [header, payload, signature] = app.jwt().split(".") as [string, string, string]
+  assert.ok(verify("sha256", Buffer.from(`${header}.${payload}`), keys.publicKey, Buffer.from(signature, "base64url")))
 })

@@ -7,5 +7,11 @@ export {
   type DeploymentStatusInput,
   setDeploymentStatus,
 } from "./deployments.ts"
-export { GitHubError, GitHubNotFoundError, GitHubPermissionError, GitHubRateLimitError } from "./errors.ts"
+export {
+  GitHubError,
+  GitHubNotFoundError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
+  GitHubRedirectError,
+} from "./errors.ts"
 export { environmentName, type IssueComment, type PreviewStatus, type RepoRef } from "./types.ts"
