@@ -34,7 +34,7 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it s
 | `memory` | `string` | `"512m"` | Memory limit for the preview container. |
 | `dependsOn` | `string[]` | `[]` | Apps that must be `Ready` before this one deploys. |
 | `env` | `Record<string, Value>` | `{}` | Runtime env and build args. See [Env and secrets](/docs/env-and-secrets). |
-| `hooks` | `Hooks` | none | HTTP requests after deploy and teardown. See [Hooks](/docs/hooks). |
+| `hooks` | `Hooks` | none | HTTP requests after deploy and before teardown (M2). See [Hooks](/docs/hooks). |
 | `fields` | `Field[]` | `[]` | Extra rows in the comment. See [Fields](/docs/fields). |
 | `plugins` | `Plugin[]` | `[]` | See [Plugins](/docs/plugins). |
 | `protect` | `boolean` | `false` | Put the preview behind basic auth; credentials show on the log page (M2). |

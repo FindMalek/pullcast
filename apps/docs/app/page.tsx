@@ -13,7 +13,7 @@ const FOCUS = "outline-offset-[-2px] focus-visible:outline-2 focus-visible:outli
 const FEATURES: { title: string; body: ReactNode; href: string }[] = [
   {
     title: "One preview per app",
-    body: "Each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init (M2) writes your workspace apps into the config; the server never guesses.",
+    body: "Each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init writes your workspace apps into the config (M2, on npm in M3); the server never guesses.",
     href: "/docs/apps",
   },
   {
@@ -116,8 +116,8 @@ export default function HomePage() {
 
         <Box index="01" label="the comment" title="One comment per PR, edited in place.">
           <Lead>
-            Status per app, the stable preview URL, log links and fields from your hooks. The live log page (M2) and the
-            fold with earlier commits (M3) come later. Secrets never land in the comment.
+            Status per app, the stable preview URL, log links and fields from your hooks (M2). The live log page (M2)
+            and the fold with earlier commits (M3) come later. Secrets never land in the comment.
           </Lead>
           <PrComment />
         </Box>
@@ -148,7 +148,7 @@ export default function HomePage() {
 
         <Box index="03" label="quickstart" title="Config, commit, open a PR.">
           <Lead>
-            List your apps in <code className="font-mono text-foreground text-sm">pullcast.config.ts</code>. From M2,{" "}
+            List your apps in <code className="font-mono text-foreground text-sm">pullcast.config.ts</code>. From M3,{" "}
             <code className="font-mono text-foreground text-sm">pullcast init</code> writes it for you from your
             workspace and checks the connection to your server. The PR that adds the config previews itself.
           </Lead>
@@ -157,7 +157,7 @@ export default function HomePage() {
               {[
                 "Run the Pullcast server next to Dokploy and create its GitHub App in one click.",
                 "Install the App on your repo.",
-                "Write pullcast.config.ts, or run npx pullcast init once it ships in M2.",
+                "Write pullcast.config.ts, or run npx pullcast init once it is on npm (M3).",
                 "Open a pull request with the config.",
               ].map((step, i) => (
                 <li key={step} className="grid grid-cols-[1.75rem_1fr] items-baseline">

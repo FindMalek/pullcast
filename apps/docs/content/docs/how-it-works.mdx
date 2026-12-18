@@ -30,7 +30,7 @@ A new push replaces any build still waiting in the queue (`Superseded`). A build
 | Status | Meaning |
 | --- | --- |
 | `Queued` | Waiting for the provider server, with its position. |
-| `Building` | The provider accepted the job. The log link streams it. |
+| `Building` | The provider accepted the job. The log link streams it once the live log page ships (M2). |
 | `Ready` | Built, and the health probe passed on the new container. |
 | `Failed` | Build failed, or `Failed (unhealthy)` when the probe never passed. There is no automatic rollback. |
 | `Superseded` | A newer commit replaced this one before it started. |
@@ -65,7 +65,7 @@ In M1 there is one provider app per PR per app, redeployed in place: the URL alw
 
 ## Teardown
 
-When the PR closes: unsubmitted jobs are dropped, running builds finish, the `beforeTeardown` hook runs while the preview is still up, then every app is deleted on the provider, deployments are marked inactive and the comment says `Torn down`. Pullcast never deletes an app while it is building.
+When the PR closes: unsubmitted jobs are dropped, running builds finish, the `beforeTeardown` hook (M2) runs while the preview is still up (best-effort, at most 30 seconds, never blocking deletion), then every app is deleted on the provider, deployments are marked inactive and the comment says `Torn down`. Pullcast never deletes an app while it is building.
 
 <Callout title="Coming in M2">
   Reconcile on startup and hourly: open PRs are compared against the database and the provider, missed webhooks are

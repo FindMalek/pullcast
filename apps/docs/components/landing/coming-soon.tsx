@@ -13,7 +13,7 @@ export function ComingSoon() {
         <span className="whitespace-nowrap">npx pullcast init</span>
       </p>
       <p className="border-t px-4 py-2 text-muted-foreground text-xs leading-relaxed">
-        Not on npm yet. <code className="font-mono">init</code> lands in M2, the first release in M3.
+        Not on npm yet. It works from the first npm release in M3.
       </p>
     </div>
   )

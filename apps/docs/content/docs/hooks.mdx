@@ -27,7 +27,7 @@ web: {
 | Hook | When |
 | --- | --- |
 | `afterDeploy` | After the app is `Ready`, on every successful deploy. |
-| `beforeTeardown` | When the PR closes, after running builds finish and before the preview is deleted. Use it to clean up external state. |
+| `beforeTeardown` | When the PR closes, after running builds finish and before the preview is deleted. Best-effort: capped at 30 seconds, and a failure or timeout never blocks deletion. Use it to clean up external state. |
 
 ## The request
 

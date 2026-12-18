@@ -16,7 +16,7 @@ Pullcast deploys code from pull requests onto your server. The design starts fro
 | Hostile field values | Markdown escaped, mentions neutralised, links only to the preview host, length and count caps. |
 | Git credentials | The archive is fetched with a 1-hour installation token and uploaded as a zip; the provider never sees a token. |
 | Secrets | Never in the comment, masked in log streams, encrypted at rest, shown on the log page (M2) only after sign-in. |
-| Log links | HMAC-signed, valid 14 days. Public repos also require sign-in. |
+| Log links | M2 ([#16](https://github.com/FindMalek/pullcast/issues/16)). HMAC-signed, valid 14 days. Public repos also require sign-in. |
 | Private-repo previews | Opt-in `protect: true` puts basic auth in front; credentials are on the log page (M2). |
 | Runaway cost | M2 ([#15](https://github.com/FindMalek/pullcast/issues/15)). Per server: 20 live previews, 1 build in flight, 512 MB per app by default, drafts and bots skipped, 14-day idle sweep. |
 
@@ -49,7 +49,7 @@ Previews run on the provider's network next to whatever else runs there. Put pre
 
 ## Encryption at rest
 
-The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory.
+The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory. That file sits in the same volume as the database, so a backup of the volume holds both the encrypted data and the key that opens it; set `PULLCAST_SECRET_KEY` and store it elsewhere if that matters to you.
 
 ## Reporting a vulnerability
 

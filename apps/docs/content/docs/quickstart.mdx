@@ -4,8 +4,9 @@ description: From an empty server to the first preview on a pull request.
 ---
 
 <Callout type="warn" title="Not released yet">
-  The server ships in M1 and `npx pullcast init` in M2. Until the first npm release, follow along to see what setup
-  will look like, or watch the [roadmap](/docs/roadmap).
+  The server ships in M1. `init` exists from M2 in a local build of the repo, and `npx pullcast init` works from the
+  first npm release in M3. Until then, follow along to see what setup will look like, or watch the
+  [roadmap](/docs/roadmap).
 </Callout>
 
 You need:
@@ -30,7 +31,7 @@ docker run -d --name pullcast \
   ghcr.io/findmalek/pullcast
 ```
 
-Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe, or leave it out and the server keeps a generated one in the volume. All variables are in [Self-hosting](/docs/self-hosting#environment).
+Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
 
 </Step>
 <Step>
@@ -64,7 +65,7 @@ In the repo root:
 npx pullcast init
 ```
 
-`init` (M2) detects the apps in your pnpm or turborepo workspace, writes them explicitly into `pullcast.config.ts`, sets a `health` path per app and calls the server's `/api/doctor` to check the connection, DNS and certificate. You can also write the file by hand:
+`init` (M2 from a local build, `npx` from the M3 release) detects the apps in your pnpm or turborepo workspace, writes them explicitly into `pullcast.config.ts`, sets a `health` path per app and calls the server's `/api/doctor` to check the connection, DNS and certificate. You can also write the file by hand:
 
 ```ts title="pullcast.config.ts"
 import { definePreview } from "pullcast"

@@ -129,7 +129,7 @@ M1: one provider app per PR per app, redeployed in place; the stable URL serves 
 - Statuses: Queued (with position), Building, Ready, Failed, Superseded, Skipped (fork, draft, bot, paths, failed dependency), Torn down.
 - Check runs: `pullcast / web` on head SHA; neutral on Superseded and Skipped.
 - Deployments: one per app per commit, shared environment per app `Preview / web`, transient, `auto_inactive: false`, inactive on teardown.
-- Teardown: drop unsubmitted jobs, wait for running builds, `beforeTeardown` hook (the preview host is still up), delete apps, deployments inactive, comment `Torn down`.
+- Teardown: drop unsubmitted jobs, wait for running builds, `beforeTeardown` hook (the preview host is still up; best-effort, capped at 30 s, never blocks deletion), delete apps, deployments inactive, comment `Torn down`.
 - Reconcile on startup and hourly: open PRs vs DB vs provider `list`; missing deploys queued (recovers missed webhooks); closed or 14-day-idle apps deleted, images pruned. Jobs keyed by PR+app+SHA, so redelivery is a no-op after success and reruns after failure.
 
 ## Security model
