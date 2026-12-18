@@ -1,0 +1,29 @@
+---
+title: GitHub App
+description: The App Pullcast creates for itself from a manifest, and what it can access.
+---
+
+You don't create the App by hand. The setup page posts a [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), GitHub shows a confirmation page, and one click creates the App with the right webhook URL, secret and permissions. GitHub then hands the App's id, private key and webhook secret back to your server, which stores them encrypted.
+
+## Permissions
+
+| Permission | Access | Why |
+| --- | --- | --- |
+| Checks | write | A check run per app |
+| Deployments | write | A deployment per app per commit |
+| Pull requests | write | Read PR state and branches |
+| Issues | write | The sticky comment (PR comments are issue comments) |
+| Contents | read | Read the config and download the commit archive |
+| Metadata | read | Required by GitHub |
+
+## Events
+
+`pull_request`, `issue_comment` (for `/pullcast deploy`), `installation` and `installation_repositories`.
+
+## Installing
+
+Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The provider connection's allowlist decides which installations and repos may deploy at all.
+
+## Owner sign-in
+
+After setup the admin page uses GitHub sign-in through the same App, and only the App owner gets in. Log pages of private repos require sign-in with read access to the repo.

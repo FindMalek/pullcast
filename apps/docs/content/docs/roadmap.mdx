@@ -1,0 +1,30 @@
+---
+title: Roadmap
+description: What is built, what is next, and what each milestone unlocks.
+---
+
+Work is tracked as [issues](https://github.com/FindMalek/pullcast/issues) on the project board. The full design is in [SPEC.md](https://github.com/FindMalek/pullcast/blob/main/SPEC.md).
+
+## M0: foundations
+
+Monorepo, CI and templates; a Dokploy spike on a throwaway project; the provider adapter interface with a fake provider and contract suite; the config schema with a static evaluator that never executes code; the GitHub Action contract.
+
+## M1: first preview
+
+The Dokploy adapter with health-gated `Ready`, the comment renderer, the orchestrator and per-server queue, the server core (webhooks, job store, encrypted SQLite), setup and admin, the fork gate, check runs and deployments, the Docker image, and these docs. M1 runs only against a private sandbox repo.
+
+## M2: usable
+
+Reconcile, idle sweep, caps and image prune; the live log page; HTTP hooks and fields; `npx pullcast init` and `doctor`; dogfooding on public repos.
+
+## M3: launch
+
+Immutable per-commit URLs; the GitHub Action for function fields, QR and screenshots; the Coolify adapter; complete docs; the npm release with provenance; dogfooding on more projects.
+
+## After launch
+
+Lighthouse and bundle-size plugins, compose apps, affected-only rebuilds.
+
+## Not planned
+
+A hosted multi-tenant App, building images inside Pullcast, deploying fork PRs without approval, Kubernetes, Vercel, Railway or Fly adapters, per-PR databases, and executing repo code on the server.

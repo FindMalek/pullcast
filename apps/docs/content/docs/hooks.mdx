@@ -1,0 +1,48 @@
+---
+title: Hooks
+description: Declarative HTTP requests to the preview after deploy and before teardown.
+---
+
+<Callout title="Coming in M2">HTTP hooks and the fields they fill in ship in M2.</Callout>
+
+Hooks let a preview prepare itself: seed a database, create a demo user, warm a cache. They are plain HTTP requests, not scripts, because the server never runs code from your repo.
+
+```ts
+web: {
+  hooks: {
+    afterDeploy: {
+      request: "POST /api/dev/seed",
+      headers: { "x-seed-key": { secret: "SEED_KEY" } },
+    },
+  },
+  fields: [
+    { label: "Login", value: "{{hooks.afterDeploy.email}}" },
+    { label: "Password", value: "{{hooks.afterDeploy.password}}", secret: true },
+  ],
+}
+```
+
+## Hook points
+
+| Hook | When |
+| --- | --- |
+| `afterDeploy` | After the app is `Ready`, on every successful deploy. |
+| `afterTeardown` | After the preview is deleted, when the PR closes. |
+
+## The request
+
+`request` is `"<METHOD> <path>"`. There is no host: the request always goes to the app's own preview host. Header values can be strings, templates or `{ secret: "NAME" }`.
+
+The response, if it is JSON, becomes `{{hooks.<name>.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`.
+
+## Rules
+
+Hooks are built so a config can't turn the server into a proxy into your network:
+
+- the host is resolved once and the connection is made to that IP, so DNS rebinding doesn't work
+- redirects are never followed
+- private and loopback addresses are refused unless the operator allows a range (a LAN wildcard or NAT hairpin)
+- secret headers go only to the preview host
+- the response is capped at 16 KB and 30 seconds
+
+A hook failure doesn't fail the preview. The app shows `Ready, hook failed` with the reason.

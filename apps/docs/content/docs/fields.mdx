@@ -1,0 +1,37 @@
+---
+title: Fields
+description: Extra rows in the PR comment, from templates, hooks or your own GitHub Action.
+---
+
+<Callout title="Coming in M2 and M3">
+  Static and hook fields ship in M2. Function fields run in the GitHub Action, which ships in M3.
+</Callout>
+
+Fields add rows under an app in the comment: an admin link, a seeded login, a bundle size.
+
+```ts
+fields: [
+  { label: "Admin", value: "{{url}}/admin" },
+  { label: "Login", value: "{{hooks.afterDeploy.email}}" },
+  { label: "Password", value: "{{hooks.afterDeploy.password}}", secret: true },
+  async (ctx) => [{ label: "Bundle", value: await bundleSize(ctx) }],
+]
+```
+
+## Kinds
+
+- **Static**: `label` and `value`, with [templates](/docs/configuration#templates). Filled in by the server.
+- **From hooks**: `{{hooks.<hook>.<key>}}` reads a key from a hook's JSON response.
+- **Functions**: `async (ctx) => Field[]`. The server never calls them. The optional `pullcast` GitHub Action runs them on your runner after the preview is `Ready` and posts the results, authenticated with the run's GitHub OIDC token.
+
+## Secret fields
+
+`secret: true` keeps the value out of the comment. It shows on the app's log page instead, after GitHub sign-in with read access to the repo.
+
+## Values are untrusted
+
+A field value can come from a hook response or a PR's own code, so it is treated as hostile:
+
+- markdown is escaped and `@` mentions are neutralised
+- links render only for `https` URLs on the preview's own host
+- 200 characters per value, 20 fields per app

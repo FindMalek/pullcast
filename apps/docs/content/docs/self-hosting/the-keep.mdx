@@ -1,0 +1,32 @@
+---
+title: "Example: the-keep"
+description: The reference install that runs Pullcast's own previews.
+---
+
+the-keep is a single Dokploy box that runs the maintainer's projects, and the first Pullcast install. It is a worked example, not a recommendation for production: it takes shortcuts an organisation shouldn't.
+
+## Layout
+
+| Host | What |
+| --- | --- |
+| `pullcast.findmalek.engineer` | These docs, a static container |
+| `app.pullcast.findmalek.engineer` | The Pullcast server |
+| `<app>-<repo>-pr<n>.pullcast.findmalek.engineer` | Previews |
+
+Public DNS points `*.pullcast.findmalek.engineer` at the box, and Traefik holds a wildcard certificate issued with a Cloudflare DNS-01 challenge.
+
+## Deliberate shortcuts
+
+- **Shared queue.** the-keep has `buildsConcurrency: 1` and no separate preview server, so previews wait behind production builds. Pullcast submits one build at a time, so production is never starved for long.
+- **Shared site.** Previews and the server share `findmalek.engineer`. The [same-site defences](/docs/security#same-site-previews) cover it, and it is an accepted personal-lab risk. Use a separate registrable domain for previews if others' code runs there.
+
+## Docs container
+
+The docs are a static export served by nginx. From the repo root:
+
+```bash
+docker build -f apps/docs/Dockerfile -t pullcast-docs .
+docker run --rm -p 3000:3000 pullcast-docs
+```
+
+In Dokploy that is an application with the Dockerfile at `apps/docs/Dockerfile`, build context `.`, port 3000.

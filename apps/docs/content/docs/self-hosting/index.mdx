@@ -1,0 +1,67 @@
+---
+title: Self-hosting
+description: Run the Pullcast server as one Docker container next to your provider.
+---
+
+<Callout title="Ships in M1">
+  The image is published to `ghcr.io/findmalek/pullcast` from `main` once the server lands. Environment variable names
+  other than `PULLCAST_SECRET` may still change before then.
+</Callout>
+
+Pullcast is one container: webhook receiver, queue, orchestrator, admin page and log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
+
+## Requirements
+
+- Docker, on any host that GitHub can reach over HTTPS
+- a volume for the SQLite database
+- a Dokploy server (or, from M3, Coolify) and an API key
+- a wildcard DNS record for previews and a wildcard certificate (Let's Encrypt allows 50 certificates per week per domain, so per-host certificates run out fast)
+
+## Run it
+
+```yaml title="compose.yaml"
+services:
+  pullcast:
+    image: ghcr.io/findmalek/pullcast:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - pullcast-data:/data
+    environment:
+      PULLCAST_SECRET: ${PULLCAST_SECRET}
+      PULLCAST_URL: https://pullcast.example.com
+
+volumes:
+  pullcast-data:
+```
+
+`PULLCAST_SECRET` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it once with `openssl rand -base64 32` and keep it: losing it means re-creating the App and re-entering every secret.
+
+## First boot
+
+1. The container prints a one-time setup token to its log.
+2. Open `/setup?token=<token>`. Without the token, `/setup` refuses.
+3. Create the [GitHub App](/docs/self-hosting/github-app) from the manifest, in one click.
+4. Add a provider connection: URL, API key, optional `serverId`, wildcard domain, and the installations or repos allowed to use it.
+
+From then on the admin page needs GitHub sign-in as the App owner.
+
+## Domains
+
+Use a separate registrable domain for previews, for example the server at `pullcast.example.com` and previews under `example-previews.com`. Previews on the same site as the server can send same-site requests to it. Pullcast defends against that (host-only `__Host-` cookies, `Sec-Fetch-Site` checks), but a separate domain is simpler. See [Security](/docs/security).
+
+## Limits per server
+
+| Limit | Default |
+| --- | --- |
+| Live preview apps | 20 |
+| Builds in flight | 1 |
+| Memory per app | 512 MB |
+| Idle preview sweep | 14 days, images pruned (M2) |
+
+Drafts and bot PRs are skipped by default.
+
+## Example
+
+[the-keep](/docs/self-hosting/the-keep) is the reference install that runs Pullcast's own previews.
