@@ -1,4 +1,5 @@
 export const MAX_VALUE_LENGTH = 200
+const MAX_HREF_LENGTH = 2048
 
 const ZWSP = "\u200b"
 
@@ -9,7 +10,18 @@ function isInvisibleOrControl(code: number): boolean {
   return (
     code < 0x20 ||
     (code >= 0x7f && code <= 0x9f) ||
+    code === 0x00ad ||
+    code === 0x034f ||
     code === 0x061c ||
+    code === 0x115f ||
+    code === 0x1160 ||
+    code === 0x180e ||
+    code === 0x3164 ||
+    code === 0xffa0 ||
+    (code >= 0xd800 && code <= 0xdfff) ||
+    (code >= 0xfe00 && code <= 0xfe0f) ||
+    (code >= 0xe0000 && code <= 0xe007f) ||
+    (code >= 0xe0100 && code <= 0xe01ef) ||
     (code >= 0x200b && code <= 0x200f) ||
     (code >= 0x202a && code <= 0x202e) ||
     (code >= 0x2060 && code <= 0x2069) ||
@@ -54,7 +66,10 @@ export function safeUrl(input: string | undefined): URL | null {
   if (!input) return null
   try {
     const url = new URL(input)
-    return url.protocol === "https:" || url.protocol === "http:" ? url : null
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null
+    url.username = ""
+    url.password = ""
+    return url.href.length <= MAX_HREF_LENGTH ? url : null
   } catch {
     return null
   }

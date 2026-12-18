@@ -4,7 +4,7 @@ import {
   type CommentApp,
   type CommentState,
   MARKER,
-  MAX_COMMENT_LENGTH,
+  MAX_COMMENT_BYTES,
   parseComment,
   renderComment,
 } from "../../src/index.ts"
@@ -87,9 +87,21 @@ test("only https links on the preview host become links", () => {
   }
 })
 
-test("bidi overrides and control characters are stripped", () => {
-  const row = rowOf(renderComment(withFields([{ label: "v", value: "ab‮cd⁦e\u0000f​g" }])), "v")
-  assert.ok(row.includes("abcdefg"))
+test("invisible, bidi and control characters are stripped", () => {
+  const hidden = ["\u202e", "\u2066", "\u0000", "\u200b", "\u00ad", "\u3164", "\ufe0f", "\u{e0041}", "\ud800"]
+  const row = rowOf(renderComment(withFields([{ label: "v", value: `a${hidden.join("")}b` }])), "v")
+  assert.ok(row.includes("| ab |"))
+})
+
+test("credentials in urls are dropped and huge urls are not linked", () => {
+  const body = renderComment(
+    withFields([{ label: "long", value: `${PREVIEW}/${"a".repeat(3000)}` }], {
+      url: "https://admin:hunter2@web-pr-12.preview.example.com/",
+    }),
+  )
+  assert.ok(!body.includes("hunter2"))
+  assert.ok(!rowOf(body, "long").includes("]("))
+  assert.ok(rowOf(body, "long").length < 300)
 })
 
 test("a hostile branch name renders inert", () => {
@@ -185,23 +197,49 @@ test("the no rollback note appears only for an unhealthy in-place redeploy", () 
   assert.ok(!renderComment({ version: 1, apps: [{ name: "web", status: "failed" }] }).includes(note))
 })
 
-test("stays under the GitHub limit by cutting fields first", () => {
-  const fields = Array.from({ length: 20 }, (_, i) => ({ label: `f${i}`, value: "@".repeat(200) }))
-  const apps = Array.from({ length: 10 }, (_, i): CommentApp => ({ name: `app${i}`, status: "ready", fields }))
+function bytes(body: string): number {
+  return Buffer.byteLength(body, "utf8")
+}
+
+test("drops embedded field state before visible fields", () => {
+  const fields = Array.from({ length: 20 }, (_, i) => ({ label: `f${i}`, value: "x".repeat(100) }))
+  const apps = Array.from({ length: 20 }, (_, i): CommentApp => ({ name: `app${i}`, status: "ready", fields }))
   const body = renderComment({ version: 1, apps })
-  assert.ok(body.length <= MAX_COMMENT_LENGTH)
+  assert.ok(bytes(body) <= MAX_COMMENT_BYTES)
+  assert.ok(!body.includes("Some fields were left out"))
+  assert.ok(body.includes("#### app19"))
+  const parsed = parseComment(body)
+  assert.equal(parsed?.apps.length, 20)
+  assert.ok(parsed?.apps.every((a) => a.fields === undefined))
+})
+
+test("cuts field sections when they alone exceed the limit", () => {
+  const fields = Array.from({ length: 20 }, (_, i) => ({ label: `f${i}`, value: "@".repeat(200) }))
+  const apps = Array.from({ length: 20 }, (_, i): CommentApp => ({ name: `app${i}`, status: "ready", fields }))
+  const body = renderComment({ version: 1, apps })
+  assert.ok(bytes(body) <= MAX_COMMENT_BYTES)
+  assert.ok(body.includes("#### app0"))
   assert.ok(body.includes("Some fields were left out"))
-  assert.ok(body.includes("| app9 | Ready |"))
-  assert.equal(parseComment(body)?.apps.length, 10)
+  assert.ok(body.includes("| app19 | Ready |"))
+  assert.equal(parseComment(body)?.apps.length, 20)
+})
+
+test("shows at most 20 apps", () => {
+  const apps = Array.from({ length: 25 }, (_, i): CommentApp => ({ name: `app${i}`, status: "ready" }))
+  const body = renderComment({ version: 1, apps })
+  assert.ok(body.includes("| app19 |"))
+  assert.ok(!body.includes("| app20 |"))
+  assert.ok(body.includes("5 more apps not shown."))
+  assert.equal(parseComment(body)?.apps.length, 20)
 })
 
 test("cuts rows when apps alone exceed the limit", () => {
   const apps = Array.from(
-    { length: 2000 },
-    (_, i): CommentApp => ({ name: `${"@".repeat(30)}${i}`, status: "unhealthy" }),
+    { length: 20 },
+    (_, i): CommentApp => ({ name: `${i}${"@".repeat(200)}`, status: "unhealthy" }),
   )
   const body = renderComment({ version: 1, apps })
-  assert.ok(body.length <= MAX_COMMENT_LENGTH)
+  assert.ok(bytes(body) <= MAX_COMMENT_BYTES)
   assert.ok(body.startsWith(MARKER))
   assert.match(body, /\d+ more apps not shown/)
 })

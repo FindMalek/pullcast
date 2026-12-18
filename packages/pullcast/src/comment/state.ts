@@ -2,10 +2,10 @@ import { APP_STATUSES, type CommentApp, type CommentField, type CommentState, SK
 
 export const MARKER = "<!-- pullcast:comment v1 -->"
 
-const STATE_PATTERN = /<!-- pullcast:state ([A-Za-z0-9_-]*) -->/
+const STATE_PATTERN = /\n<!-- pullcast:state ([A-Za-z0-9_-]*) -->\s*$/
 const MAX_ENCODED_STATE = 65536
-const MAX_APPS = 100
-const MAX_FIELDS = 100
+export const MAX_APPS = 20
+const MAX_FIELDS = 20
 
 export function encodeState(state: CommentState): string {
   return `<!-- pullcast:state ${Buffer.from(JSON.stringify(state), "utf8").toString("base64url")} -->`
@@ -66,7 +66,7 @@ function toState(value: unknown): CommentState | null {
 
 /** Reads the state embedded by `renderComment`; null when the body is not ours or the state is missing or invalid. */
 export function parseComment(body: unknown): CommentState | null {
-  if (typeof body !== "string" || !body.startsWith(MARKER)) return null
+  if (typeof body !== "string" || !body.trimStart().startsWith(MARKER)) return null
   const encoded = STATE_PATTERN.exec(body)?.[1]
   if (!encoded || encoded.length > MAX_ENCODED_STATE) return null
   try {

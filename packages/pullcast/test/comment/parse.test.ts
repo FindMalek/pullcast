@@ -39,6 +39,7 @@ test("returns null for bodies that are not ours or carry garbage state", () => {
     `${MARKER}\n<!-- pullcast:state !!! -->`,
     `${MARKER}\n<!-- pullcast:state ${"A".repeat(70000)} -->`,
     withState("not json"),
+    `${withState('{"version":1,"apps":[]}')}\ntrailing text`,
     withState("null"),
     withState("[]"),
     withState('{"version":2,"apps":[]}'),
@@ -83,4 +84,5 @@ test("findStickyComment trusts only this app's comments with the marker", () => 
   assert.equal(findStickyComment(comments, 42)?.id, 5)
   assert.equal(findStickyComment(comments.slice(0, 4), 42), null)
   assert.equal(findStickyComment([], 42), null)
+  assert.equal(findStickyComment([{ id: 7, body: `\n ${body}`, performed_via_github_app: { id: 42 } }], "42")?.id, 7)
 })

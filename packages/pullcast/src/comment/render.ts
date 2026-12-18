@@ -1,8 +1,9 @@
 import { escapeText, link, MAX_VALUE_LENGTH, safeUrl } from "./escape.ts"
-import { encodeState, MARKER } from "./state.ts"
+import { encodeState, MARKER, MAX_APPS } from "./state.ts"
 import type { CommentApp, CommentField, CommentState } from "./types.ts"
 
-export const MAX_COMMENT_LENGTH = 65536
+// GitHub caps bodies at 65536 characters; bytes plus headroom stays under that however it counts.
+export const MAX_COMMENT_BYTES = 64000
 export const MAX_FIELDS_PER_APP = 20
 
 const MASK = "••••••••"
@@ -122,7 +123,7 @@ interface Budget {
 }
 
 function render(state: CommentState, budget: Budget): string {
-  const apps = state.apps
+  const apps = state.apps.slice(0, budget.rows)
   const parts = [MARKER, "### Pullcast preview", ""]
   const sha = state.sha && /^[0-9a-f]{7,40}$/i.test(state.sha) ? `\`${state.sha.slice(0, 7)}\`` : null
   const branch = state.branch ? escapeText(state.branch) : null
@@ -132,21 +133,18 @@ function render(state: CommentState, budget: Budget): string {
 
   if (apps.length > 0) {
     parts.push("| App | Status | Preview | Logs | Updated |", "| --- | --- | --- | --- | --- |")
-    for (const app of apps.slice(0, budget.rows)) {
+    for (const app of apps) {
       parts.push(
         `| ${escapeText(app.name)} | ${statusLabel(app)} | ${previewCell(app)} | ${logsCell(app)} | ${formatTime(app.updatedAt)} |`,
       )
     }
     parts.push("")
   }
-  if (budget.rows < apps.length) {
-    parts.push(`${apps.length - budget.rows} more apps not shown (GitHub comment size limit).`, "")
+  if (apps.length < state.apps.length) {
+    parts.push(`${state.apps.length - apps.length} more apps not shown.`, "")
   }
 
-  const unhealthy = apps
-    .slice(0, budget.rows)
-    .filter((a) => a.status === "unhealthy")
-    .map((a) => escapeText(a.name))
+  const unhealthy = apps.filter((a) => a.status === "unhealthy").map((a) => escapeText(a.name))
   if (unhealthy.length > 0) {
     parts.push(
       `> No rollback on in-place redeploy: ${unhealthy.join(", ")} failed the health check after replacing the previous build, so the preview URL serves the failing build until the next successful deploy.`,
@@ -160,24 +158,38 @@ function render(state: CommentState, budget: Budget): string {
     parts.push("Some fields were left out to fit the GitHub comment size limit.", "")
   }
 
-  if (budget.state !== "none") parts.push(encodeState(embeddedState(state, budget.state === "full")))
+  if (budget.state !== "none") {
+    parts.push(encodeState(embeddedState({ ...state, apps }, budget.state === "full")))
+  }
   return `${parts.join("\n").trimEnd()}\n`
 }
 
-function* budgets(state: CommentState): Generator<Budget> {
-  const rows = state.apps.length
-  const sections = state.apps.filter((a) => (a.fields?.length ?? 0) > 0).length
-  for (let n = sections; n >= 0; n--) yield { rows, fieldSections: n, state: "full" }
-  yield { rows, fieldSections: 0, state: "no-fields" }
-  for (let n = rows; n >= 0; n--) yield { rows: n, fieldSections: 0, state: "none" }
+// Ordered so each budget renders no larger than the one before it.
+function budgets(state: CommentState): Budget[] {
+  const rows = Math.min(state.apps.length, MAX_APPS)
+  const sections = state.apps.slice(0, rows).filter((a) => (a.fields?.length ?? 0) > 0).length
+  const list: Budget[] = [{ rows, fieldSections: sections, state: "full" }]
+  for (let n = sections; n >= 0; n--) list.push({ rows, fieldSections: n, state: "no-fields" })
+  for (let n = rows; n >= 0; n--) list.push({ rows: n, fieldSections: 0, state: "none" })
+  return list
 }
 
-/** Renders the sticky PR comment, cutting fields, then embedded state, then rows to stay under GitHub's limit. */
+function fits(body: string): boolean {
+  return Buffer.byteLength(body, "utf8") <= MAX_COMMENT_BYTES
+}
+
+/**
+ * Renders the sticky PR comment for at most 20 apps. Over the size budget it drops embedded field state, then field
+ * sections, then the embedded state, then rows.
+ */
 export function renderComment(state: CommentState): string {
-  let body = ""
-  for (const budget of budgets(state)) {
-    body = render(state, budget)
-    if (body.length <= MAX_COMMENT_LENGTH) return body
+  const list = budgets(state)
+  let low = 0
+  let high = list.length - 1
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (fits(render(state, list[mid]!))) high = mid
+    else low = mid + 1
   }
-  return body
+  return render(state, list[low]!)
 }
