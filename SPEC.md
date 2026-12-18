@@ -42,7 +42,13 @@ One container. Webhook receiver (HMAC) -> job queue (node:sqlite, keyed by PR, a
 ```ts
 export interface ProviderAdapter {
   name: string
-  capabilities: { pinCommit: boolean; cancelQueued: boolean; cancelRunning: boolean; logStream: "stream" | "poll"; compose: boolean }
+  capabilities: {
+    pinCommit: boolean
+    cancelQueued: boolean
+    cancelRunning: boolean
+    logStream: "stream" | "poll"
+    compose: boolean
+  }
   ensureApp(spec: AppSpec): Promise<AppRef> // create or update by name: build, env, build args, limits, domains
   deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> // returns once the provider accepted the job
   status(ref: DeployRef): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
