@@ -4,6 +4,22 @@ const USAGE =
 const SERVE_NODE_MAJOR = 26
 
 async function serve(): Promise<void> {
+  let server: { close(): Promise<void> } | undefined
+  let stopping = false
+  const stop = () => {
+    if (!server) return
+    server.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    )
+  }
+  const onSignal = () => {
+    if (stopping) return
+    stopping = true
+    stop()
+  }
+  process.once("SIGTERM", onSignal)
+  process.once("SIGINT", onSignal)
   const major = Number(process.versions.node.split(".")[0])
   if (major < SERVE_NODE_MAJOR) {
     console.error(
@@ -18,19 +34,12 @@ async function serve(): Promise<void> {
     console.error(`invalid PORT: ${process.env.PORT}`)
     process.exit(1)
   }
-  const server = await startServer({
+  server = await startServer({
     dataDir: process.env.PULLCAST_DATA_DIR ?? "./data",
     port,
     hostname: process.env.HOST ?? "0.0.0.0",
   })
-  const shutdown = () => {
-    server.close().then(
-      () => process.exit(0),
-      () => process.exit(1),
-    )
-  }
-  process.once("SIGTERM", shutdown)
-  process.once("SIGINT", shutdown)
+  if (stopping) stop()
 }
 
 const [command] = process.argv.slice(2)
