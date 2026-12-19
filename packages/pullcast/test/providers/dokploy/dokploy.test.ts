@@ -769,3 +769,105 @@ test("a log stream ends quietly when the app is torn down under it", async () =>
   fake.apps.delete(app.id)
   for await (const _ of adapter.streamLogs(deploy, new AbortController().signal)) assert.fail("no log expected")
 })
+
+test("an aborted teardown stops waiting for a leftover service", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ pollMs: 60_000 })
+  const app = await adapter.ensureApp(spec())
+  fake.leaveServiceOnDelete = true
+  const abort = new AbortController()
+  const teardown = adapter.teardown(app, abort.signal)
+  await until(() => fake.called("docker.getContainersByAppNameMatch").length > 0, "the first container check")
+  abort.abort()
+  await assert.rejects(teardown, { name: "AbortError" })
+})
+
+test("teardown does not wait on a leftover container that has stopped", async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  fake.leaveServiceOnDelete = true
+  fake.containerState = "exited"
+  await adapter.teardown(app)
+  assert.equal(fake.apps.has(app.id), false)
+})
+
+test("an ensureApp waiting behind another for the same name rejects on its own abort", { timeout: 5000 }, async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const slow: typeof fetch = async (input, init) => {
+    if (String(input).includes("project.all")) await held
+    return fetch(input, init)
+  }
+  const { adapter } = await setup({ fetch: slow })
+  const first = adapter.ensureApp(spec())
+  const abort = new AbortController()
+  const second = adapter.ensureApp(spec(), abort.signal)
+  abort.abort()
+  await assert.rejects(second, { name: "AbortError" })
+  release()
+  await first
+})
+
+test("a failed row's own errorMessage is stripped of terminal bytes and capped", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip(FAIL_MARKER) })
+  fake.drain()
+  fake.rows.at(-1)!.errorMessage = `\x1b[31m${"x".repeat(3000)}\x07\x1b[0m`
+  const error = (await adapter.status(deploy)).error ?? ""
+  assert.ok(error.length <= 2001)
+  assert.ok(!error.includes("\x07") && !error.includes("\x1b"))
+})
+
+test("two apps asking for one host at once can't both get it", async () => {
+  const { adapter } = await setup()
+  const host = "shared.preview.test"
+  const results = await Promise.allSettled([
+    adapter.ensureApp(spec({ app: "web", host })),
+    adapter.ensureApp(spec({ app: "api", host })),
+  ])
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"])
+  assert.ok(results.some((r) => r.status === "rejected" && r.reason instanceof HostConflictError))
+})
+
+test("teardown after a restart tells a long name's containers from its sibling's", async () => {
+  const long = "a".repeat(40)
+  const { fake, make, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const one = await adapter.ensureApp(spec({ app: `${long}-one` }))
+  const two = await adapter.ensureApp(spec({ app: `${long}-two` }))
+  await adapter.deploy(two, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.apps.delete(one.id)
+  await make().teardown(one)
+  const base = fake.apps.get(two.id)!.appName.slice(0, -7)
+  fake.strayServices.push(`${base}-zzzzzz`)
+  await assert.rejects(make().teardown(one), /can't be told/)
+})
+
+test("streamLogs keeps following a log past the 10,000 lines readLogs serves", { timeout: 10_000 }, async () => {
+  const withoutKey = class extends WebSocket {
+    constructor(url: URL) {
+      super(url)
+    }
+  }
+  const { fake, adapter } = await setup({ WebSocket: withoutKey })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  const numbered = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => `line ${from + i}\n`).join("")
+  fake.logs.set(row.logPath, numbered(0, 10_000))
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) {
+    lines.push(line)
+    if (lines.length === 10_000) {
+      fake.logs.set(row.logPath, fake.logs.get(row.logPath)! + numbered(10_000, 10_015))
+      fake.drain()
+    }
+  }
+  assert.equal(lines.length, 10_016)
+  assert.equal(lines[10_014], "line 10014")
+  assert.equal(lines.at(-1), "Docker Deployed: done")
+})
