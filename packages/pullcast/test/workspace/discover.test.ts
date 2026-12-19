@@ -306,10 +306,12 @@ test("a hostile pattern set over a deep tree stops at the work budget", { timeou
   const hostile = `!p/${Array(15)
     .fill(`**/*${"a".repeat(60)}b`)
     .join("/")}`
-  files["pnpm-workspace.yaml"] = ["packages:", '  - "p/**"', ...Array(30).fill(`  - "${hostile}"`)].join("\n")
-  const result = await discoverApps(memoryFs(files))
-  assert.ok(result.warnings.some((w) => w.startsWith("only 20 negated workspace patterns are read")))
-  assert.ok(result.warnings.some((w) => w.startsWith("workspace patterns took too long to match")))
+  const yaml = (n: number) => ["packages:", '  - "p/**"', ...Array(n).fill(`  - "${hostile}"`)].join("\n")
+  const slow = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(20) }))
+  assert.ok(slow.warnings.some((w) => w.startsWith("workspace patterns took too long to match")))
+  const capped = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(21) }))
+  assert.deepEqual(capped.apps, [])
+  assert.ok(capped.warnings.some((w) => w.startsWith("only 20 negated workspace patterns are read, 1 ignored")))
 })
 
 test("warns on glob syntax it does not support and decodes YAML escapes", async () => {
@@ -335,6 +337,7 @@ test("uses a HEALTHCHECK path only when it targets the app's own local port", as
   })
   const health = async (healthcheck: string) => (await discoverApps(memoryFs(app(healthcheck)))).apps[0]?.health
   assert.equal(await health("wget -qO- http://127.0.0.1:8080/ready?x=1 || exit 1"), "/ready")
+  assert.equal(await health("curl -f http://[::1]:8080/live"), "/live")
   assert.equal(await health("curl -f http://example.com:8080/ready"), null)
   assert.equal(await health("curl -f http://localhost:9090/ready"), null)
   assert.equal(await health("curl -f http://localhost:8080//evil.com/x"), null)
@@ -371,4 +374,37 @@ test("skips Next libraries, keeps pages/api-only apps as APIs and dirs with cont
       ["packages/ui", "no Dockerfile, known framework or index.html"],
     ],
   )
+})
+
+test("scoped directories match, and an unreadable negation lists nothing rather than too much", async () => {
+  const files = {
+    "packages/@acme/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+    "packages/@acme/old/package.json": pkg({ name: "old", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+  }
+  const scoped = await discoverApps(
+    memoryFs({ ...files, "pnpm-workspace.yaml": "packages:\n  - packages/@acme/*\n  - '!**/old'\n" }),
+  )
+  assert.deepEqual(
+    scoped.apps.map((a) => a.dir),
+    ["packages/@acme/web"],
+  )
+  const refused = await discoverApps(
+    memoryFs({ ...files, "pnpm-workspace.yaml": "packages:\n  - packages/@acme/*\n  - '!**/{old,legacy}'\n" }),
+  )
+  assert.deepEqual(refused.apps, [])
+  assert.match(refused.warnings.at(-1) ?? "", /negated workspace pattern could not be read, so no packages are listed/)
+})
+
+test("many symlinks to one big directory stay cheap", { timeout: 10_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pullcast-symfan-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, "big"))
+  await mkdir(join(root, "apps"))
+  await writeFile(join(root, "pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
+  await Promise.all(Array.from({ length: 5000 }, (_, i) => writeFile(join(root, "big", `f${i}`), "")))
+  await Promise.all(Array.from({ length: 1000 }, (_, i) => symlink("../big", join(root, "apps", `l${i}`))))
+  const started = performance.now()
+  const result = await discoverApps(nodeFs(root))
+  assert.deepEqual(result.apps, [])
+  assert.ok(performance.now() - started < 3000, `took ${performance.now() - started} ms`)
 })
