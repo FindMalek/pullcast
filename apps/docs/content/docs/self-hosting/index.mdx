@@ -3,9 +3,10 @@ title: Self-hosting
 description: Run the Pullcast server as one Docker container next to your provider.
 ---
 
-<Callout title="Ships in M1">
-  The image is published to `ghcr.io/findmalek/pullcast` from `main` once the server lands. The variables below match
-  the server code; anything not listed here may still change before M1.
+<Callout title="Preview image">
+  `ghcr.io/findmalek/pullcast:edge` is built from `main` on every server change, for linux/amd64 and linux/arm64.
+  Versioned tags come with the first release. The variables below match the server code; anything not listed here may
+  still change before then.
 </Callout>
 
 Pullcast is one container: webhook receiver, queue, orchestrator, admin page and, from M2, the live log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
@@ -22,7 +23,7 @@ Pullcast is one container: webhook receiver, queue, orchestrator, admin page and
 ```yaml title="compose.yaml"
 services:
   pullcast:
-    image: ghcr.io/findmalek/pullcast:latest
+    image: ghcr.io/findmalek/pullcast:edge
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"
@@ -50,11 +51,22 @@ The port is published on `127.0.0.1` only: put a TLS-terminating reverse proxy o
 
 The container speaks plain HTTP on port 3000: TLS belongs in front of it, in a reverse proxy such as Traefik, Caddy or nginx, and GitHub only delivers webhooks to the HTTPS address. The root filesystem is read-only and only `/data` and a `/tmp` tmpfs are writable; on `docker stop` the server finishes in-flight requests and drops any still open after 8 seconds, inside the 15 second grace period.
 
-The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Until the image is on ghcr, build it from the repo root:
+The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Pull the image:
 
 ```bash
-docker build -f apps/server/Dockerfile -t ghcr.io/findmalek/pullcast:latest .
+docker pull ghcr.io/findmalek/pullcast:edge
 ```
+
+`edge` follows `main`. Every publish is also tagged `sha-<short commit>`, which keeps pointing at that build; there are no stability promises before the first release. Until the maintainer makes the package public once, pulls fail with "denied".
+
+Every published image carries a signed build provenance attestation. With the GitHub CLI signed in (`gh auth login`), check that an image was built from `main` by this repo's publish workflow:
+
+```bash
+gh attestation verify oci://ghcr.io/findmalek/pullcast:edge --repo FindMalek/pullcast \
+  --source-ref refs/heads/main --signer-workflow FindMalek/pullcast/.github/workflows/server-image.yml
+```
+
+To build it yourself instead, from the repo root: `docker build -f apps/server/Dockerfile -t pullcast .`
 
 The image runs as the unprivileged `node` user (uid 1000), keeps its database in the `/data` volume, and has a Docker health check on `GET /healthz`, which needs no auth and returns `{"ok":true}`. A named volume picks up the right owner from the image; a bind mount must be writable by uid 1000.
 

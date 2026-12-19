@@ -1,6 +1,6 @@
 services:
   pullcast:
-    image: ghcr.io/findmalek/pullcast:latest
+    image: ghcr.io/findmalek/pullcast:edge
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"
