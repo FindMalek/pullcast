@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { DokployClient } from "../../../src/providers/dokploy/client.ts"
+import { DokployProvider } from "../../../src/providers/dokploy/index.ts"
 import {
   appNameBase,
   buildTypeBody,
@@ -9,7 +10,9 @@ import {
   environmentBody,
   updateBody,
 } from "../../../src/providers/dokploy/requests.ts"
-import { ProviderError } from "../../../src/providers/errors.ts"
+import { HostConflictError, ProviderError } from "../../../src/providers/errors.ts"
+import type { AppSpec } from "../../../src/providers/types.ts"
+import * as fixtures from "./fixtures.ts"
 
 // Shapes below follow the calls recorded in docs/spikes/dokploy.md on Dokploy v0.31.4.
 
@@ -129,4 +132,60 @@ test("appName leaves room for Dokploy's random suffix within Docker's 63 chars",
   const base = appNameBase(`pc-abc123-42-pr7-${"x".repeat(38)}-y`)
   assert.ok(base.length + "-abcdef".length <= 63)
   assert.ok(!base.endsWith("-"))
+})
+
+const recorded =
+  (routes: Record<string, unknown>): typeof fetch =>
+  async (input) => {
+    const procedure = new URL(String(input)).pathname.replace(/^\/api\//, "")
+    if (!(procedure in routes)) return new Response(JSON.stringify(fixtures.notFound), { status: 404 })
+    return new Response(JSON.stringify(routes[procedure]))
+  }
+
+const provider = (routes: Record<string, unknown>) =>
+  new DokployProvider({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    projectId: "proj-pc",
+    environmentId: "env-pc",
+    fetch: recorded(routes),
+  })
+
+test("recorded project.one: list keeps only this instance's apps", async () => {
+  const refs = await provider({ "project.one": fixtures.projectOne }).list({ instance: "ctrct1" })
+  assert.deepEqual(refs, [
+    { instance: "ctrct1", repoId: 42, pr: 7, app: "web", id: "app-1", name: "pc-ctrct1-42-pr7-web" },
+  ])
+})
+
+test("recorded project.all carries no domains, so hosts are read per app and per compose", async () => {
+  const adapter = provider({
+    "project.all": fixtures.projectAll,
+    "domain.byApplicationId": fixtures.domainByApplicationId,
+    "domain.byComposeId": fixtures.domainByComposeId,
+  })
+  const spec: AppSpec = {
+    instance: "ctrct1",
+    repoId: 42,
+    pr: 7,
+    app: "web",
+    build: { kind: "dockerfile", dockerfile: "Dockerfile" },
+    port: 80,
+    host: "stack.example.test",
+    env: {},
+    memoryMb: 64,
+  }
+  await assert.rejects(adapter.ensureApp(spec), HostConflictError)
+})
+
+test("recorded container list: running, and healthy only when the status says so", async () => {
+  const adapter = provider({
+    "application.one": { applicationId: "app-1", appName: "web-x1y2z3" },
+    "docker.getContainersByAppNameMatch": fixtures.containersByAppNameMatch,
+  })
+  const ref = { instance: "ctrct1", repoId: 42, pr: 7, app: "web", id: "app-1", name: "pc-ctrct1-42-pr7-web" }
+  assert.deepEqual(await adapter.snapshotContainers(ref), [
+    { id: "c-new", running: true, healthy: true },
+    { id: "c-plain", running: true },
+  ])
 })

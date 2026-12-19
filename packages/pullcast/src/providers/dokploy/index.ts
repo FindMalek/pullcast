@@ -531,13 +531,18 @@ export class DokployProvider implements ProviderAdapter {
         })),
       ]),
     )
-    const owners = await Promise.all(
-      services.map(async (s) => {
+    // `project.all` carries no domains, so this is one call per service: a few at a time, stopping at the first owner.
+    let next = 0
+    let owner: string | undefined
+    const worker = async () => {
+      while (owner === undefined && next < services.length) {
+        const s = services[next++]!
         const domains = Array.isArray(s.domains) ? s.domains : await goneIsEmpty(s.load())
-        return domains.some((d) => d.host.toLowerCase() === wanted) ? s.name : undefined
-      }),
-    )
-    return owners.find((o) => o !== undefined)
+        if (domains.some((d) => d.host.toLowerCase() === wanted)) owner ??= s.name
+      }
+    }
+    await Promise.all(Array.from({ length: HOST_SCAN_CONCURRENCY }, worker))
+    return owner
   }
 
   /** The new host is added before stale ones are removed, so a host change never leaves the app unrouted. */
@@ -557,6 +562,8 @@ export class DokployProvider implements ProviderAdapter {
     }
   }
 }
+
+const HOST_SCAN_CONCURRENCY = 6
 
 const jobKey = (ref: DeployRef): string => `${ref.app.id}@${ref.submittedAt}`
 
