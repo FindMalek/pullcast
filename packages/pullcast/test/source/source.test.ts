@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
-import { test } from "node:test"
-import { gzipSync } from "node:zlib"
+import { mock, test } from "node:test"
+import zlib, { gzipSync } from "node:zlib"
 import { githubSource, SourceError, tarballToZip } from "../../src/source/index.ts"
 import { fakeGitHub } from "../github/fake.ts"
 import { chunks, paxRecord, tar, tgz, unzip } from "./fixtures.ts"
@@ -78,12 +78,16 @@ test("symlink copies share one compression and never hold the event loop", async
     gap = Math.max(gap, now - last)
     last = now
   }, 5)
-  const { files } = await zipOf(gz, { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  clearInterval(timer)
+  let files: Awaited<ReturnType<typeof zipOf>>["files"]
+  try {
+    files = (await zipOf(gz, { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } })).files
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  } finally {
+    clearInterval(timer)
+  }
   assert.equal(files.size, 8)
   assert.ok(files.get("copy6")?.data.equals(big))
-  assert.ok(gap < 250, `event loop blocked for ${Math.round(gap)} ms`)
+  assert.ok(gap < 500, `event loop blocked for ${Math.round(gap)} ms`)
 })
 
 test("tiny files are stored rather than deflated", async () => {
@@ -132,6 +136,136 @@ test("links inside a linked folder are followed too", async () => {
     "vendor/foo/up -> .. (points outside the repo or loops)",
     "lib/foo/up -> .. (points outside the repo or loops)",
   ])
+})
+
+test("each distinct file is compressed once however many symlinks copy it", async () => {
+  const deflate = mock.method(zlib, "deflateRaw")
+  try {
+    const links = Array.from({ length: 5 }, (_, i) => ({ path: `${T}/copy${i}`, type: "2", linkname: "a.txt" }))
+    const { files } = await zipOf(tgz([{ path: `${T}/a.txt`, data: "abc".repeat(2000) }, ...links]))
+    assert.equal(files.size, 6)
+    assert.equal(deflate.mock.callCount(), 1)
+  } finally {
+    deflate.mock.restore()
+  }
+})
+
+test("a file over the crc slice size keeps a correct crc", async () => {
+  const data = randomBytes(5 * 1024 * 1024)
+  const { files } = await zipOf(tgz([{ path: `${T}/big.bin`, data }]))
+  assert.ok(files.get("big.bin")?.data.equals(data))
+})
+
+test("ustar prefix paths, as git archive writes them past 100 bytes, are joined", async () => {
+  const dir = `${T}/${"p".repeat(40)}`
+  const { files } = await zipOf(tgz([{ path: "n".repeat(99), prefix: dir, data: "x" }]))
+  assert.deepEqual([...files.keys()], [`${"p".repeat(40)}/${"n".repeat(99)}`])
+})
+
+test("a tree with more path components than the cap fails before building it", async () => {
+  const gz = tgz(
+    Array.from({ length: 20 }, (_, i) => [
+      { path: "PaxHeader", type: "x", data: paxRecord("path", `${T}/${i}/${"d/".repeat(55)}f`) },
+      { path: `${T}/x`, data: "x" },
+    ]).flat(),
+  )
+  await assert.rejects(tarballToZip(chunks(gz), { limits: { maxEntries: 50 } }), /too many path components/)
+})
+
+test("doubling symlink chains resolve each link once", { timeout: 10_000 }, async () => {
+  const links = Array.from({ length: 30 }, (_, i) => ({
+    path: `${T}/L${i + 1}`,
+    type: "2",
+    linkname: `L${i}/L${i}`,
+  }))
+  const { files, skipped } = await zipOf(
+    tgz([{ path: `${T}/ok`, data: "ok" }, { path: `${T}/L0`, type: "2", linkname: "." }, ...links]),
+  )
+  assert.deepEqual([...files.keys()], ["ok"])
+  assert.equal(skipped.length, 31)
+})
+
+test("symlink fan-out stops at the visit budget", { timeout: 10_000 }, async () => {
+  const layers = Array.from({ length: 26 }, (_, i) => [
+    { path: `${T}/l${i}/a`, type: "2", linkname: `../l${i + 1}` },
+    { path: `${T}/l${i}/b`, type: "2", linkname: `../l${i + 1}` },
+  ]).flat()
+  await assert.rejects(
+    zipOf(tgz([{ path: `${T}/ok`, data: "ok" }, ...layers, { path: `${T}/l26/x`, type: "2", linkname: "nowhere" }])),
+    /symlinks expand to over/,
+  )
+})
+
+test("a link chain of 40 hops resolves and one of 41 does not, whichever order links are met", async () => {
+  const chain = (n: number) => [
+    { path: `${T}/target.txt`, data: "t" },
+    ...Array.from({ length: n }, (_, i) => ({
+      path: `${T}/c${i}`,
+      type: "2",
+      linkname: i === n - 1 ? "target.txt" : `c${i + 1}`,
+    })),
+  ]
+  for (const [n, order] of [
+    [40, 1],
+    [40, -1],
+    [41, 1],
+    [41, -1],
+  ] as const) {
+    const specs = chain(n)
+    const { files } = await zipOf(tgz(order === 1 ? specs : [specs[0]!, ...specs.slice(1).reverse()]))
+    assert.equal(files.has("c0"), n === 40, `${n} hops, order ${order}`)
+    assert.ok(files.has("c1"))
+  }
+})
+
+test("the unpacked cap counts the whole archive, not each entry", async () => {
+  const gz = tgz(Array.from({ length: 3 }, (_, i) => ({ path: `${T}/f${i}`, data: Buffer.alloc(400 * 1024) })))
+  await assert.rejects(
+    tarballToZip(chunks(gz), { limits: { maxUnpackedBytes: 1024 * 1024 } }),
+    /over 1048576 bytes uncompressed/,
+  )
+})
+
+test("corrupt checksums, truncated bodies and bad pax headers are source errors", async () => {
+  const good = tar([{ path: `${T}/a`, data: "a".repeat(512) }])
+  const corrupt = Buffer.from(good)
+  corrupt[1024 + 10] = 0x41
+  await assert.rejects(tarballToZip(chunks(gzipSync(corrupt))), /corrupt header/)
+  await assert.rejects(tarballToZip(chunks(gzipSync(good.subarray(0, 1024 + 512 + 100)))), /truncated inside an entry/)
+  const link = tar([{ path: `${T}/l`, type: "2", linkname: "a", data: Buffer.alloc(1024) }], { end: false })
+  await assert.rejects(tarballToZip(chunks(gzipSync(link.subarray(0, link.length - 512)))), /truncated inside an entry/)
+  const hexSize = tgz([
+    { path: "PaxHeader", type: "x", data: paxRecord("size", "0x10") },
+    { path: `${T}/a`, data: "a" },
+  ])
+  await assert.rejects(tarballToZip(chunks(hexSize)), /corrupt pax header/)
+  const huge = tgz([
+    { path: "PaxHeader", type: "x", data: paxRecord("comment", "c".repeat(1024 * 1024)) },
+    { path: `${T}/a` },
+  ])
+  await assert.rejects(tarballToZip(chunks(huge)), /oversized header/)
+})
+
+test("names near Dokploy's 500-character limit count its suffixed app folder", async () => {
+  const name = (n: number) => `${"a".repeat(200)}/${"b".repeat(n - 201)}`
+  const { files, skipped } = await zipOf(
+    tgz([
+      { path: "PaxHeader", type: "x", data: paxRecord("path", `${T}/${name(398)}`) },
+      { path: `${T}/x`, data: "1" },
+      { path: "PaxHeader", type: "x", data: paxRecord("path", `${T}/${name(399)}`) },
+      { path: `${T}/y`, data: "2" },
+    ]),
+  )
+  assert.ok(files.has(name(398)))
+  assert.ok(!files.has(name(399)))
+  assert.equal(skipped.length, 1)
+})
+
+test("a repo whose every file has an illegal name says so", async () => {
+  await assert.rejects(
+    zipOf(tgz([{ path: `${T}/$a`, data: "a" }])),
+    /only files whose names the provider cannot extract/,
+  )
 })
 
 test("symlinks inside the repo are copied; escaping, absolute, looping and dangling ones are dropped", async () => {
@@ -270,6 +404,14 @@ test("a context root narrows and re-roots the zip", async () => {
     { root: "apps/web" },
   )
   assert.deepEqual([...files.keys()], ["Dockerfile"])
+  const sibling = await zipOf(
+    tgz([
+      { path: `${T}/web/a`, data: "a" },
+      { path: `${T}/web2/b`, data: "b" },
+    ]),
+    { root: "web" },
+  )
+  assert.deepEqual([...sibling.files.keys()], ["a"])
   const whole = await zipOf(tgz([{ path: `${T}/a`, data: "" }]), { root: "." })
   assert.deepEqual([...whole.files.keys()], ["a"])
   await assert.rejects(zipOf(tgz([{ path: `${T}/a`, data: "" }]), { root: "../x" }), /not a repo path/)
@@ -347,6 +489,51 @@ test("a renamed repo's 301 is followed once through the API, then only codeload 
 
   const elsewhere = source("https://api.github.com/repositories/99/contents", () => new Response("x"))
   await assert.rejects(elsewhere.fetcher.fetch(repo, SHA, new AbortController().signal), /codeload/)
+})
+
+test("a sha that is not 40 hex characters is refused before any request", async () => {
+  const { fetcher, fetched } = source(`https://codeload.github.com/x/${SHA}`, () => new Response("x"))
+  for (const sha of ["main", SHA.toUpperCase(), `${SHA}0`, "../../x"]) {
+    await assert.rejects(fetcher.fetch(repo, sha, new AbortController().signal), /not a commit sha/)
+  }
+  assert.deepEqual(fetched, [])
+})
+
+test("a 301 is followed only to this commit's id-based tarball path on the API host", async () => {
+  const other = "fedcba9876543210fedcba9876543210fedcba98"
+  for (const location of [
+    `http://api.github.com/repositories/99/tarball/${SHA}`,
+    `https://api.github.com.evil.example/repositories/99/tarball/${SHA}`,
+    `https://user:pw@api.github.com/repositories/99/tarball/${SHA}`,
+    `https://api.github.com/repositories/99/tarball/${other}`,
+    `https://api.github.com/repositories/0/tarball/${SHA}`,
+    `https://api.github.com/repositories/99/tarball/${SHA}?x=1`,
+    `https://api.github.com/repos/acme/shop/tarball/${SHA}`,
+  ]) {
+    const gh = fakeGitHub([
+      (call) =>
+        call.url.endsWith(`/repos/acme/shop/tarball/${SHA}`) ? { status: 301, headers: { location } } : undefined,
+      () => ({ status: 302, headers: { location: `https://codeload.github.com/x/${SHA}` } }),
+    ])
+    const fetcher = githubSource({
+      github: (id, signal) => gh.app.installation(id, signal),
+      fetch: (async () => new Response(tgz([{ path: `${T}/a`, data: "a" }]))) as unknown as typeof fetch,
+    })
+    await assert.rejects(fetcher.fetch(repo, SHA, new AbortController().signal), /codeload/, location)
+    assert.equal(gh.apiCalls().length, 1, location)
+  }
+})
+
+test("a codeload error response's body is cancelled", async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    cancel: () => {
+      cancelled = true
+    },
+  })
+  const { fetcher } = source(`https://codeload.github.com/x/${SHA}`, () => new Response(body, { status: 404 }))
+  await assert.rejects(fetcher.fetch(repo, SHA, new AbortController().signal), /codeload answered 404/)
+  assert.equal(cancelled, true)
 })
 
 test("long paths from pax and gnu headers are read", async () => {

@@ -49,7 +49,8 @@ const MAX_NOTE_CHARS = 200
 
 // TODO(#60): move to the Dokploy adapter as a `pathAllowed` capability, so each provider brings its own rule.
 const DOKPLOY_PATH = /^[\w/. :[\]+@~(),=%-]{1,500}$/
-const DOKPLOY_CODE_DIR = `/etc/dokploy/applications/${"x".repeat(MAX_APP_NAME_LENGTH)}/code/`
+// Dokploy appends `-` and 6 random characters to the app name.
+const DOKPLOY_CODE_DIR = `/etc/dokploy/applications/${"x".repeat(MAX_APP_NAME_LENGTH + 7)}/code/`
 
 /**
  * Whether Dokploy (v0.31.4 `unzipDrop`) extracts a zip entry: it checks every full path against an allowlist and
@@ -65,7 +66,9 @@ export function dokployPathAllowed(path: string): boolean {
  */
 export function repoPath(raw: string): string | null {
   if (/[\\\0]/.test(raw) || raw.startsWith("/")) return null
-  const parts = raw.replace(/\/+$/, "").split("/")
+  let end = raw.length
+  while (end > 0 && raw[end - 1] === "/") end--
+  const parts = raw.slice(0, end).split("/")
   parts.shift()
   if (parts.length === 0) return null
   for (const part of parts) {
@@ -147,14 +150,16 @@ interface Tree {
   skipped: Skipped
 }
 
-function buildTrie(tree: Tree): Node {
+function buildTrie(tree: Tree, maxNodes: number): Node {
   const root: Node = { path: "" }
+  let nodes = 0
   const insert = (path: string): Node => {
     let node = root
     for (const part of path.split("/")) {
       node.children ??= new Map()
       let child = node.children.get(part)
       if (!child) {
+        if (++nodes > maxNodes) throw new SourceError(`repo has too many path components (over ${maxNodes})`)
         child = { path: node.path === "" ? part : `${node.path}/${part}` }
         node.children.set(part, child)
       }
@@ -167,43 +172,70 @@ function buildTrie(tree: Tree): Node {
   return root
 }
 
-/** Resolves paths through symlinks in time linear in the path; each link is resolved once. */
+interface Resolved {
+  found: Found
+  /** Links followed, this one included, to get there. */
+  hops: number
+}
+
+const TOO_DEEP = Symbol("too deep")
+
+/**
+ * Resolves paths through symlinks in time linear in the path. A result is cached only when it does not depend on how
+ * deep the lookup started, so the outcome for a link never depends on the order links are visited in.
+ */
 function resolver(root: Node): (link: Node) => Found {
-  const memo = new Map<Node, Found>()
+  const memo = new Map<Node, Resolved>()
+  const tooDeepFrom = new Map<Node, number>()
   const active = new Set<Node>()
-  const lookup = (path: string): Found => {
+  const lookup = (path: string, depth: number): Resolved | typeof TOO_DEEP => {
     let node = root
+    let hops = 0
     for (const part of path === "" ? [] : path.split("/")) {
       const child = node.children?.get(part)
-      if (!child) return undefined
-      if (child.link === undefined) node = child
-      else {
-        const target = follow(child)
-        if (!target) return target
-        node = target
+      if (!child) return { found: undefined, hops }
+      if (child.link === undefined) {
+        node = child
+        continue
       }
+      const target = follow(child, depth)
+      if (target === TOO_DEEP) return TOO_DEEP
+      hops = Math.max(hops, target.hops)
+      if (!target.found) return { found: target.found, hops }
+      node = target.found
     }
-    return node
+    return { found: node, hops }
   }
-  const follow = (link: Node): Found => {
-    if (memo.has(link)) return memo.get(link)
-    if (active.has(link) || active.size >= MAX_LINK_HOPS) return null
+  const follow = (link: Node, depth: number): Resolved | typeof TOO_DEEP => {
+    const known = memo.get(link)
+    if (known) return depth + known.hops > MAX_LINK_HOPS ? TOO_DEEP : known
+    if (depth >= MAX_LINK_HOPS || depth >= (tooDeepFrom.get(link) ?? Number.POSITIVE_INFINITY)) return TOO_DEEP
+    if (active.has(link)) return { found: null, hops: 0 }
     active.add(link)
     const joined = joinLink(link.path, link.link!)
-    const found = joined === null ? null : lookup(joined)
+    const inner = joined === null ? { found: null, hops: 0 } : lookup(joined, depth + 1)
     active.delete(link)
-    memo.set(link, found)
-    return found
+    if (inner === TOO_DEEP) {
+      tooDeepFrom.set(link, depth)
+      return TOO_DEEP
+    }
+    const resolved = { found: inner.found, hops: inner.hops + 1 }
+    memo.set(link, resolved)
+    return resolved
   }
-  return follow
+  return (link) => {
+    const resolved = follow(link, 0)
+    return resolved === TOO_DEEP ? null : resolved.found
+  }
 }
 
 /**
  * The files to zip, symlinks replaced by copies of what they point at inside the repo, links inside linked folders
  * included. Links that escape, loop or dangle are left out and noted.
  */
-function materialize(tree: Tree, limits: SourceLimits): Map<string, FileData> {
-  const root = buildTrie(tree)
+function materialize(tree: Tree, limits: SourceLimits, signal?: AbortSignal): Map<string, FileData> {
+  signal?.throwIfAborted()
+  const root = buildTrie(tree, limits.maxEntries * 4)
   const follow = resolver(root)
   const out = new Map<string, FileData>()
   const walking: string[] = []
@@ -226,6 +258,7 @@ function materialize(tree: Tree, limits: SourceLimits): Map<string, FileData> {
       if (++visits > limits.maxEntries * 4) {
         throw new SourceError(`repo symlinks expand to over ${limits.maxEntries * 4} entries`)
       }
+      if (visits % 4096 === 0) signal?.throwIfAborted()
       const path = at === "" ? name : `${at}/${name}`
       if (Buffer.byteLength(path) > MAX_PATH_BYTES) {
         tree.skipped.add(path, `over ${MAX_PATH_BYTES} bytes once symlinks are resolved`)
@@ -256,6 +289,7 @@ function narrow(
   skipped: Skipped,
 ): ZipEntry[] {
   const entries: ZipEntry[] = []
+  let refused = 0
   const clean = (root ?? "")
     .split("/")
     .filter((part) => part !== "" && part !== ".")
@@ -265,10 +299,16 @@ function narrow(
   for (const [path, file] of [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     if (!path.startsWith(prefix)) continue
     const inZip = path.slice(prefix.length)
-    if (!pathAllowed(inZip)) skipped.add(inZip, "name the provider cannot extract")
-    else entries.push({ path: inZip, data: file.data, mode: file.mode })
+    if (!pathAllowed(inZip)) {
+      refused++
+      skipped.add(inZip, "name the provider cannot extract")
+    } else entries.push({ path: inZip, data: file.data, mode: file.mode })
   }
-  if (entries.length === 0) throw new SourceError(clean ? `context ${clean} has no files` : "repo has no files")
+  const where = clean ? `context ${clean}` : "repo"
+  if (entries.length === 0 && refused > 0) {
+    throw new SourceError(`${where} has only files whose names the provider cannot extract (${refused})`)
+  }
+  if (entries.length === 0) throw new SourceError(`${where} has no files`)
   return entries
 }
 
@@ -281,6 +321,7 @@ export interface BuildOptions {
    * than failing the build, since one odd file name rarely matters to the build. Defaults to Dokploy's rule.
    */
   pathAllowed?: (path: string) => boolean
+  signal?: AbortSignal
 }
 
 /** Turns a gzipped GitHub tarball stream into a symlink-free zip, enforcing every cap while it streams. */
@@ -300,18 +341,26 @@ export async function tarballToZip(
       yield chunk
     }
   }
-  await pipeline(Readable.from(capped()), createGunzip(), async (unzipped: AsyncIterable<Uint8Array>) => {
-    for await (const entry of readTar(unzipped, { maxBytes: limits.maxUnpackedBytes, maxEntries: limits.maxEntries })) {
-      collect(tree, entry)
-    }
-  })
+  await pipeline(
+    Readable.from(capped()),
+    createGunzip(),
+    async (unzipped: AsyncIterable<Uint8Array>) => {
+      for await (const entry of readTar(unzipped, {
+        maxBytes: limits.maxUnpackedBytes,
+        maxEntries: limits.maxEntries,
+      })) {
+        collect(tree, entry)
+      }
+    },
+    ...(options.signal ? [{ signal: options.signal }] : []),
+  )
   const entries = narrow(
-    materialize(tree, limits),
+    materialize(tree, limits, options.signal),
     options.root,
     options.pathAllowed ?? dokployPathAllowed,
     tree.skipped,
   )
-  const archive = await writeZip(entries, limits.maxZipBytes)
+  const archive = await writeZip(entries, limits.maxZipBytes, options.signal)
   return { archive, skipped: tree.skipped.list() }
 }
 
@@ -394,6 +443,7 @@ export function githubSource(options: GitHubSourceOptions): SourceFetcher {
       }
       return tarballToZip(res.body, {
         limits,
+        signal,
         ...(root ? { root } : {}),
         ...(options.pathAllowed ? { pathAllowed: options.pathAllowed } : {}),
       })

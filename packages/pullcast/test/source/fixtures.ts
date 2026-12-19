@@ -1,4 +1,4 @@
-import { gzipSync, inflateRawSync } from "node:zlib"
+import { crc32, gzipSync, inflateRawSync } from "node:zlib"
 
 export interface TarSpec {
   path: string
@@ -8,6 +8,8 @@ export interface TarSpec {
   linkname?: string
   /** Overrides the size field, for lying headers. */
   size?: string
+  /** The ustar prefix field, which `git archive` fills for paths over 100 bytes. */
+  prefix?: string
 }
 
 function header(spec: TarSpec, size: number): Buffer {
@@ -23,6 +25,7 @@ function header(spec: TarSpec, size: number): Buffer {
   block.write(spec.linkname ?? "", 157, 100, "utf8")
   block.write("ustar\0", 257, "ascii")
   block.write("00", 263, "ascii")
+  block.write(spec.prefix ?? "", 345, 155, "utf8")
   let sum = 0
   for (const byte of block) sum += byte
   block.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii")
@@ -63,7 +66,7 @@ export interface UnzippedEntry {
   method: number
 }
 
-/** Reads the central directory back, checking each local header points at matching data. */
+/** Reads the central directory back, checking each local header points at matching data with a matching CRC. */
 export function unzip(zip: Uint8Array): Map<string, UnzippedEntry> {
   const buf = Buffer.from(zip)
   const end = buf.length - 22
@@ -82,7 +85,9 @@ export function unzip(zip: Uint8Array): Map<string, UnzippedEntry> {
     const dataAt = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28)
     const raw = buf.subarray(dataAt, dataAt + compressed)
     if (out.has(name)) throw new Error(`duplicate zip entry ${name}`)
-    out.set(name, { data: method === 8 ? inflateRawSync(raw) : Buffer.from(raw), mode: mode & 0o777, method })
+    const data = method === 8 ? inflateRawSync(raw) : Buffer.from(raw)
+    if (crc32(data) !== buf.readUInt32LE(at + 16)) throw new Error(`crc mismatch for ${name}`)
+    out.set(name, { data, mode: mode & 0o777, method })
     at += 46 + nameLength + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32)
   }
   return out

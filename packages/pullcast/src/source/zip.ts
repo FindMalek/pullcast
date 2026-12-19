@@ -1,9 +1,11 @@
 import { setImmediate as yieldToLoop } from "node:timers/promises"
-import { promisify } from "node:util"
-import { crc32, deflateRaw, type ZlibOptions } from "node:zlib"
+import zlib from "node:zlib"
 import { SourceError } from "./errors.ts"
 
-const deflate = promisify<Buffer, ZlibOptions, Buffer>(deflateRaw)
+const deflate = (data: Buffer, options: zlib.ZlibOptions): Promise<Buffer> =>
+  new Promise((resolve, reject) =>
+    zlib.deflateRaw(data, options, (error, out) => (error ? reject(error) : resolve(out))),
+  )
 
 export interface ZipEntry {
   path: string
@@ -30,11 +32,12 @@ async function pack(data: Buffer): Promise<Packed> {
   let crc = 0
   for (let at = 0; at < data.length; at += CRC_SLICE) {
     if (at > 0) await yieldToLoop()
-    crc = crc32(data.subarray(at, at + CRC_SLICE), crc)
+    crc = zlib.crc32(data.subarray(at, at + CRC_SLICE), crc)
   }
   if (data.length < STORE_BELOW) return { body: data, method: 0, crc }
   const windowBits = Math.min(15, Math.max(9, Math.ceil(Math.log2(data.length))))
-  const chunkSize = data.length > 1024 * 1024 ? 1024 * 1024 : 16 * 1024
+  // zlib hands back a slice of its output chunk, so a small chunk keeps each retained body close to its real size.
+  const chunkSize = data.length > 1024 * 1024 ? 1024 * 1024 : Math.max(256, 2 ** Math.floor(Math.log2(data.length / 4)))
   const deflated = await deflate(data, { windowBits, chunkSize })
   return deflated.length < data.length ? { body: deflated, method: 8, crc } : { body: data, method: 0, crc }
 }
@@ -43,7 +46,7 @@ async function pack(data: Buffer): Promise<Packed> {
  * A plain zip (no zip64): deflate when it saves bytes, else stored; unix modes kept so scripts stay executable.
  * Entries sharing one `data` buffer (symlink copies) are compressed once.
  */
-export async function writeZip(entries: Iterable<ZipEntry>, maxBytes: number): Promise<Buffer> {
+export async function writeZip(entries: Iterable<ZipEntry>, maxBytes: number, signal?: AbortSignal): Promise<Buffer> {
   const parts: Buffer[] = []
   const central: Buffer[] = []
   let offset = 0
@@ -64,6 +67,7 @@ export async function writeZip(entries: Iterable<ZipEntry>, maxBytes: number): P
       packed.set(entry.data, known)
     }
     await yieldToLoop()
+    signal?.throwIfAborted()
     const { body, method, crc } = known
     const start = offset
 

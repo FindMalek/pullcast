@@ -76,7 +76,7 @@ class Reader {
       left -= take
     }
     this.consumed += n - left
-    if (left > 0) throw new SourceError("repo archive is truncated")
+    if (left > 0) throw new SourceError("repo archive is truncated inside an entry")
   }
 }
 
@@ -190,7 +190,7 @@ export async function* readTar(source: AsyncIterable<Uint8Array>, limits: TarLim
 
     if (type === "file") {
       const data = await reader.read(fileSize)
-      if (data.length < fileSize) throw new SourceError("repo archive is truncated")
+      if (data.length < fileSize) throw new SourceError("repo archive is truncated inside an entry")
       await reader.skip(fileSpan - fileSize)
       yield { path, type, mode: octal(block, 100, 8), linkname, data }
     } else {
