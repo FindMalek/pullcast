@@ -6,6 +6,7 @@ import type { JobHandler } from "./runner.ts"
 export const PRUNE_JOB = "server.prune"
 
 const DAY = 24 * 60 * 60_000
+const VACUUM_PAGES = 1000
 const TABLES = [
   "deliveries",
   "jobs",
@@ -22,9 +23,11 @@ export interface PruneOptions {
   log: Logger
   now?: () => number
   everyMs?: number
-  /** GitHub redelivers for a few days; dedupe rows must outlive that. */
+  /** Dedupe window. GitHub keeps a failed delivery for manual redelivery for 3 days (7 on GHES) and never retries it. */
   deliveriesMs?: number
+  /** Defaults to `deliveriesMs`, so a job this old has lost its delivery and the batch does not wade through linked ones. */
   jobsMs?: number
+  /** A PR reopened after this loses its GitHub deployment id, so its head commit gets a second deployment. */
   closedPrMs?: number
   batchSize?: number
   maxRowsPerTable?: number
@@ -46,6 +49,9 @@ export function createPruner(options: PruneOptions): Pruner {
   const everyMs = options.everyMs ?? 60 * 60_000
   const batchSize = options.batchSize ?? 500
   const maxRows = options.maxRowsPerTable ?? 50_000
+  const deliveriesMs = options.deliveriesMs ?? 7 * DAY
+  const jobsMs = options.jobsMs ?? deliveriesMs
+  const closedPrMs = options.closedPrMs ?? 7 * DAY
 
   const queued = db.prepare("SELECT 1 AS found FROM jobs WHERE kind = ? AND status = 'queued' LIMIT 1")
   const batches = {
@@ -74,9 +80,17 @@ export function createPruner(options: PruneOptions): Pruner {
            AND NOT EXISTS (SELECT 1 FROM preview_apps a
              WHERE a.repo_id = o.repo_id AND a.pr_number = o.pr_number AND a.status != 'torn-down')
            AND NOT EXISTS (SELECT 1 FROM github_outbox x WHERE x.repo_id = o.repo_id AND x.pr_number = o.pr_number)
-         LIMIT ?)`,
+           AND o.rowid > ?
+         ORDER BY o.rowid
+         LIMIT ?)
+       RETURNING rowid`,
     ),
   }
+
+  const counts = TABLES.map((table) => [table, db.prepare(`SELECT count(*) AS n FROM ${table}`)] as const)
+  const bytes = db.prepare("SELECT page_count * page_size AS n FROM pragma_page_count(), pragma_page_size()")
+  const freelist = db.prepare("PRAGMA freelist_count")
+  const pause = () => new Promise<void>((resolve) => setImmediate(resolve))
 
   async function drain(run: (limit: number) => number, signal?: AbortSignal): Promise<number> {
     let total = 0
@@ -84,19 +98,54 @@ export function createPruner(options: PruneOptions): Pruner {
       const deleted = run(Math.min(batchSize, maxRows - total))
       total += deleted
       if (deleted < batchSize) break
-      await new Promise<void>((resolve) => setImmediate(resolve))
+      await pause()
     }
     return total
   }
 
-  function sizes(): Record<string, number> {
-    const out: Record<string, number> = {}
-    for (const table of TABLES) {
-      out[table] = (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n
+  // Rows of open PRs are kept, so each batch resumes after the last one instead of skipping them all again.
+  function githubObjects(before: number): (limit: number) => number {
+    let after = 0
+    return (limit) => {
+      const rows = batches.github_objects.all(before, after, limit) as { rowid: number }[]
+      for (const { rowid } of rows) after = Math.max(after, rowid)
+      return rows.length
     }
-    const { page_count } = db.prepare("PRAGMA page_count").get() as { page_count: number }
-    const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number }
-    out.bytes = page_count * page_size
+  }
+
+  async function vacuum(signal?: AbortSignal): Promise<void> {
+    const { auto_vacuum } = db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+    if (auto_vacuum !== 2) return
+    const free = () => (freelist.get() as { freelist_count: number }).freelist_count
+    let before = Number.POSITIVE_INFINITY
+    let left = free()
+    while (left > 0 && left < before && !signal?.aborted) {
+      db.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`)
+      await pause()
+      before = left
+      left = free()
+    }
+  }
+
+  function checkpoint(): void {
+    const { timeout } = db.prepare("PRAGMA busy_timeout").get() as { timeout: number }
+    // Another reader (a backup, a sqlite3 shell) would otherwise hold the event loop for the whole busy timeout.
+    db.exec("PRAGMA busy_timeout = 0")
+    try {
+      const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number }
+      if (result.busy) log.warn("wal checkpoint skipped, database busy")
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${timeout}`)
+    }
+  }
+
+  async function sizes(): Promise<Record<string, number>> {
+    const out: Record<string, number> = {}
+    for (const [table, count] of counts) {
+      out[table] = (count.get() as { n: number }).n
+      await pause()
+    }
+    out.bytes = (bytes.get() as { n: number }).n
     return out
   }
 
@@ -106,25 +155,16 @@ export function createPruner(options: PruneOptions): Pruner {
     },
     async prune(signal) {
       const t = now()
-      const counts: PruneCounts = {
-        deliveries: await drain(
-          (n) => Number(batches.deliveries.run(t - (options.deliveriesMs ?? 7 * DAY), n).changes),
-          signal,
-        ),
-        jobs: await drain((n) => Number(batches.jobs.run(t - (options.jobsMs ?? 3 * DAY), n).changes), signal),
+      const deleted: PruneCounts = {
+        deliveries: await drain((n) => Number(batches.deliveries.run(t - deliveriesMs, n).changes), signal),
+        jobs: await drain((n) => Number(batches.jobs.run(t - jobsMs, n).changes), signal),
         timers: await drain((n) => Number(batches.timers.run(n).changes), signal),
-        github_objects: await drain(
-          (n) => Number(batches.github_objects.run(t - (options.closedPrMs ?? 7 * DAY), n).changes),
-          signal,
-        ),
+        github_objects: await drain(githubObjects(t - closedPrMs), signal),
       }
-      if (Object.values(counts).some((n) => n > 0)) {
-        const { auto_vacuum } = db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
-        if (auto_vacuum === 2) db.exec("PRAGMA incremental_vacuum")
-        db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
-      }
-      log.info("database pruned", { deleted: counts, rows: sizes() })
-      return counts
+      await vacuum(signal)
+      if (Object.values(deleted).some((n) => n > 0) && !signal?.aborted) checkpoint()
+      log.info("database pruned", { deleted, rows: await sizes() })
+      return deleted
     },
     wrap(next) {
       return async (job, signal) => {

@@ -3,7 +3,7 @@ import { createHmac } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { DatabaseSync } from "node:sqlite"
+import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { createApp } from "../../src/server/app.ts"
 import { openDatabase } from "../../src/server/db.ts"
@@ -54,12 +54,12 @@ test("prunes old rows, keeps fresh ones and logs table sizes", async () => {
   delivery.run("old", clock.t - 8 * DAY, null)
   delivery.run("fresh", clock.t - 6 * DAY, null)
 
-  clock.t -= 4 * DAY
+  clock.t -= 8 * DAY
   const oldDone = finishedJob(jobs, "done")
   const oldFailed = finishedJob(jobs, "failed")
   const linked = finishedJob(jobs, "failed")
-  delivery.run("links-old-job", clock.t, linked)
-  clock.t += 4 * DAY
+  delivery.run("links-old-job", clock.t + 2 * DAY, linked)
+  clock.t += 8 * DAY
   const freshDone = finishedJob(jobs, "done")
   const queued = jobs.enqueue("orchestrator.tick", {}, clock.t + DAY)
   db.prepare("INSERT INTO timers (key, job_id) VALUES (?, ?)").run("tick:done", freshDone)
@@ -145,6 +145,19 @@ test("deletes in bounded batches and leaves the rest for the next run", async ()
   assert.equal(count("deliveries"), 0)
 })
 
+test("batches of github objects step past the rows they keep", async () => {
+  const { db, clock, pruner } = setup(openDatabase(":memory:"), { batchSize: 1 })
+  for (let pr = 1; pr <= 5; pr++) closedPr(db, pr, pr % 2, clock.t - 8 * DAY)
+  assert.equal((await pruner.prune()).github_objects, 2)
+  assert.deepEqual(
+    db
+      .prepare("SELECT pr_number FROM github_objects ORDER BY pr_number")
+      .all()
+      .map((r) => r.pr_number),
+    [1, 3, 5],
+  )
+})
+
 test("the prune job re-arms itself and survives a crash mid-run", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pullcast-prune-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -183,4 +196,34 @@ test("the prune job re-arms itself and survives a crash mid-run", async (t) => {
   jobs.enqueue("github.pull_request", {})
   assert.equal(await runner.runOnce(), true)
   assert.deepEqual(others, ["github.pull_request"])
+})
+
+test("vacuums every freed page, a chunk at a time", async () => {
+  const { db, clock, jobs, pruner } = setup()
+  clock.t -= 8 * DAY
+  const big = { pad: "x".repeat(8000) }
+  for (let i = 0; i < 1000; i++) jobs.enqueue("github.pull_request", big, clock.t)
+  db.prepare("UPDATE jobs SET status = 'done'").run()
+  clock.t += 8 * DAY
+  assert.equal((await pruner.prune()).jobs, 1000)
+  assert.equal((db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count, 0)
+})
+
+test("a reader holding the database does not stall the checkpoint", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pullcast-prune-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, "pullcast.db")
+  const { db, clock, pruner, lines } = setup(openDatabase(path))
+  t.after(() => db.close())
+  const delivery = db.prepare("INSERT INTO deliveries (guid, event, received_at) VALUES (?, 'e', ?)")
+  for (let i = 0; i < 10; i++) delivery.run(`g${i}`, clock.t - 8 * DAY)
+  const reader = new DatabaseSync(path)
+  t.after(() => reader.close())
+  reader.exec("BEGIN")
+  reader.prepare("SELECT count(*) FROM deliveries").get()
+
+  const started = performance.now()
+  assert.equal((await pruner.prune()).deliveries, 10)
+  assert.ok(performance.now() - started < 1000)
+  assert.ok(lines.some((line) => line.includes("wal checkpoint skipped")))
 })

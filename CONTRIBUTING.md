@@ -13,6 +13,7 @@ Work is tracked as [GitHub issues](https://github.com/FindMalek/pullcast/issues)
 - no AI attribution in commits, pull request titles or bodies
 - `pnpm lint` runs biome, `pnpm check` fixes what it can
 - TypeScript only with erasable syntax (no enums, namespaces or parameter properties), imports end in `.ts`
+- server migrations (`MIGRATIONS` in `packages/pullcast/src/server/db.ts`) are append only: never edit or reorder one that has shipped. Versions go in merge order, so whoever merges first takes the next number and a later pull request moves its migration to the end when it merges main or its base
 
 ## Labels
 
