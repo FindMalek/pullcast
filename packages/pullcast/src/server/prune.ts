@@ -1,0 +1,139 @@
+import type { DatabaseSync } from "node:sqlite"
+import type { JobStore } from "./jobs.ts"
+import type { Logger } from "./log.ts"
+import type { JobHandler } from "./runner.ts"
+
+export const PRUNE_JOB = "server.prune"
+
+const DAY = 24 * 60 * 60_000
+const TABLES = [
+  "deliveries",
+  "jobs",
+  "timers",
+  "github_objects",
+  "github_outbox",
+  "pull_requests",
+  "preview_apps",
+] as const
+
+export interface PruneOptions {
+  db: DatabaseSync
+  jobs: JobStore
+  log: Logger
+  now?: () => number
+  everyMs?: number
+  /** GitHub redelivers for a few days; dedupe rows must outlive that. */
+  deliveriesMs?: number
+  jobsMs?: number
+  closedPrMs?: number
+  batchSize?: number
+  maxRowsPerTable?: number
+}
+
+export type PruneCounts = Record<"deliveries" | "jobs" | "timers" | "github_objects", number>
+
+export interface Pruner {
+  /** Queues the next prune unless one is already queued. */
+  schedule(at?: number): void
+  prune(signal?: AbortSignal): Promise<PruneCounts>
+  /** Runs prune jobs and hands every other job to `next`. */
+  wrap(next: JobHandler): JobHandler
+}
+
+export function createPruner(options: PruneOptions): Pruner {
+  const { db, jobs, log } = options
+  const now = options.now ?? Date.now
+  const everyMs = options.everyMs ?? 60 * 60_000
+  const batchSize = options.batchSize ?? 500
+  const maxRows = options.maxRowsPerTable ?? 50_000
+
+  const queued = db.prepare("SELECT 1 AS found FROM jobs WHERE kind = ? AND status = 'queued' LIMIT 1")
+  const batches = {
+    deliveries: db.prepare(
+      "DELETE FROM deliveries WHERE rowid IN (SELECT rowid FROM deliveries WHERE received_at < ? LIMIT ?)",
+    ),
+    // A delivery still pointing at its job keeps it, so a redelivery can requeue a failed one.
+    jobs: db.prepare(
+      `DELETE FROM jobs WHERE id IN (
+         SELECT id FROM jobs
+         WHERE status IN ('done', 'failed') AND updated_at < ?
+           AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.job_id = jobs.id)
+         LIMIT ?)`,
+    ),
+    timers: db.prepare(
+      `DELETE FROM timers WHERE rowid IN (
+         SELECT t.rowid FROM timers t
+         WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = t.job_id AND j.status IN ('queued', 'running'))
+         LIMIT ?)`,
+    ),
+    github_objects: db.prepare(
+      `DELETE FROM github_objects WHERE rowid IN (
+         SELECT o.rowid FROM github_objects o
+         JOIN pull_requests p ON p.repo_id = o.repo_id AND p.pr_number = o.pr_number
+         WHERE p.open = 0 AND p.updated_at < ?
+           AND NOT EXISTS (SELECT 1 FROM preview_apps a
+             WHERE a.repo_id = o.repo_id AND a.pr_number = o.pr_number AND a.status != 'torn-down')
+           AND NOT EXISTS (SELECT 1 FROM github_outbox x WHERE x.repo_id = o.repo_id AND x.pr_number = o.pr_number)
+         LIMIT ?)`,
+    ),
+  }
+
+  async function drain(run: (limit: number) => number, signal?: AbortSignal): Promise<number> {
+    let total = 0
+    while (total < maxRows && !signal?.aborted) {
+      const deleted = run(Math.min(batchSize, maxRows - total))
+      total += deleted
+      if (deleted < batchSize) break
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    return total
+  }
+
+  function sizes(): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const table of TABLES) {
+      out[table] = (db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n
+    }
+    const { page_count } = db.prepare("PRAGMA page_count").get() as { page_count: number }
+    const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number }
+    out.bytes = page_count * page_size
+    return out
+  }
+
+  const pruner: Pruner = {
+    schedule(at = now() + everyMs) {
+      if (!queued.get(PRUNE_JOB)) jobs.enqueue(PRUNE_JOB, {}, at)
+    },
+    async prune(signal) {
+      const t = now()
+      const counts: PruneCounts = {
+        deliveries: await drain(
+          (n) => Number(batches.deliveries.run(t - (options.deliveriesMs ?? 7 * DAY), n).changes),
+          signal,
+        ),
+        jobs: await drain((n) => Number(batches.jobs.run(t - (options.jobsMs ?? 3 * DAY), n).changes), signal),
+        timers: await drain((n) => Number(batches.timers.run(n).changes), signal),
+        github_objects: await drain(
+          (n) => Number(batches.github_objects.run(t - (options.closedPrMs ?? 7 * DAY), n).changes),
+          signal,
+        ),
+      }
+      if (Object.values(counts).some((n) => n > 0)) {
+        const { auto_vacuum } = db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+        if (auto_vacuum === 2) db.exec("PRAGMA incremental_vacuum")
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+      }
+      log.info("database pruned", { deleted: counts, rows: sizes() })
+      return counts
+    },
+    wrap(next) {
+      return async (job, signal) => {
+        if (job.kind !== PRUNE_JOB) return next(job, signal)
+        // Re-armed before the work, so a crash or a failure mid-prune still leaves the next one queued.
+        pruner.schedule()
+        await pruner.prune(signal)
+      }
+    },
+  }
+  return pruner
+}

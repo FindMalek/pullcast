@@ -111,6 +111,11 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  CREATE INDEX deliveries_received ON deliveries (received_at);
+  CREATE INDEX deliveries_job ON deliveries (job_id);
+  CREATE INDEX jobs_finished ON jobs (status, updated_at);
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -132,6 +137,8 @@ export function openDatabase(path: string): DatabaseSync {
   }
   const db = new DatabaseSync(path, { timeout: 5000 })
   try {
+    // Only takes effect on a new, empty database, and only before WAL is on; older ones keep auto_vacuum off.
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL")
     db.exec("PRAGMA journal_mode = WAL")
     db.exec("PRAGMA foreign_keys = ON")
     db.exec("PRAGMA synchronous = NORMAL")
