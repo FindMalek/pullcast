@@ -22,16 +22,17 @@ apps: {
 }
 ```
 
-The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it short and lowercase.
+The app name becomes part of the preview host (`web-<repo>-pr<n>`): lowercase letters, digits and dashes, starting and ending with a letter or digit, at most 24 characters. A config has at most 20 apps.
 
 ## Options
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `build.dockerfile` | `string` | required | Path to the Dockerfile. The build context is always the repo root. |
-| `port` | `number` | required | The port the container listens on. |
-| `health` | `string` | none | Path probed after deploy. Strongly recommended, see below. |
-| `memory` | `string` | `"512m"` | Memory limit for the preview container. |
+| `build` | `Build` | required | Exactly one of `dockerfile`, `static` or `railpack`, see below. |
+| `port` | `number` | required | The port the container listens on. Static builds default to `80`. |
+| `health` | `string \| false` | none | Path probed after deploy. Strongly recommended, see below. `false` marks the app `Ready` once the provider is done. |
+| `healthCheck` | `{ command } \| false` | derived | Command the provider runs inside the container as its health check. By default it is derived from `health` and needs `wget`, `curl` or `node` in the image; set a command for other images, or `false` for none. |
+| `memory` | `string` | `"512m"` | Memory limit for the preview container, a whole number of `m` or `g` from `16m` to `32g`. |
 | `dependsOn` | `string[]` | `[]` | Apps that must be `Ready` before this one deploys. |
 | `env` | `Record<string, Value>` | `{}` | Runtime env and build args. See [Env and secrets](/docs/env-and-secrets). |
 | `hooks` | `Hooks` | none | HTTP requests after deploy and before teardown (M2). See [Hooks](/docs/hooks). |
@@ -41,7 +42,21 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it s
 
 ## Builds
 
-The build context is the repo root, so a monorepo Dockerfile can copy the lockfile and shared packages. Dockerfile builds are supported in M1. Static builds come with the Dokploy adapter too; railpack and nixpacks builds only after the Dokploy spike shows how to map a monorepo build command.
+```ts
+apps: {
+  api: { build: { dockerfile: "apps/api/Dockerfile", context: "." }, port: 3001 },
+  docs: { build: { static: "apps/docs/out" } },
+  web: { build: { railpack: { package: "web" } }, port: 3000 },
+  admin: { build: { railpack: { package: "admin", buildCmd: "pnpm build", startCmd: "pnpm start" } }, port: 3000 },
+  demo: { build: { railpack: true }, port: 3000 },
+}
+```
+
+- `dockerfile`: the `context` defaults to the repo root, so a monorepo Dockerfile can copy the lockfile and shared packages.
+- `static`: serves a directory of files built into the repo, on port 80.
+- `railpack`: builds and starts one pnpm workspace package and its dependencies. `buildCmd` and `startCmd` replace the commands it would pick; `railpack: true` lets it pick both. Commands are run as written and take no `{{...}}` templates.
+
+Paths are relative to the repo root and can't leave it. Nixpacks builds come later.
 
 <Callout title="Tip">
   Make your Dockerfile build from the repo root with `docker build -f apps/web/Dockerfile .` locally first. If that
@@ -52,6 +67,25 @@ The build context is the repo root, so a monorepo Dockerfile can copy the lockfi
 
 From M1, an app is `Ready` only when the provider finished and `GET <health>` on the new container answers 2xx (or an unfollowed 3xx) within 120 seconds. Without a `health` path Pullcast can't tell your app's 404 from the proxy's "no route" 404, so APIs should always name one.
 
+```ts
+apps: {
+  api: {
+    build: { dockerfile: "apps/api/Dockerfile" },
+    port: 3001,
+    health: "/health",
+    healthCheck: { command: "/app/healthcheck" },
+  },
+  worker: {
+    build: { dockerfile: "apps/worker/Dockerfile" },
+    port: 8080,
+    health: false,
+    healthCheck: false,
+  },
+}
+```
+
+`health` is a path on the app's own host: it starts with a single `/` and uses only letters, digits and `._~/-`, with no query string. `healthCheck.command` runs as written and takes no `{{...}}` templates.
+
 ## dependsOn
 
-Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. Use `{{apps.api.url}}` in `env` to point one app at another's preview.
+Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. Use `{{apps.api.url}}` in `env` to point one app at another's preview; it only works for apps listed in `dependsOn`.
