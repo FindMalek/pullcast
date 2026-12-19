@@ -118,8 +118,10 @@ test("names are stored as written: Coolify adds no suffix and its container name
 test("env values Coolify would change are refused before anything is written", async () => {
   const { fake, adapter } = await setup()
   const bad: Record<string, string>[] = [
-    { A: "line\nbreak" },
+    { A: "trailing\n" },
+    { A: "\nleading" },
     { A: "cr\r" },
+    { A: "crlf\r\nlines" },
     { A: "nul\0" },
     { A: "{{ team.DB_PASSWORD }}" },
     { A: "x{{project.KEY}}y" },
@@ -131,6 +133,16 @@ test("env values Coolify would change are refused before anything is written", a
     await assert.rejects(adapter.ensureApp(spec({ env: entries })), ProviderError, JSON.stringify(env))
   }
   assert.equal(fake.calls.length, 0)
+})
+
+test("multi-line values such as a PEM key are stored exactly, trailing newline included", async () => {
+  const { fake, adapter } = await setup()
+  const pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQ$IBADANBg\\kqh'kiG9w0\n-----END PRIVATE KEY-----\n"
+  const ref = await adapter.ensureApp(spec({ env: { KEY: { value: pem, buildArg: true } } }))
+  const env = fake.apps.get(ref.id)!.envs.find((e) => e.key === "KEY")
+  assert.equal(env?.value, pem)
+  assert.equal(env?.is_multiline, true)
+  assert.equal(env?.is_literal, true)
 })
 
 test("env is sent literal, build args only when asked, and keys the spec dropped are deleted", async () => {

@@ -17,13 +17,21 @@ const PATH = /^[a-zA-Z0-9._\-/~@+]+$/
 const SHA = /^[0-9a-z]{40}$/
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
+/**
+ * Coolify trims edge line breaks unless a line break is left inside (`withoutEdgeLineBreaks`), so a multi-line value
+ * such as a PEM key keeps its trailing newline. Literal and multiline values reach the runtime `.env` and the
+ * build-time env file through the same escaping (Coolify v4.7.12, `EnvironmentVariable`, `HasSecretManager`).
+ */
+const multiline = (value: string): boolean => value.replace(/^\n+|\n+$/g, "").includes("\n")
+
 /** Refuses what Coolify would change or reject, before anything is written. */
 export function checkEnv(env: Record<string, EnvVar>): void {
   for (const [key, { value }] of Object.entries(env)) {
     if (!ENV_KEY.test(key) || key.length > 255) throw new ProviderError(`env key ${JSON.stringify(key)} is not valid`)
     if (typeof value !== "string") throw new ProviderError(`env ${key} must be a string`)
-    if (/[\0\r\n]/.test(value)) {
-      throw new ProviderError(`env ${key}: Coolify needs single-line values without NUL, CR or LF`)
+    if (/[\0\r]/.test(value)) throw new ProviderError(`env ${key}: Coolify needs values without NUL or CR`)
+    if (/^\n|\n$/.test(value) && !multiline(value)) {
+      throw new ProviderError(`env ${key}: Coolify trims line breaks from the edges of a single-line value`)
     }
     if (SHARED_REFERENCE.test(value)) {
       throw new ProviderError(`env ${key}: Coolify would replace the {{...}} reference with a shared variable`)
@@ -131,7 +139,7 @@ export function envBody(env: Record<string, EnvVar>): { data: Record<string, unk
       value,
       is_preview: false,
       is_literal: true,
-      is_multiline: false,
+      is_multiline: multiline(value),
       is_runtime: true,
       is_buildtime: buildArg,
     })),

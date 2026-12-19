@@ -36,7 +36,7 @@ No Coolify box was available. The adapter (`packages/pullcast/src/providers/cool
 - [ ] Bulk is upsert-only, so the adapter deletes the keys the spec dropped.
 - [ ] Values reach the container and the build unchanged with `is_literal:true`. Fuzz this live with quotes, `$`, backslashes, `#`, spaces and unicode: new variables use exact escaping (`useExactEscaping`), older ones the legacy escaping.
 - [ ] `{{ team.X }}`-style references are replaced in every value, literal or not (`get_real_environment_variables_internal`). The adapter refuses them, because a preview should never read team secrets that way.
-- [ ] Leading and trailing line breaks are trimmed from single-line values (`withoutEdgeLineBreaks`). The adapter refuses CR, LF and NUL. Multi-line values (PEM keys) are not supported yet.
+- [ ] Leading and trailing line breaks are trimmed from single-line values; a value with a line break inside is kept as is, trailing newline included (`withoutEdgeLineBreaks`). The adapter refuses NUL, CR and single-line values with edge line breaks, and sends multi-line values (PEM keys) with `is_multiline:true` so Coolify also hides each line in logs (`logRedactionVariants`). Verify live that a PEM key reaches the container (`.env` double-quoted, `escapeComposeEnvFileValue`) and the build (`build-time.env` single-quoted, `escapeBashEnvValue`) byte for byte.
 - [ ] `is_buildtime` controls whether a variable is a build arg, and `is_runtime` whether the container gets it.
 
 ### Deploy and status (`PATCH git_commit_sha`, `POST /deploy?uuid=`, `GET /deployments/{uuid}`)
