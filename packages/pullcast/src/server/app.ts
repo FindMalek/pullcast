@@ -7,6 +7,7 @@ import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
 import { asObject, classifyEvent, verifySignature } from "./webhooks.ts"
 
 export const WEBHOOK_PATH = "/webhooks/github"
+const PRIVATE_PATH = /^\/(setup|admin|auth)(\/|$)/
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/
 const EVENT_NAME = /^[a-z_]{1,64}$/
@@ -41,7 +42,13 @@ export function createApp(options: AppOptions): Hono {
 
   app.use("*", async (c, next) => {
     await next()
-    c.res.headers.set("x-content-type-options", "nosniff")
+    const headers = c.res.headers
+    // No includeSubDomains: previews may share the parent domain and are not ours to pin.
+    headers.set("strict-transport-security", "max-age=31536000")
+    headers.set("x-content-type-options", "nosniff")
+    headers.set("referrer-policy", "no-referrer")
+    headers.set("x-frame-options", "DENY")
+    if (PRIVATE_PATH.test(c.req.path)) headers.set("cache-control", "no-store")
   })
 
   app.use("*", async (c, next) => {
