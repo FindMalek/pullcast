@@ -312,7 +312,11 @@ test("admin mutations need a same-origin request and the session's CSRF token", 
   assert.equal(kept.status, 303)
 
   const tested = await (await env.post("/admin/provider/test", { csrf }, sameOrigin)).text()
-  assert.match(tested, /Connected: Dokploy answered with 1 project/)
+  assert.match(
+    tested,
+    /Connected: Dokploy answered with 1 project/,
+    env.lines.filter((l) => l.includes("dokploy")).join("\n"),
+  )
   assert.match(tested, /plain http/)
 
   const metadata = { csrf, url: "http://169.254.169.254", apiKey: "k" }
