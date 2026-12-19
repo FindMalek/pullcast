@@ -2,12 +2,15 @@ import { mkdirSync } from "node:fs"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import { serve as listen, type ServerType } from "@hono/node-server"
+import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
 import { createJobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey } from "./secrets.ts"
+import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
+import { parsePublicUrl, requestOrigin } from "./web.ts"
 
 export { createApp } from "./app.ts"
 export { openDatabase } from "./db.ts"
@@ -23,6 +26,7 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv
   log?: Logger
   handler?: JobHandler
+  fetch?: typeof fetch
 }
 
 export interface RunningServer {
@@ -33,6 +37,8 @@ export interface RunningServer {
 export async function startServer(options: ServeOptions): Promise<RunningServer> {
   const env = options.env ?? process.env
   const log = options.log ?? createLogger()
+  const envPublicUrl = parsePublicUrl(env.PULLCAST_PUBLIC_URL)
+  const doFetch = options.fetch ?? fetch
   mkdirSync(options.dataDir, { recursive: true, mode: 0o700 })
 
   const db = openDatabase(join(options.dataDir, "pullcast.db"))
@@ -44,12 +50,49 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     const secrets = createSecretStore(db, key)
     const jobs = createJobStore(db)
     runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
+
+    const admins = parseAdmins(env.PULLCAST_ADMINS)
+    if (admins.logins.size > 0) {
+      log.warn(
+        "PULLCAST_ADMINS lists logins; a login can be renamed and re-registered by someone else, so prefer numeric user ids",
+        { logins: [...admins.logins] },
+      )
+    }
+    if (!envPublicUrl) log.warn("PULLCAST_PUBLIC_URL is not set; setup and sign-in need it")
+
+    let setupToken: string | undefined
+    if (isConfigured(secrets)) removeSetupToken(options.dataDir)
+    else setupToken = ensureSetupToken(options.dataDir)
+
     const app = createApp({
       db,
       jobs,
       log,
-      webhookSecret: () => secrets.get("app", "webhook_secret") ?? env.PULLCAST_WEBHOOK_SECRET,
+      webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
+      publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
+      routes: (routes) => {
+        mountSetup(routes, {
+          db,
+          secrets,
+          log,
+          dataDir: options.dataDir,
+          envPublicUrl,
+          token: () => setupToken,
+          onConfigured: () => {
+            setupToken = undefined
+          },
+          fetch: doFetch,
+        })
+        mountAdmin(routes, {
+          db,
+          secrets,
+          log,
+          envPublicUrl,
+          admins,
+          fetch: doFetch,
+        })
+      },
     })
 
     const address = await new Promise<AddressInfo>((resolve, reject) => {
@@ -65,6 +108,9 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       server.once("error", reject)
     })
     log.info("pullcast server listening", { address: address.address, port: address.port })
+    if (setupToken) {
+      log.warn(`setup required: open ${envPublicUrl ?? ""}/setup?token=${setupToken} to create the GitHub App`)
+    }
 
     if (runner) runner.start()
     else log.warn("no job handler installed; webhook jobs stay queued")

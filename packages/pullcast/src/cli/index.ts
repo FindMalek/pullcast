@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 const USAGE =
-  "usage: pullcast serve\n\nenv: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY"
+  "usage: pullcast serve\n\nenv: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY, PULLCAST_PUBLIC_URL, PULLCAST_ADMINS"
 const SERVE_NODE_MAJOR = 26
 
 async function serve(): Promise<void> {

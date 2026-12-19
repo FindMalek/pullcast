@@ -18,7 +18,9 @@ You don't create the App by hand. The setup page (M1) posts a [GitHub App manife
 
 ## Events
 
-`pull_request`, `issue_comment` (for `/pullcast deploy`), `installation` and `installation_repositories`.
+`pull_request` and `issue_comment` (for `/pullcast deploy`). GitHub sends `installation` and `installation_repositories` to every App without subscribing, so the manifest doesn't list them.
+
+The manifest points the webhook at `<server>/webhooks/github`, the setup redirect at `<server>/setup/callback` and the sign-in callback at `<server>/auth/callback`. The App is private (`public: false`).
 
 ## Installing
 
@@ -26,4 +28,4 @@ Install the App on the repos you want previews for. Installing on every repo is 
 
 ## Owner sign-in
 
-After setup the admin page uses GitHub sign-in through the same App, and only the App owner gets in. Log pages (M2, [#16](https://github.com/FindMalek/pullcast/issues/16)) of private repos require sign-in with read access to the repo.
+After setup the admin page uses GitHub sign-in through the same App, and only the App owner gets in, plus any login in `PULLCAST_ADMINS` (needed when an organization owns the App). Log pages (M2, [#16](https://github.com/FindMalek/pullcast/issues/16)) of private repos require sign-in with read access to the repo.
