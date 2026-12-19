@@ -12,8 +12,11 @@ export interface AppKey {
 export type BuildSpec =
   | { kind: "dockerfile"; dockerfile: string; context?: string }
   | { kind: "static"; dir: string }
-  /** `package` scopes a pnpm workspace build and start to one package and its dependencies. */
-  | { kind: "railpack"; package?: string }
+  /**
+   * `package` scopes a pnpm workspace build and start to one package and its dependencies; `buildCmd` and `startCmd`
+   * replace the commands railpack would pick.
+   */
+  | { kind: "railpack"; package?: string; buildCmd?: string; startCmd?: string }
 
 export interface EnvVar {
   value: string
@@ -29,6 +32,8 @@ export interface AppSpec extends InstanceTag, AppKey {
   memoryMb: number
   /** Path the orchestrator probes before reporting Ready; adapters only route it. */
   health?: string
+  /** Command the provider runs inside the container as its health check, or false for none; default derives one from `health`. */
+  healthCheck?: string | false
   /** Basic auth in front of the preview host; the probe sends the same credentials. */
   protect?: { username: string; password: string }
 }
