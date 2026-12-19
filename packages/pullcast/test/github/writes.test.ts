@@ -204,3 +204,49 @@ test("untrusted detail and urls cannot inject markdown, and descriptions keep su
   await setDeploymentStatus(client, { repo, deploymentId: 1, status: "failed", description: `${"a".repeat(139)}😀` })
   assert.equal((apiCalls().at(-1)!.body as { description: string }).description, "a".repeat(139))
 })
+
+test("a known sticky comment id is updated in one request, and scanned for again once it is gone", async () => {
+  const mine = (comments: readonly IssueComment[]) =>
+    comments.find((comment) => comment.performed_via_github_app?.id === 4242) ?? null
+  let deleted = false
+  const { client, apiCalls } = fakeGitHub([
+    (call) =>
+      call.method === "PATCH" && call.url.endsWith("/issues/comments/31")
+        ? deleted
+          ? { status: 404, body: { message: "Not Found" } }
+          : { body: {} }
+        : call.method === "GET" && call.url.includes("/issues/12/comments")
+          ? { body: [], headers: { link: `<${API}/issues/12/comments?per_page=100&page=9>; rel="next"` } }
+          : call.method === "POST"
+            ? { status: 201, body: { id: 40 } }
+            : undefined,
+  ])
+  assert.deepEqual(await upsertComment(client, { repo, pr: 12, body: "a", findSticky: mine, knownId: 31 }), {
+    id: 31,
+    created: false,
+  })
+  assert.equal(apiCalls().length, 1)
+
+  deleted = true
+  assert.deepEqual(await upsertComment(client, { repo, pr: 12, body: "b", findSticky: mine, knownId: 31 }), {
+    id: 40,
+    created: true,
+  })
+  const scans = apiCalls().filter((call) => call.method === "GET")
+  assert.equal(scans.length, 30, "the scan stops at the page cap")
+})
+
+test("a huge failure detail is cut so the check run summary stays under GitHub's limit", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  await upsertCheckRun(client, {
+    repo,
+    sha: "s",
+    app: "web",
+    status: "failed",
+    checkRunId: 1,
+    detail: "x".repeat(100_000),
+  })
+  const summary = (apiCalls()[0]!.body as { output: { summary: string } }).output.summary
+  assert.ok(summary.length < 65_535, String(summary.length))
+  assert.ok(summary.includes("x".repeat(60_000)))
+})

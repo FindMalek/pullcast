@@ -125,10 +125,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   // webhooks
 
   async function pathsOnly(client: GitHubClient, pr: PullRequestView, patterns: readonly string[]): Promise<boolean> {
-    const files = await client.paginate<{ filename: string }>(
+    // GitHub lists at most 3000 files; an incomplete list can't prove every change is in the skipped paths.
+    const { items: files, complete } = await client.paginate<{ filename: string }>(
       `/repos/${encodeURIComponent(pr.repo.owner)}/${encodeURIComponent(pr.repo.name)}/pulls/${pr.number}/files`,
+      { maxPages: 30 },
     )
-    return files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    return (
+      complete && files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    )
   }
 
   async function skipFor(
@@ -626,12 +630,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (row.url) app.url = row.url
       return app
     })
-    await upsertComment<IssueComment>(client, {
+    const comment = await upsertComment<IssueComment>(client, {
       repo,
       pr: number,
       body: renderComment({ version: 1, sha: pr.head_sha, branch: pr.branch, apps }),
       findSticky: (comments) => findStickyComment(comments, client.appId),
+      knownId: pr.comment_id,
     })
+    if (comment.id !== pr.comment_id) store.saveCommentId(repoId, number, comment.id)
   }
 
   async function send(client: GitHubClient, repo: RepoRef, entry: OutboxRow): Promise<void> {

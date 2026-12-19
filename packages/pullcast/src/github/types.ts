@@ -1,26 +1,13 @@
+import type { AppStatus } from "../comment/types.ts"
+
+export type { IssueComment } from "../comment/types.ts"
+
 export interface RepoRef {
   owner: string
   repo: string
 }
 
-export type PreviewStatus =
-  | "queued"
-  | "building"
-  | "ready"
-  | "hook-failed"
-  | "failed"
-  | "unhealthy"
-  | "canceled"
-  | "lost"
-  | "superseded"
-  | "skipped"
-  | "torn-down"
-
-export interface IssueComment {
-  id: number
-  body?: string | null
-  performed_via_github_app?: { id: number } | null
-}
+export type PreviewStatus = AppStatus
 
 export function repoPath(repo: RepoRef): string {
   return `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`

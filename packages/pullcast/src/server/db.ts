@@ -111,6 +111,9 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  ALTER TABLE pull_requests ADD COLUMN comment_id INTEGER;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

@@ -300,3 +300,22 @@ test("a lost build of a commit the pr moved past is not resubmitted", async () =
     [sha(1), sha(2)],
   )
 })
+
+test("the sticky comment id is kept, so updates skip the comment scan until the comment is deleted", async () => {
+  const h = setup()
+  const scans = () =>
+    h.apiCalls().filter((call) => call.method === "GET" && call.url.includes("/issues/12/comments")).length
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.equal(scans(), 1)
+
+  h.gh.comments.length = 0
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  assert.equal(scans(), 2)
+  assert.equal(h.gh.comments.length, 1)
+  assert.match(h.comment(), /\| web \|/)
+})

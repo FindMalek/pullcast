@@ -1,5 +1,8 @@
 import type { GitHubClient } from "./client.ts"
-import { codeBlock, linkOrNull, type PreviewStatus, type RepoRef, repoPath } from "./types.ts"
+import { codeBlock, linkOrNull, type PreviewStatus, type RepoRef, repoPath, truncate } from "./types.ts"
+
+/** GitHub refuses an `output.summary` over 65535 characters; this leaves room for the title, links and fence. */
+export const MAX_DETAIL_CHARS = 60_000
 
 type CheckConclusion = "success" | "failure" | "neutral" | "cancelled"
 
@@ -51,7 +54,7 @@ export async function upsertCheckRun(client: GitHubClient, input: CheckRunInput)
     `**${state.title}**`,
     previewUrl ? `Preview: <${previewUrl}>` : null,
     logUrl ? `Logs: <${logUrl}>` : null,
-    input.detail ? codeBlock(input.detail) : null,
+    input.detail ? codeBlock(truncate(input.detail, MAX_DETAIL_CHARS)) : null,
   ]
     .filter((line) => line !== null)
     .join("\n\n")

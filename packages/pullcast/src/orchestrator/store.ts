@@ -15,6 +15,8 @@ export interface PrRow {
   fork: number
   approved_sha: string | null
   seen: string
+  /** This App's sticky comment on the PR, once posted. */
+  comment_id: number | null
   updated_at: number
 }
 
@@ -113,7 +115,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
     pr(repoId: number, pr: number): PrRow | undefined {
       return one<PrRow>("SELECT * FROM pull_requests WHERE repo_id = ? AND pr_number = ?", repoId, pr)
     },
-    savePr(row: Omit<PrRow, "updated_at">): void {
+    savePr(row: Omit<PrRow, "updated_at" | "comment_id">): void {
       run(
         `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
            approved_sha, seen, updated_at)
@@ -135,6 +137,9 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.seen,
         now(),
       )
+    },
+    saveCommentId(repoId: number, pr: number, commentId: number): void {
+      run("UPDATE pull_requests SET comment_id = ? WHERE repo_id = ? AND pr_number = ?", commentId, repoId, pr)
     },
     app(repoId: number, pr: number, app: string): AppRow | undefined {
       const raw = one<RawAppRow>(

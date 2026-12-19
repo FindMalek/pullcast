@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { verify } from "node:crypto"
 import { test } from "node:test"
 import {
+  createGitHubApp,
   GitHubError,
   GitHubNotFoundError,
   GitHubPermissionError,
@@ -96,7 +97,8 @@ test("paginate follows Link rel=next and refuses foreign hosts", async () => {
             ? { body: [], headers: { link: '<https://attacker.example/items?page=2>; rel="next"' } }
             : undefined,
   ])
-  assert.deepEqual(await client.paginate<number>("/items"), [1, 2, 3])
+  assert.deepEqual(await client.paginate<number>("/items"), { items: [1, 2, 3], complete: true })
+  assert.deepEqual(await client.paginate<number>("/items", { maxPages: 1 }), { items: [1, 2], complete: false })
   await assert.rejects(client.paginate("/evil"), /refusing to send GitHub credentials/)
 })
 
@@ -177,4 +179,78 @@ test("an installation client bound to an aborted signal makes no request", async
   controller.abort(new Error("job timed out"))
   await assert.rejects(client.request("GET", "/repos/acme/shop"), /job timed out/)
   assert.equal(apiCalls().length, 1)
+})
+
+test("a 502 then 200 succeeds after a jittered backoff; three failures surface", async () => {
+  let hits = 0
+  const flaky = fakeGitHub([
+    () => (hits++ === 0 ? { status: 502, body: { message: "Bad Gateway" } } : { body: { ok: 1 } }),
+  ])
+  assert.deepEqual(await flaky.client.request("PATCH", "/x", { body: "same" }), { ok: 1 })
+  assert.equal(flaky.sleeps.length, 1)
+  assert.ok(flaky.sleeps[0]! >= 250 && flaky.sleeps[0]! <= 500)
+  assert.deepEqual(
+    flaky.apiCalls().map((call) => [call.method, call.body]),
+    [
+      ["PATCH", { body: "same" }],
+      ["PATCH", { body: "same" }],
+    ],
+  )
+
+  const down = fakeGitHub([() => ({ status: 503, headers: { "retry-after": "2" } })])
+  await assert.rejects(down.client.request("GET", "/x"), (e: unknown) => e instanceof GitHubError && e.status === 503)
+  assert.equal(down.apiCalls().length, 3)
+  assert.deepEqual(down.sleeps, [2000, 2000])
+})
+
+test("a POST is retried after a 5xx only when the caller says it is safe", async () => {
+  const unsafe = fakeGitHub([() => ({ status: 500 })])
+  await assert.rejects(unsafe.client.request("POST", "/x", {}), GitHubError)
+  assert.equal(unsafe.apiCalls().length, 1)
+
+  let hits = 0
+  const safe = fakeGitHub([() => (hits++ === 0 ? { status: 500 } : { status: 201, body: { id: 1 } })])
+  assert.deepEqual(await safe.client.request("POST", "/x", {}, { retryPost: true }), { id: 1 })
+  assert.equal(safe.apiCalls().length, 2)
+})
+
+test("network errors are retried for idempotent requests, and an abort stops the backoff", async () => {
+  let failures = 1
+  const calls: string[] = []
+  const app = createGitHubApp({
+    appId: 4242,
+    privateKey,
+    now: () => T0,
+    sleep: async () => {},
+    fetch: (async (input: string | URL) => {
+      if (String(input).endsWith("/access_tokens")) {
+        return Response.json({ token: "t", expires_at: new Date(T0 + 3_600_000).toISOString() }, { status: 201 })
+      }
+      calls.push(String(input))
+      if (failures-- > 0) throw new TypeError("fetch failed")
+      return Response.json({ ok: 1 })
+    }) as typeof fetch,
+  })
+  assert.deepEqual(await app.installation(7).request("GET", "/x"), { ok: 1 })
+  assert.equal(calls.length, 2)
+
+  const controller = new AbortController()
+  const aborting = createGitHubApp({
+    appId: 4242,
+    privateKey,
+    now: () => T0,
+    sleep: async () => controller.abort(new Error("job timed out")),
+    fetch: (async (input: string | URL) =>
+      String(input).endsWith("/access_tokens")
+        ? Response.json({ token: "t", expires_at: new Date(T0 + 3_600_000).toISOString() }, { status: 201 })
+        : Response.json({}, { status: 502 })) as typeof fetch,
+  })
+  await assert.rejects(aborting.installation(7, controller.signal).request("GET", "/x"), /job timed out/)
+})
+
+test("a 304 is an error, not a redirect", async () => {
+  const { client } = fakeGitHub([() => ({ status: 304 })])
+  const error = await client.request("GET", "/x").catch((e: unknown) => e)
+  assert.ok(error instanceof GitHubError && !(error instanceof GitHubRedirectError))
+  assert.equal(error.status, 304)
 })

@@ -46,7 +46,8 @@ function githubState() {
     }
     const m2 = /^\/issues\/comments\/(\d+)$/.exec(path)
     if (m2) {
-      const c = comments.find((x) => x.id === Number(m2[1]))!
+      const c = comments.find((x) => x.id === Number(m2[1]))
+      if (!c) return { status: 404, body: { message: "Not Found" } }
       c.body = String(body.body)
       return { body: c }
     }
@@ -141,7 +142,7 @@ export function setup(
   const fake = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
-  const { app } = fakeGitHub([gh.route])
+  const { app, apiCalls } = fakeGitHub([gh.route])
   const configLoads: string[] = []
   const probes: string[] = []
   const orchestrator = createOrchestrator({
@@ -189,6 +190,7 @@ export function setup(
     db,
     fake,
     gh,
+    apiCalls,
     lines,
     clock,
     jobs,
