@@ -1,19 +1,29 @@
 "use client"
 
-import { MoonIcon, SunIcon } from "lucide-react"
+import { MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
 import { useTheme } from "next-themes"
+import { useEffect, useState } from "react"
+
+const ORDER = ["system", "light", "dark"] as const
+type Theme = (typeof ORDER)[number]
+const ICON = { system: MonitorIcon, light: SunIcon, dark: MoonIcon }
 
 export function ThemeToggle() {
-  const { resolvedTheme, setTheme } = useTheme()
+  const { theme, setTheme } = useTheme()
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => setMounted(true), [])
+  const current: Theme = mounted && (ORDER as readonly string[]).includes(theme ?? "") ? (theme as Theme) : "system"
+  const next = ORDER[(ORDER.indexOf(current) + 1) % ORDER.length]!
+  const Icon = ICON[current]
   return (
     <button
       type="button"
-      aria-label="Toggle theme"
-      onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
-      className="flex size-14 items-center justify-center border-l text-muted-foreground transition-colors outline-offset-[-2px] hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+      aria-label={`Theme: ${current}. Switch to ${next}`}
+      title={`Theme: ${current}`}
+      onClick={() => setTheme(next)}
+      className="flex size-14 items-center justify-center border-l text-muted-foreground outline-offset-[-2px] transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
     >
-      <SunIcon className="hidden size-4 dark:block" />
-      <MoonIcon className="size-4 dark:hidden" />
+      <Icon aria-hidden className={`size-4 ${mounted ? "" : "opacity-0"}`} />
     </button>
   )
 }

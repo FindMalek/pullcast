@@ -19,9 +19,10 @@ const mono = localFont({
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE.url),
-  title: { default: `${SITE.name}: ${SITE.pitch}`, template: `%s | ${SITE.name}` },
+  title: { default: `${SITE.name}: ${SITE.title}`, template: `%s | ${SITE.name}` },
   description: SITE.pitch,
-  openGraph: { siteName: SITE.name, type: "website" },
+  openGraph: { siteName: SITE.name, type: "website", description: SITE.pitch },
+  twitter: { card: "summary", description: SITE.pitch },
 }
 
 export default function RootLayout({ children }: { children: ReactNode }) {
