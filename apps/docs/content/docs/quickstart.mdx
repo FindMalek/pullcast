@@ -28,10 +28,11 @@ docker run -d --name pullcast \
   -v pullcast-data:/data \
   -e PULLCAST_DATA_DIR=/data \
   -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
-  ghcr.io/findmalek/pullcast
+  -e PULLCAST_PUBLIC_URL=https://pullcast.example.com \
+  ghcr.io/findmalek/pullcast:edge
 ```
 
-Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
+Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL, and set `PULLCAST_PUBLIC_URL` to exactly that address: GitHub has to reach it to deliver webhooks, and setup refuses to start without it. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
 
 </Step>
 <Step>

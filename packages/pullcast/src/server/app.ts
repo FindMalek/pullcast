@@ -3,8 +3,10 @@ import { Hono } from "hono"
 import { transaction } from "./db.ts"
 import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
+import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
 import { asObject, classifyEvent, verifySignature } from "./webhooks.ts"
 
+export const WEBHOOK_PATH = "/webhooks/github"
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/
 const EVENT_NAME = /^[a-z_]{1,64}$/
@@ -17,26 +19,10 @@ export interface AppOptions {
   maxBodyBytes?: number
   now?: () => number
   onEnqueue?: () => void
-}
-
-async function readCapped(request: Request, max: number): Promise<Uint8Array | undefined> {
-  const declared = request.headers.get("content-length")
-  if (declared !== null && Number(declared) > max) return undefined
-  if (!request.body) return new Uint8Array()
-  const reader = request.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > max) {
-      await reader.cancel()
-      return undefined
-    }
-    chunks.push(value)
-  }
-  return Buffer.concat(chunks)
+  /** The server's own origin for the cross-site check; defaults to the request's. */
+  publicOrigin?: (request: Request) => string
+  /** Extra routes (setup, admin), mounted behind the cross-site check and before the 404 handler. */
+  routes?: (app: Hono) => void
 }
 
 export function createApp(options: AppOptions): Hono {
@@ -51,13 +37,29 @@ export function createApp(options: AppOptions): Hono {
   const ping = db.prepare("SELECT 1 AS ok")
 
   const app = new Hono()
+  const publicOrigin = options.publicOrigin ?? requestOrigin
+
+  app.use("*", async (c, next) => {
+    await next()
+    c.res.headers.set("x-content-type-options", "nosniff")
+  })
+
+  app.use("*", async (c, next) => {
+    const method = c.req.method
+    if (method === "GET" || method === "HEAD" || c.req.path === WEBHOOK_PATH) return next()
+    if (!isSameOrigin(c.req.raw, publicOrigin(c.req.raw))) {
+      log.warn("cross-site request refused", { method, path: c.req.path })
+      return c.json({ error: "cross-site request refused" }, 403)
+    }
+    return next()
+  })
 
   app.get("/healthz", (c) => {
     ping.get()
     return c.json({ ok: true })
   })
 
-  app.post("/webhooks/github", async (c) => {
+  app.post(WEBHOOK_PATH, async (c) => {
     const secret = options.webhookSecret()
     if (!secret) {
       log.warn("webhook rejected: no webhook secret configured")
@@ -107,6 +109,8 @@ export function createApp(options: AppOptions): Hono {
     if (outcome === "ping") return c.json({ ok: true, pong: true }, 200)
     return c.body(null, 204)
   })
+
+  options.routes?.(app)
 
   app.notFound((c) => c.json({ error: "not found" }, 404))
   app.onError((error, c) => {

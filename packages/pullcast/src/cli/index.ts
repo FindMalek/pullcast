@@ -9,7 +9,8 @@ const USAGE = `usage: pullcast <command>
   serve    run the Pullcast server
 
 pullcast <command> --help for its options.
-serve env: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY`
+serve env: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY,
+  PULLCAST_PUBLIC_URL, PULLCAST_ADMINS`
 const SERVE_NODE_MAJOR = 26
 
 async function serve(): Promise<void> {
