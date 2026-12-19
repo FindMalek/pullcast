@@ -77,5 +77,8 @@ jobs:
           test "$(docker exec server id -u)" != 0
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/healthz)" = 200
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'x-github-event: ping' -H 'x-github-delivery: ci-1' -d '{}' http://127.0.0.1:3000/webhooks/github)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/setup)" = 403
+          token=$(docker exec server cat /data/setup-token)
+          curl -fsS "http://127.0.0.1:3000/setup?token=$token" | grep -q 'name="manifest"'
       - if: failure()
         run: docker logs server

@@ -47,6 +47,15 @@ const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (scope, name)
   );
   `,
+  `
+  CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    login TEXT NOT NULL,
+    csrf TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
