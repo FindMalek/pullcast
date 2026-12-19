@@ -15,6 +15,9 @@ export interface PrRow {
   fork: number
   approved_sha: string | null
   seen: string
+  /** When this server first saw the current head; a deploy command older than this never approves it. */
+  head_at: number
+  sync_failures: number
   /** This App's sticky comment on the PR, once posted. */
   comment_id: number | null
   updated_at: number
@@ -23,6 +26,8 @@ export interface PrRow {
 export interface StoredSpec {
   config: AppConfig
   host: string
+  /** The connection the config asks for; differs from the row's while the app moves off its old provider. */
+  connection?: string
 }
 
 /**
@@ -30,12 +35,16 @@ export interface StoredSpec {
  * exist; `deploy` is the provider's whole ref (cursor included) once the upload returned.
  */
 export interface Flight {
+  /** Unique per claim, so writes about one build never land on the next. */
+  id: string
   sha: string
   submittedAt: number
   uploading: boolean
   deploy?: DeployRef
   containers?: string[]
   cancelRequested?: boolean
+  /** Consecutive `status()` errors; past a bound the build counts as lost. */
+  statusFailures?: number
 }
 
 export interface AppRow {
@@ -56,6 +65,8 @@ export interface AppRow {
   resubmitted: number
   /** Errors in a row while working on this app; past a limit it fails instead of blocking the queue. */
   failures: number
+  /** A row that failed or found the provider busy waits until then before its next step. */
+  retry_at: number | null
   url: string | null
   flagged: string | null
   updated_at: number
@@ -85,6 +96,7 @@ export interface OutboxRow {
   status: string
   url: string | null
   detail: string | null
+  attempts: number
 }
 
 export interface GitHubObjects {
@@ -115,15 +127,15 @@ export function createStore(db: DatabaseSync, now: () => number) {
     pr(repoId: number, pr: number): PrRow | undefined {
       return one<PrRow>("SELECT * FROM pull_requests WHERE repo_id = ? AND pr_number = ?", repoId, pr)
     },
-    savePr(row: Omit<PrRow, "updated_at" | "comment_id">): void {
+    savePr(row: Omit<PrRow, "updated_at" | "sync_failures" | "comment_id">): void {
       run(
         `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
-           approved_sha, seen, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           approved_sha, seen, head_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, pr_number) DO UPDATE SET owner = excluded.owner, repo = excluded.repo,
            installation_id = excluded.installation_id, head_sha = excluded.head_sha, branch = excluded.branch,
            open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, seen = excluded.seen,
-           updated_at = excluded.updated_at`,
+           head_at = excluded.head_at, updated_at = excluded.updated_at`,
         row.repo_id,
         row.pr_number,
         row.owner,
@@ -135,11 +147,19 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.fork,
         row.approved_sha,
         row.seen,
+        row.head_at,
         now(),
       )
     },
     saveCommentId(repoId: number, pr: number, commentId: number): void {
       run("UPDATE pull_requests SET comment_id = ? WHERE repo_id = ? AND pr_number = ?", commentId, repoId, pr)
+    },
+    /** Forgets the last handled event so the next one for the PR is evaluated again. */
+    forget(repoId: number, pr: number): void {
+      run("UPDATE pull_requests SET seen = '' WHERE repo_id = ? AND pr_number = ?", repoId, pr)
+    },
+    syncFailures(repoId: number, pr: number, failures: number): void {
+      run("UPDATE pull_requests SET sync_failures = ? WHERE repo_id = ? AND pr_number = ?", failures, repoId, pr)
     },
     app(repoId: number, pr: number, app: string): AppRow | undefined {
       const raw = one<RawAppRow>(
@@ -185,6 +205,34 @@ export function createStore(db: DatabaseSync, now: () => number) {
         ) > 0
       )
     },
+    /** Applies `patch` only while the row still holds the build `flightId`. */
+    updateFlight(
+      row: Pick<AppRow, "repo_id" | "pr_number" | "app">,
+      flightId: string,
+      patch: AppPatch,
+      bumpGen = false,
+    ): boolean {
+      const { sql, values } = assignments(patch)
+      return (
+        run(
+          `UPDATE preview_apps SET ${sql}${bumpGen ? ", gen = gen + 1" : ""}
+           WHERE repo_id = ? AND pr_number = ? AND app = ? AND json_extract(flight, '$.id') = ?`,
+          ...values,
+          row.repo_id,
+          row.pr_number,
+          row.app,
+          flightId,
+        ) > 0
+      )
+    },
+    capped(connection: string): { repo_id: number; pr_number: number }[] {
+      return all(
+        `SELECT DISTINCT a.repo_id, a.pr_number FROM preview_apps a
+         JOIN pull_requests p ON p.repo_id = a.repo_id AND p.pr_number = a.pr_number
+         WHERE a.connection = ? AND a.status = 'skipped' AND a.skip_reason = 'cap' AND p.open = 1`,
+        connection,
+      )
+    },
     inFlight(connection: string): AppRow[] {
       return all<RawAppRow>(
         "SELECT * FROM preview_apps WHERE connection = ? AND flight IS NOT NULL ORDER BY queued_at, rowid",
@@ -228,7 +276,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
     outboxPrs(): { repo_id: number; pr_number: number }[] {
       return all("SELECT DISTINCT repo_id, pr_number FROM github_outbox")
     },
-    report(row: Omit<OutboxRow, "id">): void {
+    report(row: Omit<OutboxRow, "id" | "attempts">): void {
       run(
         "INSERT INTO github_outbox (repo_id, pr_number, app, sha, status, url, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
         row.repo_id,
@@ -245,6 +293,17 @@ export function createStore(db: DatabaseSync, now: () => number) {
     },
     sent(id: number): void {
       run("DELETE FROM github_outbox WHERE id = ?", id)
+    },
+    attempted(id: number): number {
+      return (
+        one<{ attempts: number }>(
+          "UPDATE github_outbox SET attempts = attempts + 1 WHERE id = ? RETURNING attempts",
+          id,
+        )?.attempts ?? 0
+      )
+    },
+    dropOutbox(repoId: number, pr: number): void {
+      run("DELETE FROM github_outbox WHERE repo_id = ? AND pr_number = ?", repoId, pr)
     },
     objects(repoId: number, pr: number, app: string, sha: string): GitHubObjects | undefined {
       return one<GitHubObjects>(

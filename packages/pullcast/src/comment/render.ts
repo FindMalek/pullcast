@@ -15,6 +15,7 @@ const SKIP_LABELS = {
   paths: "paths",
   dependency: "failed dependency",
   cap: "preview limit reached",
+  name: "app name must be a lowercase slug of at most 63 characters",
 } as const
 
 function statusLabel(app: CommentApp): string {

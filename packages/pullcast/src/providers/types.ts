@@ -81,6 +81,7 @@ export interface ProviderAdapter {
   readonly name: string
   readonly capabilities: ProviderCapabilities
   ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef>
+  /** May throw `BusyError` while the app already has a build queued or running. */
   deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef>
   status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus>
   cancel?(ref: DeployRef, signal?: AbortSignal): Promise<void>
@@ -88,8 +89,18 @@ export interface ProviderAdapter {
   list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]>
   /** Waits until no build of the app is running, deletes it, verifies it is gone. A gone app is not an error. */
   teardown(ref: AppRef, signal?: AbortSignal): Promise<void>
-  /** Ids of the app's running containers; the orchestrator snapshots them before deploy and probes only once they change. */
-  snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<string[]>
+  /**
+   * The app's containers. The orchestrator snapshots them before deploy; the new build is serving once a container
+   * not in the snapshot is running with health `healthy` or `none`, and only then does the HTTP probe count.
+   */
+  snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]>
+}
+
+export interface ContainerInfo {
+  id: string
+  running: boolean
+  /** From the container's health check; `none` when it has none. `starting` is not serving yet. */
+  health: "healthy" | "unhealthy" | "starting" | "none"
 }
 
 export const MAX_APP_NAME_LENGTH = 63

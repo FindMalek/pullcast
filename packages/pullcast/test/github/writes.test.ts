@@ -294,6 +294,18 @@ test("backtick runs in a detail cannot grow the fence or close it early", async 
   assert.ok(Buffer.byteLength(summary) <= 65_535)
 })
 
+test("a 260-backtick line, or a run split by zero-width characters, still gets a fence of at most 9", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  for (const detail of ["`".repeat(260), `${"`````\u200b".repeat(60)}\n@maintainer`]) {
+    await upsertCheckRun(client, { repo, sha: "s", app: "web", status: "failed", checkRunId: 1, detail })
+    const lines = summaryOf(apiCalls().at(-1)).split("\n")
+    const fence = lines.find((line) => line.endsWith("text"))!.slice(0, -4)
+    assert.ok(fence.length <= 9, `fence ${fence.length}`)
+    assert.equal(lines.at(-1), fence)
+    assert.ok(lines.slice(lines.indexOf(`${fence}text`) + 1, -1).every((line) => !line.includes(fence)))
+  }
+})
+
 test("a huge failure detail is cut by bytes so the check run summary stays under GitHub's limit", async () => {
   const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
   for (const char of ["x", "é", "語", "😀"]) {

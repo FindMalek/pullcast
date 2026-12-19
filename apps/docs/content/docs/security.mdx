@@ -22,7 +22,7 @@ Pullcast deploys code from pull requests onto your server. The design starts fro
 
 ## Fork pull requests
 
-Fork PRs are `Skipped` and use the base branch's config. A user with write access approves a specific commit by commenting `/pullcast deploy`; the reply warns that the commit runs with the base config's secrets. A new push needs a new approval.
+Fork PRs are `Skipped` and use the base branch's config. A user with write access approves a specific commit by commenting `/pullcast deploy`; the reply warns that the commit runs with the base config's secrets. The comment approves the head Pullcast had already seen when it was written: if a push landed after the comment, or before Pullcast processed it, the command is ignored and the writer comments again on the new head. A new push needs a new approval.
 
 ## Connection allowlist
 
