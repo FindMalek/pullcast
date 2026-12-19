@@ -42,30 +42,39 @@ One container. Webhook receiver (HMAC) -> job queue (node:sqlite, keyed by PR, a
 ```ts
 export interface ProviderAdapter {
   name: string
-  capabilities: { pinCommit: boolean; cancel: boolean; logStream: "stream" | "poll"; compose: boolean }
+  capabilities: {
+    pinCommit: boolean
+    cancelQueued: boolean
+    cancelRunning: boolean
+    logStream: "stream" | "poll"
+    compose: boolean
+  }
   ensureApp(spec: AppSpec): Promise<AppRef> // create or update by name: build, env, build args, limits, domains
   deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> // returns once the provider accepted the job
   status(ref: DeployRef): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
-  cancel?(ref: DeployRef): Promise<void> // only when capabilities.cancel
+  cancel?(ref: DeployRef): Promise<void> // only when cancelQueued (job still waiting) or cancelRunning
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
   list(owner: InstanceTag): Promise<AppRef[]> // every app this instance owns, for sweep and reconcile
   teardown(ref: AppRef): Promise<void> // only after a terminal status; verify gone
+  snapshotContainers?(ref: AppRef): Promise<ContainerInfo[]> // taken before deploy; the new build serves once an id not in it is running and not unhealthy
 }
+// DeployRef.cursor?: string -- provider state to find the deploy again (Dokploy: deployment ids that existed before submit); persisted with the ref
+// DeployStatus.ahead?: number -- at least this many builds ahead in the provider queue, when it exposes one (it may hide some)
 ```
 
 App names: `pc-<instance>-<repoId>-pr<n>-<app>` (instance = 6-char id minted at setup, repoId = GitHub numeric id). Dokploy suffixes `appName` randomly, so the tag lives in `name`. Each instance gets its own Dokploy project; `list` is a project read and `ensureApp` looks up by name before creating (crash between create and persist finds the app on retry).
 
 Dokploy v0.31.4:
 
-- ensureApp: `application.create` (with `serverId`), `saveBuildType`, `saveEnvironment` (env + build args), `update` (memory limit), `domain.create`. Dockerfile and static builds in M1; railpack/nixpacks only after the spike maps a monorepo build command.
-- deploy: fetch commit tarball, repack to zip, `application.dropDeployment`. Symlinks inside the repo dereferenced, ones pointing outside dropped and listed in the comment (Dokploy rejects symlink entries). Zips over 200 MB fail with a clear message (Dokploy buffers the whole upload).
-- status: `deployment.all`, newest by `createdAt` after submit time. A job waiting in Dokploy's in-memory queue leaves no trace, so Pullcast watches its own polling of Dokploy's health and version endpoints for downtime during the wait (the API exposes no start time), and sets a ceiling of 2 x last build time x jobs ahead (min 30 min); either marks `lost` and the same SHA is resubmitted once. A different SHA is never submitted over a possibly queued job (the upload overwrites its code).
-- cancel: unsupported (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host). `capabilities.cancel = false`.
-- streamLogs: WebSocket `/listen-deployment?logPath=` with `x-api-key`, fallback `deployment.readLogs`. Only once a deployment row exists; before that the log page shows queue position.
+- ensureApp: `application.create` (with `serverId`), `saveBuildType` (explicit `railpackVersion`: `null` breaks the build), `saveEnvironment` (env + build args), `update` (memory limit; `healthCheckSwarm` only when the app config gives a probe command that works inside the image, on the app's `port`, with `StartPeriod` at least the Ready window; slim and distroless images have no `wget`/`curl`), `domain.create`. Dockerfile, static and railpack builds in M1; railpack in a pnpm workspace via env `RAILPACK_BUILD_CMD=pnpm --filter <pkg>... build` and `RAILPACK_START_CMD=pnpm --filter <pkg> start` (the config schema needs a `build` shape for these); railpack installs itself from the internet on every build. Nixpacks later.
+- deploy: fetch commit tarball, repack to zip, `application.dropDeployment`. Symlinks inside the repo dereferenced, ones pointing outside dropped and listed in the comment (Dokploy rejects symlink entries). Zips over 200 MB (Pullcast's cap; Dokploy's own default is 1 GiB) fail with a clear message. The request needs `Content-Length` (chunked gets 411) and must finish within Traefik's 60 s `readTimeout`, so Pullcast runs next to Dokploy or uses its internal URL. Extraction wipes the app's code dir first, so nothing is uploaded while that app has a waiting or active job.
+- status: read `deployment.queueList` first, then `deployment.all` (a row is created while the job is still active, so this order can't miss a job); the deployment is the first id not in the pre-submit snapshot. Queue position = waiting or active jobs with an earlier `timestamp` in the same `data.serverId` partition (`queueList` is newest first, mixes partitions and hides other orgs' and deleted apps' jobs, so the position is a lower bound). `cancelled` is terminal: Dokploy flips `running` rows to `cancelled` on boot and its in-memory queue starts empty, so an unrequested `cancelled` or a job in neither list is `lost` and the same SHA is resubmitted once. A ceiling of 2 x last build time x jobs ahead (min 30 min) remains only as an operator-visible stuck-build warning (a hung build can't be cancelled and holds the slot). A different SHA is never submitted over a possibly queued job (the upload overwrites its code).
+- cancel: queued jobs via `application.cleanQueues` (removes that app's waiting jobs, returns nothing): clean, re-read `queueList` and `deployment.all` to verify the job is gone, then upload. Running builds can't be cancelled (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host, `deployment.killProcess` needs a `pid` drop deployments never set). `cancelQueued = true`, `cancelRunning = false`.
+- streamLogs: WebSocket `/listen-deployment?logPath=` (plus `&serverId=` for remote-server apps) with `x-api-key`, fallback `deployment.readLogs`. Only once a deployment row exists and its `logPath` is non-empty; before that the log page shows queue position. The socket never closes at the end of a deploy (stop on terminal status); closed with no data means an auth or path failure. Dokploy keeps only the last 10 deployments' logs, so Pullcast keeps its own copy.
 - list: `project.one` on the instance's project.
-- teardown: wait for terminal status, `application.delete`, then `application.one` must 404. Never delete under a running build.
+- teardown: wait for terminal status, `application.delete`, then `application.one` must 404. Never delete under a running build (the build finishes and recreates an orphan Swarm service). The `<appName>:latest` image and BuildKit cache stay; Dokploy only prunes server-wide (`settings.cleanUnusedImages`, `cleanDockerBuilder`, admin key), which is safe only on a dedicated preview `serverId`.
 - Not git source (no SHA pin, logs clone URL with token). Not native previews (Dokploy's GitHub App, competing comment, no create API).
-- Queue: Dokploy has one in-memory FIFO per server; the-keep has `buildsConcurrency: 1`, so previews share the queue with production. Pullcast submits one build per server at a time and keeps its own queue (where "newest wins" happens). Docs recommend a Dokploy remote server for previews.
+- Queue: Dokploy has one in-memory FIFO per server, visible through `queueList` (newest first, org-filtered, hides jobs of deleted apps, lost on restart); the-keep has `buildsConcurrency: 1`, so previews share the queue with production. Pullcast submits one build per server at a time and keeps its own queue (where "newest wins" happens). Docs recommend a Dokploy remote server for previews.
 
 Coolify v4 (source-verified, no live box): create via `POST /applications/private-github-app` or `/public`, env via `PATCH /applications/{uuid}/envs/bulk`, deploy by setting `git_commit_sha` then `POST /deploy`, status `GET /deployments/{uuid}`, logs polled (token needs `read:sensitive`), teardown `DELETE /applications/{uuid}?delete_volumes=true&docker_cleanup=true`. Support is claimed only after the contract suite passes on a live box.
 
@@ -120,17 +129,17 @@ export default definePreview({
 
 ## PR comment, checks, deployments, URLs
 
-M1: one provider app per PR per app, redeployed in place; the stable URL serves the newest successful build. Immutable per-commit URLs come in M3 after the spike decides routing (Dokploy domains can't move between apps; duplicate hosts tie in Traefik). Candidates: per-commit apps plus Pullcast-owned routing for the stable host, or delete-then-create if the gap is under a second. Per-commit previews share backing services, so migrations can break older commits; documented. A wildcard cert is required (LE 50/week/domain); `doctor` checks.
+M1: one provider app per PR per app, redeployed in place; the stable URL serves the newest successful build. Immutable per-commit URLs come in M3 after the spike decides routing (Dokploy domains can't move between apps; same-host routers tie on rule length and Traefik picks one in an unspecified order that can flip on any reload). Candidates: per-commit apps plus Pullcast-owned routing for the stable host, or swapping the stable host add-then-remove, only after the new app is Ready (during the overlap either app may serve). Delete-then-create was not measured. Per-commit previews share backing services, so migrations can break older commits; documented. A wildcard cert is required (LE 50/week/domain); `doctor` checks.
 
 - Stable `web-pr-12.preview.example.com`; per-commit (M3) `web-pr-12-a1b2c3d...` kept for `retain` (default 2); log page `/logs/<deployId>?t=<signed>`, 14 days.
 - Comment: starts with the marker `<!-- pullcast:comment v1 -->` and ends with `<!-- pullcast:state <base64url JSON> -->` (secret values blanked), at most 20 apps, kept under 64,000 bytes by dropping embedded field state, then field sections, then the state, then rows; only read from comments authored by this App (`performed_via_github_app.id`). Display cache only; DB and provider `list` are truth; provider ids never read from a comment. Writes serialised per PR, debounced 2 s.
-- Ready = provider done AND a probe passes on the new container (container ids snapshotted via `docker.getContainersByAppNameMatch` before deploy; the probe counts only after the id set changes): `GET <health>` every 3 s up to 120 s, 2xx or unfollowed 3xx; `init` sets `health` per app, APIs should name one (a bare 404 is ambiguous with Traefik's unrouted 404). The spike checks Swarm update order (start-first vs stop-first) and crash-on-boot on a redeploy of a healthy app. Else `Failed (unhealthy)`; no rollback, stated in the comment. `protect: true` sends basic-auth creds. Probe uses the hook network rules.
-- Preview hosts are `<app>-<repo>-pr<n>`, each part slugified to lowercase `[a-z0-9-]` (dots and underscores become dashes, runs collapsed), cut to 63 chars with a 4-char hash when long; `ensureApp` refuses a host already used on the provider (Dokploy doesn't check, Traefik would split traffic); two orgs with the same repo name means the second is refused, documented.
+- Ready = provider done (only the trigger: Dokploy marks `done` before the container is up, even for a crash on boot) AND a container id not in the pre-deploy snapshot (`snapshotContainers`, Dokploy: `docker.getContainersByAppNameMatch`) is `running` and not `unhealthy` (also `(healthy)` when `healthCheckSwarm` is set), AND only then an HTTP probe through Traefik passes: `GET <health>` every 3 s up to 120 s, 2xx or unfollowed 3xx; `init` sets `health` per app, APIs should name one (a bare 404 is ambiguous with Traefik's unrouted 404). A per-build marker the app echoes is optional, never required. Swarm updates are start-first with auto-rollback. With `healthCheckSwarm` set, a failed redeploy leaves the old container serving: `Failed (unhealthy), serving an older build`; the `:latest` tag then points at the failed build until the next good deploy, so a restart would bring the broken build up; stated in the comment. Without a healthcheck (untested) the rollback lands on the same broken `:latest`: the comment says `Failed` and the preview is down. `protect: true` sends basic-auth creds. Probe uses the hook network rules.
+- Preview hosts are `<app>-<repo>-pr<n>`, each part slugified to lowercase `[a-z0-9-]` (dots and underscores become dashes, runs collapsed), cut to 63 chars with a 4-char hash when long; `ensureApp` refuses a host already used on the provider (Dokploy doesn't check; Traefik routes the host to one app, picked arbitrarily, and the pick can change on reload); two orgs with the same repo name means the second is refused, documented.
 - Statuses: Queued (with position), Building, Ready, Failed, Superseded, Skipped (fork, draft, bot, paths, failed dependency), Torn down.
 - Check runs: `pullcast / web` on head SHA; neutral on Superseded and Skipped.
 - Deployments: one per app per commit, shared environment per app `Preview / web`, transient, `auto_inactive: false`, inactive on teardown.
 - Teardown: drop unsubmitted jobs, wait for running builds, `beforeTeardown` hook (the preview host is still up; best-effort, capped at 30 s, never blocks deletion), delete apps, deployments inactive, comment `Torn down`.
-- Reconcile on startup and hourly: open PRs vs DB vs provider `list`; missing deploys queued (recovers missed webhooks); closed or 14-day-idle apps deleted, images pruned. Jobs keyed by PR+app+SHA, so redelivery is a no-op after success and reruns after failure.
+- Reconcile on startup and hourly: open PRs vs DB vs provider `list`; missing deploys queued (recovers missed webhooks); closed or 14-day-idle apps deleted, images pruned where the provider allows it (Dokploy: global prune, dedicated preview server only). Jobs keyed by PR+app+SHA, so redelivery is a no-op after success and reruns after failure.
 
 ## Security model
 
@@ -146,7 +155,7 @@ M1: one provider app per PR per app, redeployed in place; the stable URL serves 
 - Log page: HMAC-signed 14-day links; public repos also require sign-in.
 - Private-repo previews: opt-in `protect: true` (Dokploy basic auth), creds on the log page.
 - Previews share the provider network: documented; separate `serverId` recommended.
-- Cost caps per server: 20 live preview apps, 1 build in flight, `memory` per app (default 512 MB), drafts and bot PRs skipped by default, 14-day idle sweep with image prune.
+- Cost caps per server: 20 live preview apps, 1 build in flight, `memory` per app (default 512 MB), drafts and bot PRs skipped by default, 14-day idle sweep with image prune (global on Dokploy, so only on a dedicated preview server).
 - Previews are same-site with the server: `__Host-` host-only cookies for session and OAuth state, non-GET and API requests rejected unless `Sec-Fetch-Site: same-origin` (Origin check when the header is absent); exempt: the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links opened from GitHub; CSRF tokens on mutations, no CORS. Docs recommend a separate registrable domain for previews; on the-keep sharing `findmalek.engineer` is an accepted personal-lab risk.
 - At rest: App key, webhook secret, provider keys, repo secrets encrypted with `PULLCAST_SECRET_KEY` (32 bytes, base64; AES-256-GCM). Without it, first boot generates a 0600 `secret.key` in the data dir; a wrong key, or a missing one once encrypted data exists, refuses to start.
 - App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, installation, installation_repositories.
