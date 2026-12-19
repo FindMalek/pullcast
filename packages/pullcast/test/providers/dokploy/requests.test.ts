@@ -325,3 +325,21 @@ test("a 401 on a POST that names a server says the serverId may be the cause", a
   })
   await assert.rejects(client.post("application.create", { name: "a", serverId: "s" }), /serverId/)
 })
+
+test("an app's own health check command replaces the derived one, and false sends none", () => {
+  const on = { enabled: true, startPeriodMs: 120_000 }
+  const custom = updateBody("a", { memoryMb: 1, port: 3000, health: "/h", healthCheck: "pgrep node" }, on)
+  assert.deepEqual(custom.healthCheckSwarm?.Test, ["CMD-SHELL", "pgrep node"])
+  assert.equal(
+    updateBody("a", { memoryMb: 1, port: 3000, health: "/h", healthCheck: false }, on).healthCheckSwarm,
+    null,
+  )
+})
+
+test("explicit railpack commands win over the package-derived ones", () => {
+  const body = environmentBody("a", {
+    build: { kind: "railpack", package: "web", startCmd: "node server.js" },
+    env: {},
+  })
+  assert.equal(body.env, "RAILPACK_BUILD_CMD='pnpm --filter web... build'\nRAILPACK_START_CMD='node server.js'")
+})

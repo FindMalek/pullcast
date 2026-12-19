@@ -439,6 +439,8 @@ describe("safeFetch", () => {
     await rejectsWith(safeFetch({ ...base, headers: { "x-a": "1\r\nx-b: 2" } }), "bad_request")
     await rejectsWith(safeFetch({ ...base, headers: { "x a": "1" } }), "bad_request")
     await rejectsWith(safeFetch({ ...base, headers: { Host: "other.preview.test" } }), "bad_request")
+    await rejectsWith(safeFetch({ ...base, headers: { "X-Forwarded-For": "10.0.0.1" } }), "bad_request")
+    await rejectsWith(safeFetch({ ...base, headers: { "proxy-authorization": "x" } }), "bad_request")
     await rejectsWith(safeFetch({ ...base, url: `file:///etc/passwd` }), "bad_request")
     await rejectsWith(safeFetch({ ...base, allowedCidrs: ["10.0.0.0/33"] }), "bad_request")
   })
