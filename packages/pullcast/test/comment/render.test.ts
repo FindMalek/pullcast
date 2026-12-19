@@ -243,3 +243,29 @@ test("cuts rows when apps alone exceed the limit", () => {
   assert.ok(body.startsWith(MARKER))
   assert.match(body, /\d+ more apps not shown/)
 })
+
+test("notes render fenced, capped at 10 with a count of the rest, and stay out of the state", () => {
+  const notes = ["left out: evil ``` @octocat #1\nline two", ...Array.from({ length: 13 }, (_, i) => `note ${i}`)]
+  const body = renderComment({ version: 1, apps: [{ name: "web", status: "ready", notes }] })
+  const fence = body.match(/^(`{3,})text$/m)?.[1] ?? ""
+  assert.ok(fence.length > 3, "the fence outgrows the backticks inside")
+  const block = body.slice(body.indexOf(`${fence}text`), body.lastIndexOf(fence) + fence.length)
+  assert.equal(block.split("\n").length, 12, "fence, 10 notes on one line each, fence")
+  assert.match(body, /\+4 more/)
+  assert.ok(!body.includes("note 10"))
+  assert.equal(parseComment(body)?.apps[0]?.notes, undefined)
+})
+
+test("notes are the first thing dropped to fit the size budget", () => {
+  const apps: CommentApp[] = Array.from({ length: 20 }, (_, i) => ({
+    name: `app${i}`,
+    status: "ready",
+    notes: Array.from({ length: 10 }, () => "n".repeat(300)),
+    fields: Array.from({ length: 4 }, (_, j) => ({ label: `f${j}`, value: "v".repeat(150) })),
+  }))
+  const body = renderComment({ version: 1, apps })
+  assert.ok(Buffer.byteLength(body) <= MAX_COMMENT_BYTES)
+  assert.ok(!body.includes("nnnn"), "notes went first")
+  assert.match(body, /#### app19/, "fields still fit")
+  assert.equal(parseComment(body)?.apps.length, 20)
+})

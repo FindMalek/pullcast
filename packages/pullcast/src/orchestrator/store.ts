@@ -56,12 +56,15 @@ export interface AppRow {
   resubmitted: number
   /** Errors in a row while working on this app; past a limit it fails instead of blocking the queue. */
   failures: number
+  /** Remarks for the comment about the current build, e.g. source entries left out. */
+  notes: string[] | null
   url: string | null
   flagged: string | null
   updated_at: number
 }
 
-type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref"> & {
+type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref" | "notes"> & {
+  notes: string | null
   spec: string
   flight: string | null
   app_ref: string | null
@@ -72,6 +75,7 @@ const toApp = (raw: RawAppRow): AppRow => ({
   spec: JSON.parse(raw.spec),
   flight: raw.flight === null ? null : JSON.parse(raw.flight),
   app_ref: raw.app_ref === null ? null : JSON.parse(raw.app_ref),
+  notes: raw.notes === null ? null : JSON.parse(raw.notes),
 })
 
 export type AppPatch = Partial<Omit<AppRow, "repo_id" | "pr_number" | "app" | "gen" | "updated_at">>
@@ -92,7 +96,7 @@ export interface GitHubObjects {
   deployment_id: number | null
 }
 
-const JSON_COLUMNS = new Set(["spec", "flight", "app_ref"])
+const JSON_COLUMNS = new Set(["spec", "flight", "app_ref", "notes"])
 
 export type Store = ReturnType<typeof createStore>
 
