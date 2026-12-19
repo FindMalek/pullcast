@@ -72,7 +72,11 @@ export function evaluateConfigSync(source: string): ConfigValue {
   try {
     js = stripTypeScriptTypes(source)
   } catch (error) {
-    throw new ConfigError(`not valid TypeScript: ${(error as Error).message.split("\n")[0]}`, "", 1, { cause: error })
+    const message = (error as Error).message.split("\n")[0] ?? ""
+    const reason = /Maximum call stack|memory access out of bounds/.test(message)
+      ? "config is nested too deeply"
+      : `not valid TypeScript: ${message}`
+    throw new ConfigError(reason, "", 1, { cause: error })
   }
   let program: AnyNode
   try {
