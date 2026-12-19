@@ -413,7 +413,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const containers = adapter.snapshotContainers
         ? ((await adapter.snapshotContainers(ref, signal)) as readonly Container[]).map(containerId)
         : undefined
-      archive = await options.source.fetch(coords(pr), sha, signal)
+      const source = await options.source.fetch(coords(pr), sha, signal)
+      archive = source.archive
+      if (source.skipped.length > 0) {
+        log.warn("source entries left out", { app: row.app, sha, skipped: source.skipped.slice(0, 50) })
+      }
       signal.throwIfAborted()
       Object.assign(flight, { uploading: true }, containers ? { containers } : {})
       // Past this point the build may exist; a later job that reclaimed the app (new gen) stops this one here.
