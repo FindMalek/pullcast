@@ -165,7 +165,7 @@ export function parsePattern(raw: string): Pattern | string {
   if (negated) text = text.slice(1)
   text = text.replace(/\\/g, "/")
   if (text.startsWith("/") || /^[a-zA-Z]:/.test(text)) return "points outside the repo"
-  if (/[{}[\]()@+]/.test(text)) return "uses glob syntax this reader does not support ({}, [], extglobs)"
+  if (/[{}[\]()]/.test(text)) return "uses glob syntax this reader does not support ({}, [], extglobs)"
   const segments: string[] = []
   for (const segment of text.split("/")) {
     if (segment === "" || segment === ".") continue

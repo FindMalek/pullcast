@@ -159,16 +159,25 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
   if (rawPatterns.length > GLOB_LIMITS.patterns) {
     warnings.push(`only the first ${GLOB_LIMITS.patterns} of ${rawPatterns.length} workspace patterns are read`)
   }
-  let dropped = 0
+  const isNegation = (raw: string) => raw.trim().startsWith("!")
+  let dropped = rawPatterns.slice(GLOB_LIMITS.patterns).filter(isNegation).length
+  let refusedNegation = false
   for (const raw of rawPatterns.slice(0, GLOB_LIMITS.patterns)) {
     const pattern = parsePattern(raw)
-    if (typeof pattern === "string") warnings.push(`workspace pattern ${clean(raw)} ${pattern}, ignored`)
-    else if (!pattern.negated) positives.push(pattern)
+    if (typeof pattern === "string") {
+      warnings.push(`workspace pattern ${clean(raw)} ${pattern}, ignored`)
+      refusedNegation ||= isNegation(raw)
+    } else if (!pattern.negated) positives.push(pattern)
     else if (negatives.length < GLOB_LIMITS.negations) negatives.push(pattern)
     else dropped += 1
   }
   if (dropped > 0) {
     warnings.push(`only ${GLOB_LIMITS.negations} negated workspace patterns are read, ${dropped} ignored`)
+  }
+  // Skipping a negation would list packages the repo excludes, so fail closed instead.
+  if (dropped > 0 || refusedNegation) {
+    warnings.push("a negated workspace pattern could not be read, so no packages are listed; fix the patterns")
+    return []
   }
 
   const found = new Set<string>()
@@ -191,6 +200,7 @@ async function walkPatterns(
   warnings: string[],
 ): Promise<void> {
   const visited = new Set<string>()
+  let resolved = 0
   for (const pattern of positives) {
     const prefixLength = pattern.segments.findIndex((s) => isGlob(s))
     const prefix = prefixLength === -1 ? pattern.segments : pattern.segments.slice(0, prefixLength)
@@ -232,7 +242,10 @@ async function walkPatterns(
             )
             continue
           }
-          if ((await fs.list(target)) === undefined) continue
+          if (++resolved > DISCOVERY_LIMITS.dirs) {
+            warnings.push(`stopped after resolving ${DISCOVERY_LIMITS.dirs} symlinks`)
+            return
+          }
           childReal = target
         }
         queue.push({ logical: childLogical, real: childReal })
@@ -391,7 +404,7 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"])
 function healthcheckPath(dockerfile: string, port: number): string | undefined {
   for (const line of finalStage(dockerfile)) {
     if (!/^\s*HEALTHCHECK\s/i.test(line) || /^\s*HEALTHCHECK\s+NONE\b/i.test(line)) continue
-    for (const url of line.matchAll(/\b(https?):\/\/([^/\s"'`:]+|\[[^\]\s]*\])(?::(\d+))?([^\s"'`|;&]*)/g)) {
+    for (const url of line.matchAll(/\b(https?):\/\/(\[[^\]\s]*\]|[^/\s"'`:]+)(?::(\d+))?([^\s"'`|;&]*)/g)) {
       const [, scheme, host, rawPort, rest] = url
       const urlPort = rawPort ? Number(rawPort) : scheme === "https" ? 443 : 80
       if (!LOCAL_HOSTS.has(host!.toLowerCase()) || urlPort !== port) continue
