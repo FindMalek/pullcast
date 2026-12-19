@@ -1,0 +1,73 @@
+---
+title: How it works
+description: What happens on every push, what the comment shows, and how previews are torn down.
+---
+
+## The pieces
+
+Pullcast is one container:
+
+1. A **webhook receiver** checks the HMAC-SHA256 signature on every GitHub delivery.
+2. A **job queue** in SQLite (`node:sqlite`), keyed by PR, app and commit SHA, so a redelivered webhook is a no-op after success and a rerun after failure.
+3. An **orchestrator** plans apps by `dependsOn`, runs the state machine and keeps at most one build in flight per provider server.
+4. A **config evaluator** reads `pullcast.config.ts` as data. It never executes it.
+5. **Provider adapters** (Dokploy, Coolify) create apps, upload the commit and read status and logs.
+6. A **GitHub writer** keeps the comment, check runs and deployments in sync.
+
+The provider builds the exact commit from a zip Pullcast uploads. Pullcast never builds images itself.
+
+## On every push
+
+1. The comment appears with every app `Queued` and its position in the queue, plus a check run per app.
+2. Each app moves to `Building` with a link to its log. The live log page, streaming the build, ships in M2 ([#16](https://github.com/FindMalek/pullcast/issues/16)).
+3. When the provider reports success and the health probe passes on the new container, the app is `Ready` and the stable URL serves the new commit.
+4. [Hooks](/docs/hooks) run (M2) and [fields](/docs/fields) fill in.
+
+A new push replaces any build still waiting in the queue (`Superseded`). A build that is already running finishes first, then the newest commit deploys.
+
+## Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `Queued` | Waiting for the provider server, with its position. |
+| `Building` | The provider accepted the job. The log link streams it once the live log page ships (M2). |
+| `Ready` | Built, and the health probe passed on the new container. |
+| `Failed` | Build failed, or `Failed (unhealthy)` when the probe never passed. There is no automatic rollback. |
+| `Superseded` | A newer commit replaced this one before it started. |
+| `Skipped` | Fork, draft, bot, only ignored paths changed, or a dependency failed. |
+| `Torn down` | The PR closed and everything was deleted. |
+
+## Ready means healthy
+
+A provider saying "done" is not enough. Before each deploy Pullcast snapshots the app's container ids; after the build it waits for a new container and probes `GET <health>` every 3 seconds for up to 120 seconds. A 2xx, or a 3xx that is not followed, counts. Give every app a `health` path: a bare 404 can't be told apart from the proxy's "no route" 404.
+
+## The comment
+
+One comment per PR, edited in place, never a new one per push. It holds a row per app (status, stable URL, log link, updated time), and your fields. A "previous deploys" fold with a URL per earlier commit comes with per-commit URLs in M3 ([#21](https://github.com/FindMalek/pullcast/issues/21)).
+
+The comment carries a hidden marker with its own state, but it is only a display cache: Pullcast reads it only from comments authored by its own App, and never takes provider ids from it. The database and the provider are the source of truth. Writes are serialised per PR and debounced by 2 seconds.
+
+## Check runs and deployments
+
+- A check run per app, named `pullcast / <app>`, on the head SHA. `Superseded` and `Skipped` are neutral, so they don't block merges.
+- A GitHub deployment per app per commit, in a shared environment per app (`Preview / web`), marked inactive on teardown.
+
+## URLs
+
+Preview hosts are `<app>-<repo>-pr<n>` under your wildcard domain, for example `web-shop-pr42.preview.example.com`. Each part is slugified to lowercase `a-z`, `0-9` and dashes, and the label is cut to 63 characters with a 4-character hash when long. Pullcast refuses a host that is already in use on the provider. Two orgs with the same repo name on one server means the second is refused.
+
+In M1 there is one provider app per PR per app, redeployed in place: the URL always serves the newest successful build.
+
+<Callout title="Coming in M3">
+  Immutable per-commit URLs such as `web-shop-pr42-a1b2c3d`, kept for the last `retain` commits (default 2). Per-commit
+  previews share backing services, so a migration on a newer commit can break an older one.
+</Callout>
+
+## Teardown
+
+When the PR closes: unsubmitted jobs are dropped, running builds finish, the `beforeTeardown` hook (M2) runs while the preview is still up (best-effort, at most 30 seconds, never blocking deletion), then every app is deleted on the provider, deployments are marked inactive and the comment says `Torn down`. Pullcast never deletes an app while it is building.
+
+<Callout title="Coming in M2">
+  Reconcile on startup and hourly: open PRs are compared against the database and the provider, missed webhooks are
+  recovered, and apps for closed or 14-day-idle PRs are deleted with their images pruned.
+</Callout>

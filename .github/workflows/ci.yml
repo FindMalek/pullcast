@@ -29,3 +29,25 @@ jobs:
       - run: pnpm check-types
       - run: pnpm test
       - run: pnpm build
+
+  docs-image:
+    name: docs image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f apps/docs/Dockerfile -t pullcast-docs .
+      - name: Serve and probe
+        run: |
+          docker run -d --name docs -p 3000:3000 pullcast-docs
+          for i in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:3000/ && break; sleep 1; done
+          for path in / /docs /docs/quickstart /docs/providers/dokploy /api/search; do
+            curl -fsS -o /dev/null "http://127.0.0.1:3000$path"
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/nope)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code} %header{location}' http://127.0.0.1:3000/docs/)" = "301 /docs"
+          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^content-security-policy:.*frame-ancestors'
+          asset=$(curl -fsS http://127.0.0.1:3000/ | grep -o '/_next/static/[^"]*\.js' | head -1)
+          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^x-frame-options: deny'
+          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^cache-control:.*immutable'
+          test "$(docker exec docs id -u)" != 0
