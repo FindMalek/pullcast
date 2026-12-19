@@ -40,19 +40,56 @@ jobs:
       - run: docker build -f apps/docs/Dockerfile -t pullcast-docs .
       - name: Serve and probe
         run: |
+          set -o pipefail
+          # grep reads all input (no -q), so curl never dies of SIGPIPE under pipefail
+          has() { grep -Ei "$@" >/dev/null; }
+          B=http://127.0.0.1:3000
           docker run -d --name docs -p 3000:3000 pullcast-docs
-          for i in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:3000/ && break; sleep 1; done
+          for i in $(seq 1 20); do curl -fsS -o /dev/null $B/ && break; sleep 1; done
           for path in / /docs /docs/quickstart /docs/providers/dokploy /api/search; do
-            curl -fsS -o /dev/null "http://127.0.0.1:3000$path"
+            curl -fsS -o /dev/null "$B$path"
           done
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/nope)" = 404
-          test "$(curl -s -o /dev/null -w '%{http_code} %header{location}' http://127.0.0.1:3000/docs/)" = "301 /docs"
-          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^content-security-policy:.*frame-ancestors'
-          asset=$(curl -fsS http://127.0.0.1:3000/ | grep -o '/_next/static/[^"]*\.js' | head -1)
-          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^x-frame-options: deny'
-          curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^cache-control:.*immutable'
+          test "$(curl -s -o /dev/null -w '%{http_code}' $B/nope)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code} %header{location}' $B/docs/)" = "301 /docs"
+          curl -fsSI $B/ | has '^content-security-policy:.*frame-ancestors'
+          asset=$(curl -fsS $B/ | grep -o '/_next/static/[^"]*\.js' | sed -n 1p)
+          test -n "$asset"
+          curl -fsSI "$B$asset" | has '^x-frame-options: deny'
+          curl -fsSI "$B$asset" | has '^cache-control:.*immutable'
           test "$(docker exec docs id -u)" != 0
-
+          curl -fsSI $B/ | has '^strict-transport-security: max-age=86400\s*$'
+          for path in / /docs/quickstart /api/search; do
+            curl -fsSI "$B$path" | has '^cache-control: no-cache'
+          done
+          curl -sI $B/nope | has '^cache-control: no-cache'
+          curl -fsSI "$B$asset" | has '^strict-transport-security:'
+          curl -s $B/nope | has '<title>Page not found'
+          curl -fsS -o /dev/null $B/favicon.ico
+      - name: OG images and llms files
+        run: |
+          set -o pipefail
+          has() { grep -E "$@" >/dev/null; }
+          B=http://127.0.0.1:3000
+          for path in /llms.txt /llms-full.txt; do
+            curl -fsSI "$B$path" | has -i '^content-type: text/plain'
+          done
+          curl -fsS $B/llms.txt | has '/docs/quickstart'
+          curl -fsS $B/llms-full.txt > llms-full.txt
+          has 'Pre-release' llms-full.txt
+          has '\(M2\)|M3' llms-full.txt
+          if grep -F '](/' llms-full.txt; then echo "relative link in llms-full.txt"; exit 1; fi
+          curl -fsS $B/ | has 'property="og:image" content="[^"]*/og/site.png"'
+          curl -fsS $B/ | has 'name="twitter:card" content="summary_large_image"'
+          curl -fsS $B/docs/quickstart | has 'property="og:image" content="[^"]*/og/docs/quickstart.png"'
+          pages=$(curl -fsS $B/llms.txt | grep -oE '\]\(https?://[^/)]+/docs[^)#]*\)' | sed -E 's|^\]\(https?://[^/)]+||; s|\)$||')
+          cards="/og/site.png $(printf '/og%s.png\n' $pages)"
+          test "$(echo $cards | wc -w)" -eq 19
+          for card in $cards; do
+            curl -fsSI "$B$card" | has -i '^content-type: image/png'
+            curl -fsS -o card.png "$B$card"
+            test "$(head -c 8 card.png | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a
+            test "$(wc -c < card.png)" -gt 10000
+          done
   server-image:
     name: server image
     runs-on: ubuntu-latest

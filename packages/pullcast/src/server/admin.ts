@@ -388,9 +388,11 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
       : ""
     let notice: string
     try {
+      const target = new URL(url)
       const res = await providerFetch({
         url: `${url}/api/project.all`,
-        allowedHost: new URL(url).hostname,
+        allowedHost: target.hostname,
+        allowedPort: target.port ? Number(target.port) : target.protocol === "https:" ? 443 : 80,
         headers: { accept: "application/json", "x-api-key": apiKey },
         allowedCidrs: PROVIDER_ALLOWED_CIDRS,
         timeoutMs: TEST_TIMEOUT_MS,
@@ -405,6 +407,7 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
           : `<p class="err">Dokploy answered HTTP ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}.</p>`
     } catch (error) {
       const code = (error as { code?: string }).code
+      log.warn("dokploy connection test failed", { code, error })
       const reason =
         code === "forbidden_address"
           ? "resolves to a link-local or metadata address, which is refused"
