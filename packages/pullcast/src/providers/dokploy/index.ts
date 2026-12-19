@@ -53,7 +53,10 @@ export interface DokployOptions {
   /** How long streamLogs waits for the socket's first bytes once the build is over before reading the log file instead. */
   logGraceMs?: number
   teardownTimeoutMs?: number
-  /** Swarm health check for apps that set `health`; on by default, `{ enabled: false }` turns it off. See `SwarmHealthCheck`. */
+  /**
+   * Swarm health check derived from an app's `health`; off by default, `{ enabled: true }` turns it on. An app's own
+   * `healthCheck` command is sent either way. See `SwarmHealthCheck`.
+   */
   healthCheck?: Partial<SwarmHealthCheck>
   /** A build running longer than this keeps `building` but carries an `error` note: Dokploy cannot stop it and it holds the build slot. */
   stuckBuildMs?: number
@@ -135,6 +138,18 @@ class LineBuffer {
   }
 }
 
+/** What a log stream has sent: the count, and enough of the tail to place a full `readLogs` window. */
+class SentLines {
+  count = 0
+  recent: string[] = []
+
+  add(line: string): void {
+    this.count += 1
+    this.recent.push(line)
+    if (this.recent.length > 2 * LOG_WINDOW) this.recent.splice(0, this.recent.length - LOG_WINDOW)
+  }
+}
+
 /**
  * Dokploy v0.31 over its REST API. Builds go in as zip uploads to the app's drop source, so the exact
  * commit is built. `ready` from `status` only means Dokploy issued the Swarm update: Dokploy reports
@@ -182,7 +197,7 @@ export class DokployProvider implements ProviderAdapter {
       case "done":
         return { state: "ready", id }
       case "error":
-        return { state: "failed", id, error: row.errorMessage || (await this.failureReason(id, signal)) }
+        return { state: "failed", id, error: ownReason(row.errorMessage) || (await this.failureReason(id, signal)) }
       case "cancelled":
         // Dokploy cancels every running row when it boots, so the build died with a restart.
         return { state: "lost", id, error: "dokploy restarted during the build" }
@@ -202,9 +217,13 @@ export class DokployProvider implements ProviderAdapter {
 
   async ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef> {
     const name = appName(spec, spec)
-    return this.serialized(`ensure:${name}`, signal, () => this.ensureAppOnce(spec, name, signal))
+    // Keyed by host too, so two apps asking for one host can't both pass the host check.
+    return this.serialized(`ensure:${name}`, signal, () =>
+      this.serialized(`host:${spec.host.toLowerCase()}`, signal, () => this.ensureAppOnce(spec, name, signal)),
+    )
   }
 
+  /** A waiter that aborts rejects at once; its turn still comes and is skipped, so the order holds. */
   private serialized<T>(key: string, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
     const run = (this.locks.get(key) ?? Promise.resolve())
       .catch(() => {})
@@ -213,8 +232,15 @@ export class DokployProvider implements ProviderAdapter {
         return work()
       })
     this.locks.set(key, run)
-    return run.finally(() => {
+    const done = run.finally(() => {
       if (this.locks.get(key) === run) this.locks.delete(key)
+    })
+    if (!signal) return done
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason)
+      if (signal.aborted) onAbort()
+      signal.addEventListener("abort", onAbort, { once: true })
+      done.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
     })
   }
 
@@ -311,14 +337,14 @@ export class DokployProvider implements ProviderAdapter {
     }
     // Rows Dokploy fails before the build starts have no log file.
     if (!row.logPath) return
-    let yielded = 0
+    const sent = new SentLines()
     const socket = this.follow(ref, row.logPath, signal)
     for await (const line of socket.lines) {
-      yielded += 1
+      sent.add(line)
       yield line
     }
     if (signal.aborted || socket.complete()) return
-    for await (const line of this.pollLogs(ref, row.deploymentId, yielded, signal)) yield line
+    for await (const line of this.pollLogs(ref, row.deploymentId, sent, signal)) yield line
   }
 
   async list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]> {
@@ -357,12 +383,15 @@ export class DokployProvider implements ProviderAdapter {
       if (!(error instanceof NotFoundError)) throw error
     }
     // A wrong base URL also 404s, so "gone" is confirmed by the project listing, not by the 404 alone.
-    const listed = (await this.projectApps(signal)).some((a) => a.applicationId === ref.id)
-    if (listed) throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
+    const apps = await this.projectApps(signal)
+    if (apps.some((a) => a.applicationId === ref.id))
+      throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
     // Dokploy deletes the row first and ignores a failed `docker service rm`, so the service is checked separately.
+    // Best-effort: Dokploy answers `[]` whenever Docker prints anything on stderr, so a leftover can go unseen.
+    const siblings = new Set(apps.flatMap((a) => (a.appName ? [a.appName] : [])))
     const stopBy = Date.now() + Math.min(this.options.teardownTimeoutMs ?? 30 * 60_000, 2 * 60_000)
     for (;;) {
-      const left = await this.runningContainers(ref, signal)
+      const left = await this.runningContainers(ref, siblings, signal)
       if (!left) break
       if (Date.now() > stopBy)
         throw new ProviderError(`dokploy deleted ${ref.name} but ${left} of its containers still run`)
@@ -372,15 +401,26 @@ export class DokployProvider implements ProviderAdapter {
   }
 
   /**
-   * Without the `appName` (the row is gone and this process never saw it), containers are matched by the name prefix
-   * Pullcast chose plus Dokploy's 6-character suffix, so `-web` never matches `-web-api`.
+   * Containers are matched by the `appName` this process saw. Without it (the row is gone and this process never saw
+   * it), they are matched by the name prefix Pullcast chose plus Dokploy's 6-character suffix, so `-web` never matches
+   * `-web-api`. Names over 56 characters are cut to a base their siblings may share: containers of apps still listed
+   * are left out, and any others are refused as ambiguous.
    */
-  private async runningContainers(ref: AppRef, signal?: AbortSignal): Promise<number> {
+  private async runningContainers(ref: AppRef, siblings: Set<string>, signal?: AbortSignal): Promise<number> {
     const known = this.tornDown.get(ref.id)
     const base = appNameBase(ref.name)
-    const ours = new RegExp(`^${base.replaceAll(".", "\\.")}-[a-z0-9]{6}\\.`)
-    const containers = await this.containers(known ?? base, signal)
-    return containers.filter((c) => c.state === "running" && (known !== undefined || ours.test(c.name ?? ""))).length
+    const service = (c: DockerContainer): string => (c.name ?? "").split(".")[0]!
+    const ours = new RegExp(`^${base.replaceAll(".", "\\.")}-[a-z0-9]{6}$`)
+    const running = (await this.containers(known ?? base, signal)).filter(
+      (c) => c.state === "running" && (known !== undefined ? service(c) === known : ours.test(service(c))),
+    )
+    if (known !== undefined || base === ref.name) return running.length
+    const unclaimed = running.filter((c) => !siblings.has(service(c)))
+    if (unclaimed.length)
+      throw new ProviderError(
+        `dokploy: ${ref.name} is cut to ${base}, so its containers can't be told from a removed sibling's (${service(unclaimed[0]!)})`,
+      )
+    return 0
   }
 
   async snapshotContainers(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]> {
@@ -411,10 +451,7 @@ export class DokployProvider implements ProviderAdapter {
       if (!(error instanceof ProviderError)) throw error
       return `build failed; its log could not be read (${error.message})`
     }
-    const tail = text
-      .replace(ANSI, "")
-      .replace(/\r\n?/g, "\n")
-      .replace(CONTROL, "")
+    const tail = stripTerminal(text)
       .split("\n")
       .map((l) => l.trimEnd())
       .filter(Boolean)
@@ -571,25 +608,26 @@ export class DokployProvider implements ProviderAdapter {
     return { lines: lines(), complete: () => ended }
   }
 
-  /** `deployment.readLogs` returns the whole file (up to 10,000 lines), so lines already sent are skipped by count. */
+  /** `deployment.readLogs` returns the last `LOG_WINDOW` lines of the file; see `unsentLines` for what is skipped. */
   private async *pollLogs(
     ref: DeployRef,
     deploymentId: string,
-    skip: number,
+    sent: SentLines,
     signal: AbortSignal,
   ): AsyncIterable<string> {
-    let sent = skip
     for (;;) {
       if (signal.aborted) return
       const terminal = TERMINAL_STATES.has((await this.inspect(ref, signal)).status.state)
-      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: 10_000 }, signal)
+      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: LOG_WINDOW }, signal)
       const lines = (text ?? "").split(/\r?\n/)
+      const full = lines.length - (lines.at(-1) === "" ? 1 : 0) >= LOG_WINDOW
       // Until the build ends the last segment may be a line still being written.
       if (!terminal) lines.pop()
       else while (lines.at(-1) === "") lines.pop()
-      for (; sent < lines.length; sent += 1) {
+      for (const line of unsentLines(lines, full, sent.count, sent.recent)) {
         if (signal.aborted) return
-        yield lines[sent]!
+        sent.add(line)
+        yield line
       }
       if (terminal || !(await this.wait(this.pollMs, signal))) return
     }
@@ -684,6 +722,31 @@ const FAILURE_MAX_CHARS = 2000
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 // biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal control bytes from build logs
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/g
+/** `deployment.readLogs` serves at most this many lines from the end of the file. */
+const LOG_WINDOW = 10_000
+
+const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
+
+/** Dokploy's own `errorMessage` may carry a raw command output, so it gets the same cleaning as the log tail. */
+function ownReason(message: string | null | undefined): string {
+  const text = stripTerminal(message ?? "").trim()
+  return text.length > FAILURE_MAX_CHARS ? `${text.slice(0, FAILURE_MAX_CHARS)}…` : text
+}
+
+/**
+ * The lines of a log window not sent yet. A window shorter than `LOG_WINDOW` starts at the file's first line, so `sent`
+ * indexes it. A full one may start anywhere: it is placed by its longest head that matches the tail of what was sent.
+ */
+function unsentLines(window: string[], full: boolean, sent: number, recent: string[]): string[] {
+  if (!full) return window.slice(sent)
+  for (let k = Math.min(window.length, recent.length); k > 0; k -= 1) {
+    const from = recent.length - k
+    let match = true
+    for (let i = 0; i < k && match; i += 1) match = window[i] === recent[from + i]
+    if (match) return window.slice(k)
+  }
+  return window
+}
 
 interface DockerContainer {
   containerId: string

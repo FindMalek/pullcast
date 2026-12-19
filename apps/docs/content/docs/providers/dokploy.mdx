@@ -27,7 +27,7 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 - **Deploy**: Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
 - **Status**: the newest deployment after submit time. A job waiting in Dokploy's queue leaves no trace, so Pullcast watches Dokploy's health during the wait and gives up after twice the last build time per job ahead (at least 30 minutes), then resubmits the same commit once.
 - **Logs**: streamed from Dokploy's deployment log WebSocket, with a polling fallback.
-- **Teardown**: waits for a terminal status, deletes the application, then checks it is gone.
+- **Teardown**: waits for a terminal status, deletes the application, then checks it is gone and none of its containers still run. The container check is best-effort: Dokploy answers an empty list whenever Docker prints anything on stderr, so a leftover service can go unnoticed.
 
 ## Limits
 
