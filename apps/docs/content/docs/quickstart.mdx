@@ -81,7 +81,7 @@ Then check it:
 npx pullcast doctor
 ```
 
-`doctor` reads the config as data without running it, then checks that it names a provider and that every app has a Dockerfile or static directory in the repo and a port. It warns on a missing `health` path and exits 1 on any failure. It does not check the full schema yet, and it does not talk to your server: a check of the connection, DNS and certificate comes later.
+`doctor` reads the config as data without running it, then checks that it names a provider, matches the [config schema](/docs/configuration), and that every app has a Dockerfile or static directory in the repo and a port. It warns on a missing `health` path and exits 1 on any failure. It does not talk to your server: a check of the connection, DNS and certificate comes later.
 
 You can also write the file by hand:
 

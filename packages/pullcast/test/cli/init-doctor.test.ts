@@ -137,10 +137,11 @@ test("init refuses an option where a value belongs, and a repeated provider", as
     ["--provider", "--dry-run"],
     ["--provider", "-x"],
     ["--provider", "a", "--provider", "b"],
+    ["--force=false"],
   ]) {
     const result = await run(root, "init", ...args)
     assert.equal(result.code, 1, args.join(" "))
-    assert.match(result.err, /--provider (needs a value|given twice)/)
+    assert.match(result.err, /--provider (needs a value|given twice)|unknown option --force=false/)
   }
   await assert.rejects(access(join(root, "pullcast.config.ts")))
 })
@@ -155,19 +156,39 @@ test("init and doctor run only at the repo root", async (t) => {
   await assert.rejects(access(join(root, "apps/api/pullcast.config.ts")))
 
   const worktree = await repo(t, { ...turborepo, ".git": "gitdir: /elsewhere\n" })
+  for (const command of ["init", "doctor"]) {
+    const result = await run(join(worktree, "apps/api"), command)
+    assert.equal(result.code, 1)
+    assert.match(result.err, /lives at the repo root/)
+  }
   assert.equal((await run(worktree, "init", "--dry-run")).code, 0)
 })
 
-test("init asks for a provider when none was given and doctor warns about it", async (t) => {
+test("init asks for a provider when none was given and doctor fails without one", async (t) => {
   const root = await repo(t, turborepo)
+  const dry = await run(root, "init", "--dry-run")
+  assert.equal(dry.code, 0, dry.err)
+  assert.match(dry.out, /! no --provider: add provider: "<name>"/)
   const result = await run(root, "init")
   assert.equal(result.code, 0, result.err)
   assert.match(result.out, /1\. add provider: "<name>"/)
   await writeFile(join(root, "apps/web/Dockerfile"), "FROM node:22\n")
   const checked = await run(root, "doctor")
-  assert.equal(checked.code, 0, checked.out)
-  assert.match(checked.out, /provider\s+warn\s+no provider/)
-  assert.match(checked.out, /all good \(\d+ warnings?\), schema not checked yet/)
+  assert.equal(checked.code, 1, checked.out)
+  assert.match(checked.out, /provider\s+fail\s+no provider/)
+  assert.match(checked.out, /1 problem to fix/)
+})
+
+test("doctor checks the config against the schema", async (t) => {
+  const root = await repo(t, {
+    Dockerfile: "FROM node:22\n",
+    "pullcast.config.ts":
+      'export default { provider: "p", apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, health: "/", dependsOn: ["nope"] } } }\n',
+  })
+  const result = await run(root, "doctor")
+  assert.equal(result.code, 1)
+  assert.match(result.out, /apps\.web\.dependsOn\[0\]\s+fail\s+"nope" is not an app/)
+  assert.match(result.out, /apps\.web\.build\s+pass/)
 })
 
 test("doctor refuses build paths the server can't use", async (t) => {
@@ -180,7 +201,9 @@ test("doctor refuses build paths the server can't use", async (t) => {
     abs: { build: { dockerfile: "${"/"}tmp/Dockerfile" }, port: 1 },
     up: { build: { dockerfile: "../x/Dockerfile" }, port: 1 },
     back: { build: { dockerfile: "apps\\\\web\\\\Dockerfile" }, port: 1 },
+    drive: { build: { dockerfile: "C:/repo/Dockerfile" }, port: 1 },
     out: { build: { static: "apps/../../out" } },
+    gone: { build: { static: "apps/site/out" } },
   },
 }
 `,
@@ -191,7 +214,12 @@ test("doctor refuses build paths the server can't use", async (t) => {
   assert.match(result.out, /apps\.up\.build\s+fail\s+.*no \.\./)
   assert.match(result.out, /apps\.back\.build\s+fail\s+.*use \/ in paths/)
   assert.match(result.out, /apps\.out\.build\s+fail\s+.*no \.\./)
+  assert.match(result.out, /apps\.drive\.build\s+fail\s+.*must be relative to the repo root/)
   assert.match(result.out, /apps\.out\.port\s+pass\s+80/)
+  assert.match(result.out, /apps\.gone\.build\s+fail\s+apps\/site\/out is not a directory in the repo/)
+
+  await mkdir(join(root, "apps/site/out"), { recursive: true })
+  assert.match((await run(root, "doctor")).out, /apps\.gone\.build\s+pass\s+static apps\/site\/out/)
 })
 
 test("doctor pads the table to the printed names, not the raw ones", async (t) => {

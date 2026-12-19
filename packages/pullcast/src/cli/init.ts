@@ -83,7 +83,9 @@ export async function init(argv: string[], cwd: string): Promise<number> {
 
   const provider = args.values.get("--provider")
   const source = suggestConfig(discovery.apps, provider ? { provider } : {})
+  const providerStep = 'add provider: "<name>", the provider connection on your Pullcast server'
   if (!writing) {
+    if (!provider) console.log(`! no --provider: ${providerStep}`)
     console.log(`\n${source}`)
     return 0
   }
@@ -92,7 +94,7 @@ export async function init(argv: string[], cwd: string): Promise<number> {
     return 1
   }
   const steps = [
-    ...(provider ? [] : ['add provider: "<name>", the provider connection on your Pullcast server']),
+    ...(provider ? [] : [providerStep]),
     "read it over: anything after // needs a decision from you",
     "pullcast doctor checks it",
     `install the Pullcast GitHub App on this repo: ${DOCS_URL}/quickstart`,

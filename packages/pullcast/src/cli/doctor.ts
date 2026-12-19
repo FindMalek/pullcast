@@ -1,15 +1,16 @@
 import { lstat } from "node:fs/promises"
 import { join } from "node:path"
 import { ConfigError, type ConfigValue, evaluateConfig, FunctionMarker, PluginCall } from "../config/evaluate.ts"
+import { ConfigSchemaError, validateConfig } from "../config/schema.ts"
 import { clean, nodeFs, type WorkspaceFs } from "../workspace/index.ts"
 import { parseArgs } from "./args.ts"
 import { CONFIG_FILE, rootProblem } from "./root.ts"
 
 export const DOCTOR_USAGE = `usage: pullcast doctor
 
-Checks ${CONFIG_FILE} at the repo root without running it: that it parses, names a provider, and that
-every app has a build source in the repo and a port. The full schema is not checked yet. Exits 1 when
-something is wrong.`
+Checks ${CONFIG_FILE} at the repo root without running it: that it parses, names a provider, matches
+the config schema, and that every app has a build source in the repo and a port. Exits 1 when something
+is wrong.`
 
 type Status = "pass" | "warn" | "fail"
 const MAX_NAME_WIDTH = 60
@@ -46,7 +47,7 @@ export async function doctor(argv: string[], cwd: string): Promise<number> {
   console.log(
     failed > 0
       ? `\n${failed} problem${failed === 1 ? "" : "s"} to fix${warned ? `, ${warned} warning${warned === 1 ? "" : "s"}` : ""}`
-      : `\nall good${warned ? ` (${warned} warning${warned === 1 ? "" : "s"})` : ""}, schema not checked yet`,
+      : `\nall good${warned ? ` (${warned} warning${warned === 1 ? "" : "s"})` : ""}`,
   )
   return failed > 0 ? 1 : 0
 }
@@ -72,16 +73,24 @@ async function runChecks(cwd: string): Promise<Check[]> {
     if (!(error instanceof ConfigError)) throw error
     return [{ name: "config", status: "fail", detail: error.message }]
   }
-  // TODO(#4): validate against the config schema once it lands; until then only what is checked below.
   const checks: Check[] = [{ name: "config", status: "pass", detail: `${CONFIG_FILE} parses as data` }]
   const provider = record(config)?.provider
   checks.push(
-    typeof provider === "string" && provider !== ""
-      ? { name: "provider", status: "pass", detail: provider }
-      : provider === undefined
-        ? { name: "provider", status: "warn", detail: 'no provider: add provider: "<name>" from your Pullcast server' }
-        : { name: "provider", status: "fail", detail: "must be the name of a provider connection" },
+    provider === undefined
+      ? { name: "provider", status: "fail", detail: 'no provider: add provider: "<name>" from your Pullcast server' }
+      : { name: "provider", status: "pass", detail: String(provider) },
   )
+  try {
+    validateConfig(config)
+    checks.push({ name: "schema", status: "pass", detail: "matches the config schema" })
+  } catch (error) {
+    if (!(error instanceof ConfigSchemaError)) throw error
+    for (const issue of error.issues) {
+      if (issue.path === "provider" && provider === undefined) continue
+      if (issue.path === "provider") checks[1] = { name: "provider", status: "fail", detail: issue.message }
+      else checks.push({ name: issue.path || "config", status: "fail", detail: issue.message })
+    }
+  }
   const apps = record(record(config)?.apps)
   if (!apps || Object.keys(apps).length === 0) {
     checks.push({ name: "apps", status: "fail", detail: "no apps: add at least one under apps" })
