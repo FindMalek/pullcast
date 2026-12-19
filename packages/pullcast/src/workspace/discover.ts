@@ -1,6 +1,15 @@
 import { posix } from "node:path"
 import type { WorkspaceFs } from "./fs.ts"
-import { GLOB_LIMITS, isGlob, matches, type Pattern, parsePattern, parsePnpmWorkspace } from "./globs.ts"
+import {
+  GLOB_LIMITS,
+  type GlobBudget,
+  GlobBudgetError,
+  isGlob,
+  matches,
+  type Pattern,
+  parsePattern,
+  parsePnpmWorkspace,
+} from "./globs.ts"
 import { appKey, slugify } from "./slug.ts"
 
 export type Framework =
@@ -31,7 +40,14 @@ export interface Discovery {
   warnings: string[]
 }
 
-export const DISCOVERY_LIMITS = { depth: 8, dirs: 5000, packages: 500, healthFiles: 200, healthDirs: 500 }
+export const DISCOVERY_LIMITS = {
+  depth: 8,
+  dirs: 5000,
+  packages: 500,
+  globSteps: 2_000_000,
+  healthFiles: 200,
+  healthDirs: 500,
+}
 
 interface PackageJson {
   name?: unknown
@@ -102,6 +118,14 @@ export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string
   }
 
   for (const { dir, pkg } of packages) {
+    if (Array.from(dir).some(unsafe)) {
+      discovery.skipped.push({
+        name: clean(posix.basename(dir)),
+        dir: clean(dir),
+        reason: "directory name has control characters",
+      })
+      continue
+    }
     const fallback = dir === "." ? (options.rootName ?? "app") : posix.basename(dir)
     const packageName = typeof pkg?.name === "string" && pkg.name !== "" ? pkg.name : undefined
     const result = await classify(fs, dir, pkg, packageName ?? fallback, fallback)
@@ -135,13 +159,37 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
   if (rawPatterns.length > GLOB_LIMITS.patterns) {
     warnings.push(`only the first ${GLOB_LIMITS.patterns} of ${rawPatterns.length} workspace patterns are read`)
   }
+  let dropped = 0
   for (const raw of rawPatterns.slice(0, GLOB_LIMITS.patterns)) {
     const pattern = parsePattern(raw)
-    if (!pattern) warnings.push(`workspace pattern ${clean(raw)} points outside the repo or is too long, ignored`)
-    else (pattern.negated ? negatives : positives).push(pattern)
+    if (typeof pattern === "string") warnings.push(`workspace pattern ${clean(raw)} ${pattern}, ignored`)
+    else if (!pattern.negated) positives.push(pattern)
+    else if (negatives.length < GLOB_LIMITS.negations) negatives.push(pattern)
+    else dropped += 1
+  }
+  if (dropped > 0) {
+    warnings.push(`only ${GLOB_LIMITS.negations} negated workspace patterns are read, ${dropped} ignored`)
   }
 
   const found = new Set<string>()
+  const budget: GlobBudget = { steps: DISCOVERY_LIMITS.globSteps }
+  try {
+    await walkPatterns(fs, positives, negatives, found, budget, warnings)
+  } catch (error) {
+    if (!(error instanceof GlobBudgetError)) throw error
+    warnings.push("workspace patterns took too long to match, the app list may be incomplete; simplify them")
+  }
+  return [...found].sort()
+}
+
+async function walkPatterns(
+  fs: WorkspaceFs,
+  positives: Pattern[],
+  negatives: Pattern[],
+  found: Set<string>,
+  budget: GlobBudget,
+  warnings: string[],
+): Promise<void> {
   const visited = new Set<string>()
   for (const pattern of positives) {
     const prefixLength = pattern.segments.findIndex((s) => isGlob(s))
@@ -154,20 +202,20 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
       const { logical, real } = queue.shift()!
       if (visited.size >= DISCOVERY_LIMITS.dirs) {
         warnings.push(`stopped after ${DISCOVERY_LIMITS.dirs} directories, narrow the workspace patterns`)
-        return [...found].sort()
+        return
       }
       const key = `${pattern.segments.join("/")}\0${real}`
       if (visited.has(key)) continue
       visited.add(key)
       if (
-        matches(pattern.segments, logical) &&
-        !negatives.some((n) => matches(n.segments, logical)) &&
+        matches(pattern.segments, logical, budget) &&
+        !negatives.some((n) => matches(n.segments, logical, budget)) &&
         !found.has(real) &&
         (await fs.readFile(posix.join(real, "package.json"))) !== undefined
       ) {
         if (found.size >= DISCOVERY_LIMITS.packages) {
           warnings.push(`stopped after ${DISCOVERY_LIMITS.packages} packages`)
-          return [...found].sort()
+          return
         }
         found.add(real)
       }
@@ -191,7 +239,6 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
       }
     }
   }
-  return [...found].sort()
 }
 
 async function classify(
@@ -216,20 +263,23 @@ async function classify(
   const app: Omit<DiscoveredApp, "packageName"> = { name, dir, kind, port, health: "/" }
   if (dockerfile) app.dockerfile = dockerfile
   if (framework) app.framework = framework
-  const healthcheck = healthcheckPath(dockerText)
+  const healthcheck = healthcheckPath(dockerText, port)
   if (healthcheck) return { ...app, health: healthcheck }
 
-  const apiOnlyNext = framework === "next" && !(await hasNextPages(fs, dir))
-  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework) && !apiOnlyNext)
+  const pages = framework === "next" ? await nextPages(fs, dir) : "yes"
+  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework) && pages === "yes")
   if (isWeb) return app
 
   const route = await findHealthRoute(fs, dir)
   if (route) return { ...app, health: route }
-  const why = apiOnlyNext
-    ? "this Next app has route handlers but no pages, and no /health or /healthz route"
-    : framework
-      ? `no /health or /healthz route found in this ${framework} API`
-      : "could not tell if this is a web app or an API"
+  const why =
+    pages === "unknown"
+      ? "this Next app is too big to tell whether it renders pages"
+      : pages === "no"
+        ? "this Next app has route handlers but no pages, and no /health or /healthz route"
+        : framework
+          ? `no /health or /healthz route found in this ${framework} API`
+          : "could not tell if this is a web app or an API"
   return { ...app, health: null, healthReason: `${why}; set health to a route that returns 2xx` }
 }
 
@@ -268,14 +318,22 @@ async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
   return ["js", "mjs", "cjs", "ts", "mts"].some((ext) => names.has(`next.config.${ext}`))
 }
 
-/** True when the app renders pages (pages router, or a page file under the app router). */
-async function hasNextPages(fs: WorkspaceFs, dir: string): Promise<boolean> {
+/** Whether a Next app renders pages; `pages/api` alone does not count, "unknown" when the tree is too big. */
+async function nextPages(fs: WorkspaceFs, dir: string): Promise<"yes" | "no" | "unknown"> {
+  let sawRouter = false
   for (const base of ["pages", "src/pages"]) {
-    if ((await fs.list(posix.join(dir, base)))?.length) return true
+    const entries = await fs.list(posix.join(dir, base))
+    if (entries === undefined) continue
+    sawRouter = true
+    if (entries.some((e) => e.name !== "api")) return "yes"
   }
   let dirs = DISCOVERY_LIMITS.healthDirs
+  let exhausted = false
   const walk = async (path: string, depth: number): Promise<boolean> => {
-    if (dirs-- <= 0) return true
+    if (dirs-- <= 0) {
+      exhausted = true
+      return false
+    }
     for (const entry of (await fs.list(path)) ?? []) {
       if (entry.type === "file" && /^page\.(?:[jt]sx?|mdx?)$/.test(entry.name)) return true
       if (entry.type === "dir" && depth < 8 && !SKIP_DIRS.has(entry.name)) {
@@ -286,9 +344,12 @@ async function hasNextPages(fs: WorkspaceFs, dir: string): Promise<boolean> {
   }
   for (const base of ["app", "src/app"]) {
     const appDir = posix.join(dir, base)
-    if ((await fs.list(appDir)) !== undefined) return walk(appDir, 0)
+    if ((await fs.list(appDir)) === undefined) continue
+    sawRouter = true
+    if (await walk(appDir, 0)) return "yes"
   }
-  return true
+  if (exhausted) return "unknown"
+  return sawRouter ? "no" : "yes"
 }
 
 async function findDockerfile(fs: WorkspaceFs, dir: string, names: string[]): Promise<string | undefined> {
@@ -324,12 +385,21 @@ function exposedPort(dockerfile: string): number | undefined {
   return undefined
 }
 
-/** Path of an http URL in the final stage's HEALTHCHECK, e.g. `curl -f http://localhost:3000/health`. */
-function healthcheckPath(dockerfile: string): string | undefined {
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"])
+
+/** Path the final stage's HEALTHCHECK requests on this app's own port, e.g. `curl -f http://localhost:3000/health`. */
+function healthcheckPath(dockerfile: string, port: number): string | undefined {
   for (const line of finalStage(dockerfile)) {
     if (!/^\s*HEALTHCHECK\s/i.test(line) || /^\s*HEALTHCHECK\s+NONE\b/i.test(line)) continue
-    const url = /https?:\/\/[^/\s"'`]+(\/[A-Za-z0-9._~\-/]*)/.exec(line)
-    if (url && url[1]!.length <= 200) return url[1]
+    for (const url of line.matchAll(/\b(https?):\/\/([^/\s"'`:]+|\[[^\]\s]*\])(?::(\d+))?([^\s"'`|;&]*)/g)) {
+      const [, scheme, host, rawPort, rest] = url
+      const urlPort = rawPort ? Number(rawPort) : scheme === "https" ? 443 : 80
+      if (!LOCAL_HOSTS.has(host!.toLowerCase()) || urlPort !== port) continue
+      const path = rest!.replace(/[?#].*$/, "") || "/"
+      if (!/^\/[A-Za-z0-9._~\-/]*$/.test(path) || path.length > 200) continue
+      if (path.includes("//") || path.split("/").some((s) => s === "." || s === "..")) continue
+      return path
+    }
   }
   return undefined
 }
@@ -352,12 +422,14 @@ async function findHealthRoute(fs: WorkspaceFs, dir: string): Promise<string | u
       files -= 1
       const text = (await fs.readFile(child)) ?? ""
       for (const match of text.matchAll(/["'`](\/(?:api\/)?healthz?)["'`]/g)) found.add(match[1]!)
+      const relativePath = dir === "." ? child : child.slice(dir.length)
+      // Next pages router: pages/api/health.ts serves /api/health.
+      const page = /(?:^|\/)pages\/((?:[^/]+\/)*?)(healthz?)(?:\/index)?\.[cm]?[jt]sx?$/.exec(relativePath)
       const base = entry.name.replace(SOURCE_FILE, "")
-      if (base === "health" || base === "healthz") found.add(`/${base}`)
+      if (page) found.add(`/${page[1]}${page[2]}`)
+      else if (base === "health" || base === "healthz") found.add(`/${base}`)
       // Next app router: app/api/health/route.ts serves /api/health; (groups) are not in the URL.
-      const handler = /(?:^|\/)app\/((?:[^/]+\/)*?)(healthz?)\/route\.[cm]?[jt]sx?$/.exec(
-        dir === "." ? child : child.slice(dir.length),
-      )
+      const handler = /(?:^|\/)app\/((?:[^/]+\/)*?)(healthz?)\/route\.[cm]?[jt]sx?$/.exec(relativePath)
       if (handler) {
         const prefix = handler[1]!.split("/").filter((s) => s !== "" && !/^\(.*\)$/.test(s))
         found.add(`/${[...prefix, handler[2]].join("/")}`)
@@ -386,10 +458,22 @@ function dedupeNames(apps: DiscoveredApp[]): Discovery["collisions"] {
   return collisions
 }
 
-/** Repo-controlled text shown to a terminal: no control characters, bounded length. */
+/** Control characters, line separators and bidi overrides, which can disguise text in a terminal. */
+function unsafe(ch: string): boolean {
+  const c = ch.codePointAt(0)!
+  return (
+    c < 0x20 ||
+    (c >= 0x7f && c <= 0x9f) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    (c >= 0x202a && c <= 0x202e) ||
+    (c >= 0x2066 && c <= 0x2069)
+  )
+}
+
+/** Repo-controlled text shown to a terminal: no unsafe characters, bounded length. */
 function clean(text: string): string {
-  const unsafe = (c: number) => c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029
-  return Array.from(text.slice(0, 200), (ch) => (unsafe(ch.codePointAt(0)!) ? "?" : ch)).join("")
+  return Array.from(text.slice(0, 200), (ch) => (unsafe(ch) ? "?" : ch)).join("")
 }
 
 function parseJson(text: string | undefined): PackageJson | undefined {

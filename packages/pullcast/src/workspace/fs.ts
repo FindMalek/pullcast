@@ -10,6 +10,8 @@ export interface Entry {
 /**
  * Read-only view of a repo. Paths are repo-relative and posix ("." is the root). Anything that resolves
  * outside the repo reads as missing, so a symlink can never pull files from elsewhere into discovery.
+ * The tree must not change during discovery: a directory swapped for a symlink between the realpath
+ * check and the read is not detected (a swapped final file is, through O_NOFOLLOW).
  */
 export interface WorkspaceFs {
   readFile(path: string): Promise<string | undefined>

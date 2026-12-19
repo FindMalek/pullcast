@@ -3,7 +3,26 @@ export interface Pattern {
   segments: string[]
 }
 
-export const GLOB_LIMITS = { patterns: 100, segments: 32, segmentLength: 255 }
+export const GLOB_LIMITS = { patterns: 100, negations: 20, segments: 32, segmentLength: 255, wildcardSegmentLength: 64 }
+
+/** Shared work budget for every match in one discovery; `matches` throws GlobBudgetError when it runs out. */
+export interface GlobBudget {
+  steps: number
+}
+
+export class GlobBudgetError extends Error {}
+
+const ESCAPES: Record<string, string> = {
+  '"': '"',
+  "\\": "\\",
+  "/": "/",
+  n: "\n",
+  t: "\t",
+  r: "\r",
+  "0": "\0",
+  " ": " ",
+}
+const HEX_ESCAPES: Record<string, number> = { x: 2, u: 4, U: 8 }
 
 /**
  * Reads the top-level `packages` list of a pnpm-workspace.yaml: a block list or a flow list of plain or
@@ -91,7 +110,19 @@ function readQuoted(text: string, start: number): { text: string; next: number }
       return { text: out, next: i + 1 }
     }
     if (quote === '"' && ch === "\\") {
-      out += text[i + 1] ?? ""
+      const code = text[i + 1] ?? ""
+      const width = HEX_ESCAPES[code]
+      if (width !== undefined) {
+        const hex = text.slice(i + 2, i + 2 + width)
+        const point = /^[0-9a-fA-F]+$/.test(hex) && hex.length === width ? Number.parseInt(hex, 16) : Number.NaN
+        if (!(point <= 0x10ffff)) throw new Error(`bad escape \\${code}${hex}`)
+        out += String.fromCodePoint(point)
+        i += 2 + width
+        continue
+      }
+      const escaped = ESCAPES[code]
+      if (escaped === undefined) throw new Error(`unsupported escape \\${code}`)
+      out += escaped
       i += 2
       continue
     }
@@ -127,22 +158,27 @@ function stripComment(line: string): string {
   return line
 }
 
-/** Undefined for patterns that point outside the repo (absolute or `..`) or exceed the limits. */
-export function parsePattern(raw: string): Pattern | undefined {
+/** A pattern, or why it was refused. */
+export function parsePattern(raw: string): Pattern | string {
   let text = raw.trim()
   const negated = text.startsWith("!")
   if (negated) text = text.slice(1)
   text = text.replace(/\\/g, "/")
-  if (text.startsWith("/") || /^[a-zA-Z]:/.test(text)) return undefined
+  if (text.startsWith("/") || /^[a-zA-Z]:/.test(text)) return "points outside the repo"
+  if (/[{}[\]()@+]/.test(text)) return "uses glob syntax this reader does not support ({}, [], extglobs)"
   const segments: string[] = []
   for (const segment of text.split("/")) {
     if (segment === "" || segment === ".") continue
     if (segment === "**" && segments.at(-1) === "**") continue
     segments.push(segment)
   }
-  if (segments.includes("..")) return undefined
-  if (segments.length > GLOB_LIMITS.segments || segments.some((s) => s.length > GLOB_LIMITS.segmentLength)) {
-    return undefined
+  if (segments.includes("..")) return "points outside the repo"
+  if (
+    segments.length > GLOB_LIMITS.segments ||
+    segments.some((s) => s.length > GLOB_LIMITS.segmentLength) ||
+    segments.some((s) => isGlob(s) && s !== "**" && s.length > GLOB_LIMITS.wildcardSegmentLength)
+  ) {
+    return "is too long"
   }
   return { negated, segments }
 }
@@ -152,12 +188,13 @@ export function isGlob(segment: string): boolean {
 }
 
 /** `*` and `?` within one path segment, in O(pattern x name) without backtracking blowups. */
-function matchSegment(pattern: string, name: string): boolean {
+function matchSegment(pattern: string, name: string, budget: GlobBudget): boolean {
   let p = 0
   let n = 0
   let star = -1
   let resume = 0
   while (n < name.length) {
+    if (--budget.steps < 0) throw new GlobBudgetError()
     if (p < pattern.length && (pattern[p] === "?" || pattern[p] === name[n])) {
       p += 1
       n += 1
@@ -177,16 +214,17 @@ function matchSegment(pattern: string, name: string): boolean {
   return p === pattern.length
 }
 
-export function matches(pattern: string[], path: string[]): boolean {
+export function matches(pattern: string[], path: string[], budget: GlobBudget = { steps: Infinity }): boolean {
   const memo = new Map<number, boolean>()
   const step = (i: number, j: number): boolean => {
     const key = i * (path.length + 1) + j
     const cached = memo.get(key)
     if (cached !== undefined) return cached
+    if (--budget.steps < 0) throw new GlobBudgetError()
     let result: boolean
     if (i === pattern.length) result = j === path.length
     else if (pattern[i] === "**") result = step(i + 1, j) || (j < path.length && step(i, j + 1))
-    else result = j < path.length && matchSegment(pattern[i]!, path[j]!) && step(i + 1, j + 1)
+    else result = j < path.length && matchSegment(pattern[i]!, path[j]!, budget) && step(i + 1, j + 1)
     memo.set(key, result)
     return result
   }

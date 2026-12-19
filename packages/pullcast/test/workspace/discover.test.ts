@@ -296,3 +296,79 @@ test("caps the suggested config and never writes a refused key", async () => {
   assert.doesNotMatch(source, /^\s*"?(prototype|constructor|__proto__)"?:/m)
   assert.match(source, /\/\/ 350 more apps found/)
 })
+
+test("a hostile pattern set over a deep tree stops at the work budget", { timeout: 5000 }, async () => {
+  const files: Record<string, string> = {}
+  const name = (i: number) => `${"a".repeat(195)}${i}`
+  for (let i = 0; i < 4; i++)
+    for (let j = 0; j < 4; j++)
+      for (let k = 0; k < 4; k++) files[`p/${name(i)}/${name(j)}/${name(k)}/package.json`] = pkg({ name: "x" })
+  const hostile = `!p/${Array(15)
+    .fill(`**/*${"a".repeat(60)}b`)
+    .join("/")}`
+  files["pnpm-workspace.yaml"] = ["packages:", '  - "p/**"', ...Array(30).fill(`  - "${hostile}"`)].join("\n")
+  const result = await discoverApps(memoryFs(files))
+  assert.ok(result.warnings.some((w) => w.startsWith("only 20 negated workspace patterns are read")))
+  assert.ok(result.warnings.some((w) => w.startsWith("workspace patterns took too long to match")))
+})
+
+test("warns on glob syntax it does not support and decodes YAML escapes", async () => {
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": 'packages:\n  - "\\u0061pps/*"\n  - "{x,y}/*"\n',
+      "apps/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => a.dir),
+    ["apps/web"],
+  )
+  assert.match(result.warnings[0] ?? "", /\{x,y\}\/\* uses glob syntax this reader does not support/)
+  const bad = await discoverApps(memoryFs({ "pnpm-workspace.yaml": 'packages:\n  - "\\q"\n' }))
+  assert.match(bad.warnings[0] ?? "", /unsupported escape/)
+})
+
+test("uses a HEALTHCHECK path only when it targets the app's own local port", async () => {
+  const app = (healthcheck: string) => ({
+    "package.json": pkg({ name: "svc", scripts: { start: "node ." }, dependencies: { express: "5" } }),
+    Dockerfile: `FROM node:22\nEXPOSE 8080\nHEALTHCHECK CMD ${healthcheck}\n`,
+  })
+  const health = async (healthcheck: string) => (await discoverApps(memoryFs(app(healthcheck)))).apps[0]?.health
+  assert.equal(await health("wget -qO- http://127.0.0.1:8080/ready?x=1 || exit 1"), "/ready")
+  assert.equal(await health("curl -f http://example.com:8080/ready"), null)
+  assert.equal(await health("curl -f http://localhost:9090/ready"), null)
+  assert.equal(await health("curl -f http://localhost:8080//evil.com/x"), null)
+  assert.equal(await health("curl -f http://localhost:8080/a/../b"), null)
+})
+
+test("skips Next libraries, keeps pages/api-only apps as APIs and dirs with control characters out", async () => {
+  const next = (name: string) => pkg({ name, scripts: { build: "next build" }, dependencies: { next: "15" } })
+  const deep: Record<string, string> = {}
+  for (let i = 0; i < 600; i++) deep[`apps/big/app/d${i}/route.ts`] = ""
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
+      "packages/ui/package.json": pkg({ name: "ui", devDependencies: { next: "15" }, peerDependencies: { next: "*" } }),
+      "apps/legacy/package.json": next("legacy"),
+      "apps/legacy/pages/api/healthz.ts": "export default () => {}",
+      "apps/big/package.json": next("big"),
+      ...deep,
+      "apps/x\u202ey/package.json": next("bidi"),
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => [a.name, a.health]),
+    [
+      ["big", null],
+      ["legacy", "/api/healthz"],
+    ],
+  )
+  assert.match(result.apps[0]?.healthReason ?? "", /too big to tell whether it renders pages/)
+  assert.deepEqual(
+    result.skipped.map((s) => [s.dir, s.reason]),
+    [
+      ["apps/x?y", "directory name has control characters"],
+      ["packages/ui", "no Dockerfile, known framework or index.html"],
+    ],
+  )
+})
