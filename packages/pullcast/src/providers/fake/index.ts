@@ -170,9 +170,13 @@ export class FakeProvider implements ProviderAdapter {
     return [...this.apps.values()].map((a) => a.ref).filter((r) => parseAppName(r.name)?.instance === owner.instance)
   }
 
-  async teardown(ref: AppRef): Promise<void> {
+  async teardown(ref: AppRef, signal?: AbortSignal): Promise<void> {
     this.calls.push("teardown")
-    while (this.deploys.some((d) => d.appId === ref.id && running(d))) await this.store.changed()
+    while (this.deploys.some((d) => d.appId === ref.id && running(d))) {
+      signal?.throwIfAborted()
+      await this.store.changed()
+    }
+    signal?.throwIfAborted()
     this.apps.delete(ref.id)
   }
 

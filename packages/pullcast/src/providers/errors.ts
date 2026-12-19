@@ -29,6 +29,9 @@ export class ArchiveTooLargeError extends ProviderError {
   }
 }
 
+/** The app already has a build queued or running; retry once it settles. */
+export class BusyError extends ProviderError {}
+
 /** The provider refused the archive's contents, such as symlink entries. */
 export class ArchiveRejectedError extends ProviderError {}
 
