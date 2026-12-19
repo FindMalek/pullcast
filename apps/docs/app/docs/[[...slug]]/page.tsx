@@ -5,6 +5,7 @@ import { notFound } from "next/navigation"
 import { DesignNote } from "@/components/docs/design-note"
 import { MobileToc, Toc } from "@/components/docs/toc"
 import { getNavNeighbours, type NavItem } from "@/lib/docs-nav"
+import { ogImagePath } from "@/lib/og"
 import { SITE } from "@/lib/site"
 import { source } from "@/lib/source"
 import { getMDXComponents } from "@/mdx-components"
@@ -106,7 +107,18 @@ export async function generateMetadata(props: Props): Promise<Metadata> {
     title: page.data.title,
     description: page.data.description,
     alternates: { canonical: page.url },
-    openGraph: { siteName: SITE.name, type: "article", title: page.data.title, description: page.data.description },
-    twitter: { card: "summary", title: page.data.title, description: page.data.description },
+    openGraph: {
+      siteName: SITE.name,
+      type: "article",
+      title: page.data.title,
+      description: page.data.description,
+      images: [{ url: ogImagePath(page.url), width: 1200, height: 630, alt: page.data.title }],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: page.data.title,
+      description: page.data.description,
+      images: [ogImagePath(page.url)],
+    },
   }
 }

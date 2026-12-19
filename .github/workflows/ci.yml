@@ -59,3 +59,13 @@ jobs:
           curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^strict-transport-security:'
           curl -s http://127.0.0.1:3000/nope | grep -q '<title>Page not found'
           curl -fsS -o /dev/null http://127.0.0.1:3000/favicon.ico
+          for path in /llms.txt /llms-full.txt; do
+            curl -fsSI "http://127.0.0.1:3000$path" | grep -qi '^content-type: text/plain'
+          done
+          curl -fsS http://127.0.0.1:3000/llms.txt | grep -q '/docs/quickstart'
+          curl -fsS http://127.0.0.1:3000/llms-full.txt | grep -q 'Pre-release'
+          for path in /og/site.png /og/docs.png /og/docs/quickstart.png; do
+            curl -fsSI "http://127.0.0.1:3000$path" | grep -qi '^content-type: image/png'
+          done
+          curl -fsS http://127.0.0.1:3000/ | grep -q 'property="og:image" content="[^"]*/og/site.png"'
+          curl -fsS http://127.0.0.1:3000/ | grep -q 'name="twitter:card" content="summary_large_image"'
