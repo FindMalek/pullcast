@@ -40,6 +40,11 @@ export function createApp(options: AppOptions): Hono {
   const publicOrigin = options.publicOrigin ?? requestOrigin
 
   app.use("*", async (c, next) => {
+    await next()
+    c.res.headers.set("x-content-type-options", "nosniff")
+  })
+
+  app.use("*", async (c, next) => {
     const method = c.req.method
     if (method === "GET" || method === "HEAD" || c.req.path === WEBHOOK_PATH) return next()
     if (!isSameOrigin(c.req.raw, publicOrigin(c.req.raw))) {

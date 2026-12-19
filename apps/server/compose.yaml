@@ -3,13 +3,13 @@ services:
     image: ghcr.io/findmalek/pullcast:latest
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - pullcast-data:/data
     environment:
       PULLCAST_DATA_DIR: /data
       PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
-      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:-}
+      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
       PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
 
 volumes:

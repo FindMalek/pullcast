@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
+import { isIP } from "node:net"
 import type { DatabaseSync } from "node:sqlite"
 import type { Context, Hono } from "hono"
 import { createAppJwt } from "../github/client.ts"
+import { isForbiddenAddress, type SafeFetchOptions, type SafeFetchResponse, safeFetch } from "../net/safe-fetch.ts"
 import type { Logger } from "./log.ts"
 import type { SecretStore } from "./secrets.ts"
 import { type AppConfig, readAppConfig } from "./setup.ts"
@@ -21,19 +23,37 @@ const GITHUB = "https://github.com"
 const GITHUB_API = "https://api.github.com"
 const SESSION_COOKIE = "pullcast_session"
 const OAUTH_COOKIE = "pullcast_oauth"
+const PKCE_COOKIE = "pullcast_pkce"
 const SESSION_MS = 12 * 60 * 60 * 1000
 const PROVIDER = "provider:dokploy"
 const TEST_TIMEOUT_MS = 10_000
+/** Dokploy usually sits on a private network or the same host; link-local and cloud metadata stay refused. */
+const PROVIDER_ALLOWED_CIDRS = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "127.0.0.0/8",
+  "100.64.0.0/10",
+  "::1/128",
+  "fc00::/7",
+]
 
 export interface AdminOptions {
   db: DatabaseSync
   secrets: SecretStore
   log: Logger
   envPublicUrl: string | undefined
-  /** Extra GitHub logins allowed in besides the App's owner (needed when an organization owns the App). */
-  admins: string[]
+  /** Extra admins besides the App's owner (needed when an organization owns the App). */
+  admins: Admins
   fetch: typeof fetch
+  /** Calls to the operator's Dokploy; pinned to the resolved address. */
+  providerFetch?: (options: SafeFetchOptions) => Promise<SafeFetchResponse>
   now?: () => number
+}
+
+export interface Admins {
+  ids: Set<number>
+  logins: Set<string>
 }
 
 interface Session {
@@ -42,11 +62,16 @@ interface Session {
   csrf: string
 }
 
-export const parseAdmins = (raw: string | undefined): string[] =>
-  (raw ?? "")
-    .split(",")
-    .map((login) => login.trim().toLowerCase())
-    .filter(Boolean)
+/** Numeric entries are user ids and only ever match an id: GitHub logins can be all digits. */
+export function parseAdmins(raw: string | undefined): Admins {
+  const admins: Admins = { ids: new Set(), logins: new Set() }
+  for (const entry of (raw ?? "").split(",").map((e) => e.trim().toLowerCase())) {
+    if (!entry) continue
+    if (/^\d+$/.test(entry)) admins.ids.add(Number(entry))
+    else admins.logins.add(entry)
+  }
+  return admins
+}
 
 const hashId = (id: string) => createHash("sha256").update(id).digest("hex")
 
@@ -59,11 +84,16 @@ function parseProviderUrl(raw: string): string | undefined {
     const url = new URL(raw.trim())
     if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return undefined
     if (url.search || url.hash) return undefined
+    const host = url.hostname.replace(/^\[|\]$/g, "")
+    if (isIP(host) && isForbiddenAddress(host, PROVIDER_ALLOWED_CIDRS)) return undefined
     return url.href.replace(/\/+$/, "")
   } catch {
     return undefined
   }
 }
+
+const base64url = (bytes: Buffer) => bytes.toString("base64url")
+const pkceChallenge = (verifier: string) => base64url(createHash("sha256").update(verifier).digest())
 
 async function getJson(
   doFetch: typeof fetch,
@@ -89,17 +119,26 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
   )
 
   const publicUrl = (config: AppConfig) => options.envPublicUrl ?? config.publicUrl
+  const providerFetch = options.providerFetch ?? safeFetch
 
+  function isAdmin(config: AppConfig, user: { id: number; login: string }): boolean {
+    if (config.ownerType === "User" && config.ownerId === user.id) return true
+    return options.admins.ids.has(user.id) || options.admins.logins.has(user.login.toLowerCase())
+  }
+
+  /** Re-checks the allowlist on every request, so removing an admin takes effect at once. */
   function session(c: Context): Session | undefined {
     const id = readCookie(c.req.raw, SESSION_COOKIE)
     if (!id) return undefined
     const row = selectSession.get(hashId(id), now()) as { user_id: number; login: string; csrf: string } | undefined
-    return row ? { userId: row.user_id, login: row.login, csrf: row.csrf } : undefined
-  }
-
-  function isAdmin(config: AppConfig, user: { id: number; login: string }): boolean {
-    if (config.ownerType === "User" && config.ownerId === user.id) return true
-    return options.admins.includes(user.login.toLowerCase()) || options.admins.includes(String(user.id))
+    if (!row) return undefined
+    const config = readAppConfig(secrets)
+    if (!config || !isAdmin(config, { id: row.user_id, login: row.login })) {
+      deleteSession.run(hashId(id))
+      log.warn("admin session revoked: no longer allowed", { login: row.login, userId: row.user_id })
+      return undefined
+    }
+    return { userId: row.user_id, login: row.login, csrf: row.csrf }
   }
 
   const notSetUp = () =>
@@ -121,12 +160,15 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
     const config = readAppConfig(secrets)
     if (!config) return notSetUp()
     const state = randomToken()
+    const verifier = randomToken()
     const url = new URL(`${GITHUB}/login/oauth/authorize`)
     url.searchParams.set("client_id", config.clientId)
     url.searchParams.set("redirect_uri", `${publicUrl(config)}/auth/callback`)
     url.searchParams.set("state", state)
+    url.searchParams.set("code_challenge", pkceChallenge(verifier))
+    url.searchParams.set("code_challenge_method", "S256")
     url.searchParams.set("allow_signup", "false")
-    return redirect(url.href, [setCookie(OAUTH_COOKIE, state, 600)], 302)
+    return redirect(url.href, [setCookie(OAUTH_COOKIE, state, 600), setCookie(PKCE_COOKIE, verifier, 600)], 302)
   })
 
   app.get("/auth/callback", async (c) => {
@@ -137,6 +179,8 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
     }
     const code = c.req.query("code")
     if (!code || code.length > 128) return page("Bad request", "<p>GitHub sent no code.</p>", 400)
+    const verifier = readCookie(c.req.raw, PKCE_COOKIE)
+    if (!verifier) return page("Sign-in expired", `<p><a href="/auth/login">Sign in again</a>.</p>`, 403)
 
     const token = await getJson(options.fetch, `${GITHUB}/login/oauth/access_token`, {
       method: "POST",
@@ -146,6 +190,7 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
         client_secret: config.clientSecret,
         code,
         redirect_uri: `${publicUrl(config)}/auth/callback`,
+        code_verifier: verifier,
       }),
     })
     const accessToken = (token.body as { access_token?: unknown } | undefined)?.access_token
@@ -161,6 +206,7 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
         "x-github-api-version": "2022-11-28",
       },
     })
+    await revokeUserToken(config, accessToken)
     const body = user.body as { id?: unknown; login?: unknown } | undefined
     if (user.status !== 200 || typeof body?.id !== "number" || typeof body.login !== "string") {
       return page("Sign-in failed", `<p>GitHub did not return the user. <a href="/auth/login">Try again</a>.</p>`, 502)
@@ -172,7 +218,7 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
         "Not allowed",
         `<p>${escapeHtml(who.login)} is not the App owner and is not listed in <code>PULLCAST_ADMINS</code>.</p>`,
         403,
-        [clearCookie(OAUTH_COOKIE)],
+        [clearCookie(OAUTH_COOKIE), clearCookie(PKCE_COOKIE)],
       )
     }
 
@@ -180,8 +226,34 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
     purgeSessions.run(now())
     insertSession.run(hashId(id), who.id, who.login, randomToken(), now() + SESSION_MS)
     log.info("admin signed in", { login: who.login })
-    return redirect("/admin", [clearCookie(OAUTH_COOKIE), setCookie(SESSION_COOKIE, id, SESSION_MS / 1000)])
+    return redirect("/admin", [
+      clearCookie(OAUTH_COOKIE),
+      clearCookie(PKCE_COOKIE),
+      setCookie(SESSION_COOKIE, id, SESSION_MS / 1000),
+    ])
   })
+
+  /** The token only proved who signed in; nothing keeps it, so it is revoked straight away. */
+  async function revokeUserToken(config: AppConfig, accessToken: string): Promise<void> {
+    try {
+      const res = await options.fetch(`${GITHUB_API}/applications/${encodeURIComponent(config.clientId)}/token`, {
+        method: "DELETE",
+        redirect: "manual",
+        signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Basic ${Buffer.from(`${config.clientId}:${config.clientSecret}`).toString("base64")}`,
+          "content-type": "application/json",
+          "user-agent": "pullcast",
+          "x-github-api-version": "2022-11-28",
+        },
+        body: JSON.stringify({ access_token: accessToken }),
+      })
+      if (res.status !== 204) log.warn("revoking the sign-in token failed", { status: res.status })
+    } catch (error) {
+      log.warn("revoking the sign-in token failed", { error })
+    }
+  }
 
   app.post("/auth/logout", async (c) => {
     const checked = await mutation(c)
@@ -282,7 +354,11 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     if (checked instanceof Response) return checked
     const url = parseProviderUrl(checked.form.get("url") ?? "")
     if (!url) {
-      return dashboard(config, checked.session, `<p class="err">The Dokploy URL must be an http(s) URL.</p>`)
+      return dashboard(
+        config,
+        checked.session,
+        `<p class="err">The Dokploy URL must be an http(s) URL, and not a link-local or metadata address.</p>`,
+      )
     }
     const apiKey = checked.form.get("apiKey")?.trim() ?? ""
     const stored = readProvider(secrets)
@@ -307,19 +383,36 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     if (checked instanceof Response) return checked
     const { url, apiKey } = readProvider(secrets)
     if (!url || !apiKey) return dashboard(config, checked.session, `<p class="err">Save a URL and API key first.</p>`)
+    const cleartext = url.startsWith("http:")
+      ? `<p class="err">The URL is plain http, so the API key crosses the network unencrypted. Use https unless Dokploy is on this host or a private network.</p>`
+      : ""
     let notice: string
     try {
-      const res = await getJson(options.fetch, `${url}/api/project.all`, {
+      const res = await providerFetch({
+        url: `${url}/api/project.all`,
+        allowedHost: new URL(url).hostname,
         headers: { accept: "application/json", "x-api-key": apiKey },
+        allowedCidrs: PROVIDER_ALLOWED_CIDRS,
+        timeoutMs: TEST_TIMEOUT_MS,
       })
+      let projects: unknown
+      try {
+        projects = JSON.parse(res.body.toString("utf8"))
+      } catch {}
       notice =
-        res.status === 200 && Array.isArray(res.body)
-          ? `<p class="ok">Connected: Dokploy answered with ${res.body.length} project(s).</p>`
+        res.status === 200 && Array.isArray(projects)
+          ? `<p class="ok">Connected: Dokploy answered with ${projects.length} project(s).</p>`
           : `<p class="err">Dokploy answered HTTP ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}.</p>`
     } catch (error) {
-      const reason = error instanceof Error && error.name === "TimeoutError" ? "timed out" : "could not connect"
+      const code = (error as { code?: string }).code
+      const reason =
+        code === "forbidden_address"
+          ? "resolves to a link-local or metadata address, which is refused"
+          : code === "timeout"
+            ? "timed out"
+            : "could not be reached"
       notice = `<p class="err">Dokploy ${reason}.</p>`
     }
-    return dashboard(config, checked.session, notice)
+    return dashboard(config, checked.session, cleartext + notice)
   })
 }

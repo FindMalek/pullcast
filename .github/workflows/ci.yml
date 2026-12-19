@@ -61,13 +61,14 @@ jobs:
       - name: Compose template
         run: |
           if docker compose -f apps/server/compose.yaml config -q 2>/dev/null; then exit 1; fi
-          PULLCAST_SECRET_KEY=x docker compose -f apps/server/compose.yaml config -q
+          if PULLCAST_SECRET_KEY=x docker compose -f apps/server/compose.yaml config -q 2>/dev/null; then exit 1; fi
+          PULLCAST_SECRET_KEY=x PULLCAST_PUBLIC_URL=https://x.test docker compose -f apps/server/compose.yaml config -q
       - run: docker build -f apps/server/Dockerfile -t pullcast-server .
       - name: Run and probe
         run: |
           docker run -d --name server -p 3000:3000 \
             -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
-            -e PULLCAST_WEBHOOK_SECRET=dummy \
+            -e PULLCAST_WEBHOOK_SECRET=dummy -e PULLCAST_PUBLIC_URL=http://127.0.0.1:3000 \
             pullcast-server
           for i in $(seq 1 30); do
             test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy && break

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
-import { generateKeyPairSync, randomBytes } from "node:crypto"
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -25,9 +27,15 @@ type Route = (url: URL, init: RequestInit | undefined) => Response | undefined
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
-async function boot(t: { after(fn: () => unknown): void }, env: Record<string, string> = {}, routes: Route[] = []) {
-  const dataDir = mkdtempSync(join(tmpdir(), "pullcast-admin-"))
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+async function boot(
+  t: { after(fn: () => unknown): void },
+  env: Record<string, string> = {},
+  routes: Route[] = [],
+  reuse?: { dataDir: string; key: string },
+) {
+  const dataDir = reuse?.dataDir ?? mkdtempSync(join(tmpdir(), "pullcast-admin-"))
+  if (!reuse) t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const key = reuse?.key ?? randomBytes(32).toString("base64")
   const lines: string[] = []
   const calls: { url: URL; init: RequestInit | undefined }[] = []
   const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -47,7 +55,11 @@ async function boot(t: { after(fn: () => unknown): void }, env: Record<string, s
       const auth = new Headers(init?.headers).get("authorization") ?? ""
       if (auth.endsWith("token-for-owner")) return json({ id: 7, login: "owner" })
       if (auth.endsWith("token-for-friend")) return json({ id: 99, login: "Friend" })
+      if (auth.endsWith("token-for-digits")) return json({ id: 8, login: "99" })
       return json({ id: 8, login: "stranger" })
+    }
+    if (url.pathname === "/applications/Iv1.client/token" && init?.method === "DELETE") {
+      return new Response(null, { status: 204 })
     }
     if (url.pathname === "/app/installations") return json([{ id: 1, account: { login: "owner", type: "User" } }])
     return json({ message: "unexpected" }, 500)
@@ -57,11 +69,17 @@ async function boot(t: { after(fn: () => unknown): void }, env: Record<string, s
     dataDir,
     port: 0,
     hostname: "127.0.0.1",
-    env: { PULLCAST_SECRET_KEY: randomBytes(32).toString("base64"), PULLCAST_PUBLIC_URL: PUBLIC, ...env },
+    env: { PULLCAST_SECRET_KEY: key, PULLCAST_PUBLIC_URL: PUBLIC, ...env },
     log: createLogger((line) => lines.push(line)),
     fetch: fakeFetch,
   })
-  t.after(() => server.close())
+  let closed = false
+  const close = async () => {
+    if (closed) return
+    closed = true
+    await server.close()
+  }
+  t.after(close)
   const base = `http://127.0.0.1:${server.address.port}`
   const get = (path: string, cookie = "") => fetch(`${base}${path}`, { redirect: "manual", headers: { cookie } })
   const post = (path: string, form: Record<string, string>, headers: Record<string, string>) =>
@@ -71,7 +89,17 @@ async function boot(t: { after(fn: () => unknown): void }, env: Record<string, s
       headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
       body: new URLSearchParams(form).toString(),
     })
-  return { dataDir, lines, calls, get, post, token: () => readFileSync(join(dataDir, "setup-token"), "utf8").trim() }
+  return {
+    dataDir,
+    key,
+    close,
+    base,
+    lines,
+    calls,
+    get,
+    post,
+    token: () => readFileSync(join(dataDir, "setup-token"), "utf8").trim(),
+  }
 }
 
 const cookiePair = (res: Response, name: string) => {
@@ -94,8 +122,10 @@ async function signIn(env: Awaited<ReturnType<typeof boot>>, who: string) {
   const login = await env.get("/auth/login")
   const oauth = cookiePair(login, "pullcast_oauth")
   assert.ok(oauth)
+  const pkce = cookiePair(login, "pullcast_pkce")
+  assert.ok(pkce)
   const state = new URL(login.headers.get("location") ?? "").searchParams.get("state")
-  return env.get(`/auth/callback?code=${who}&state=${state}`, oauth.pair)
+  return env.get(`/auth/callback?code=${who}&state=${state}`, `${oauth.pair}; ${pkce.pair}`)
 }
 
 test("setup refuses without the setup token and prints it to the log", async (t) => {
@@ -231,19 +261,20 @@ test("only the App owner or a listed admin can open admin, with a host-only sess
 })
 
 test("admin mutations need a same-origin request and the session's CSRF token", async (t) => {
-  const env = await boot(t, {}, [
-    (url, init) =>
-      url.href === "https://dokploy.example.test/api/project.all"
-        ? new Headers(init?.headers).get("x-api-key") === "dokploy-key-value"
-          ? json([{ projectId: "p1" }])
-          : json({ message: "unauthorized" }, 401)
-        : undefined,
-  ])
+  const dokploy = createServer((req, res) => {
+    const ok = req.url === "/api/project.all" && req.headers["x-api-key"] === "dokploy-key-value"
+    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" })
+    res.end(JSON.stringify(ok ? [{ projectId: "p1" }] : { message: "unauthorized" }))
+  })
+  await new Promise<void>((resolve) => dokploy.listen(0, "127.0.0.1", resolve))
+  t.after(() => dokploy.close())
+  const dokployUrl = `http://127.0.0.1:${(dokploy.address() as AddressInfo).port}`
+  const env = await boot(t)
   await setUp(env)
   const session = cookiePair(await signIn(env, "owner"), "pullcast_session")?.pair ?? ""
   const page = await (await env.get("/admin", session)).text()
   const csrf = decodeEntities(/name="csrf" value="([^"]+)"/.exec(page)?.[1] ?? "")
-  const form = { csrf, url: "https://dokploy.example.test/", apiKey: "dokploy-key-value" }
+  const form = { csrf, url: `${dokployUrl}/`, apiKey: "dokploy-key-value" }
   const sameOrigin = { cookie: session, "sec-fetch-site": "same-origin" }
 
   assert.equal(
@@ -263,13 +294,13 @@ test("admin mutations need a same-origin request and the session's CSRF token", 
   assert.equal((await env.post("/admin/provider", { ...form, csrf: "forged" }, sameOrigin)).status, 403)
   assert.equal((await env.post("/admin/provider", { ...form, csrf: "" }, sameOrigin)).status, 403)
   assert.equal((await env.post("/admin/provider", form, { "sec-fetch-site": "same-origin" })).status, 401)
-  assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dokploy\.example\.test/)
+  assert.ok(!(await (await env.get("/admin", session)).text()).includes(dokployUrl))
 
   const saved = await env.post("/admin/provider", form, { cookie: session, origin: PUBLIC })
   assert.equal(saved.status, 303)
   assert.equal(saved.headers.get("location"), "/admin?saved=provider")
   const admin = await (await env.get("/admin?saved=provider", session)).text()
-  assert.match(admin, /value="https:\/\/dokploy\.example\.test"/)
+  assert.ok(admin.includes(`value="${dokployUrl}"`))
   assert.match(admin, /set; leave empty to keep/)
 
   const moved = { csrf, url: "https://evil.test", apiKey: "" }
@@ -277,11 +308,15 @@ test("admin mutations need a same-origin request and the session's CSRF token", 
     await (await env.post("/admin/provider", moved, sameOrigin)).text(),
     /API key again when the URL changes/,
   )
-  const kept = await env.post("/admin/provider", { ...moved, url: "https://dokploy.example.test" }, sameOrigin)
+  const kept = await env.post("/admin/provider", { ...moved, url: dokployUrl }, sameOrigin)
   assert.equal(kept.status, 303)
 
   const tested = await (await env.post("/admin/provider/test", { csrf }, sameOrigin)).text()
   assert.match(tested, /Connected: Dokploy answered with 1 project/)
+  assert.match(tested, /plain http/)
+
+  const metadata = { csrf, url: "http://169.254.169.254", apiKey: "k" }
+  assert.match(await (await env.post("/admin/provider", metadata, sameOrigin)).text(), /not a link-local/)
 
   for (const html of [admin, tested]) {
     for (const secret of ["dokploy-key-value", CONVERSION.client_secret, CONVERSION.webhook_secret, "PRIVATE KEY"]) {
@@ -291,4 +326,57 @@ test("admin mutations need a same-origin request and the session's CSRF token", 
 
   assert.equal((await env.post("/auth/logout", { csrf }, sameOrigin)).status, 303)
   assert.match(await (await env.get("/admin", session)).text(), /Sign in with GitHub/)
+})
+
+test("a numeric PULLCAST_ADMINS entry matches only a user id, never an all-digit login", async (t) => {
+  const env = await boot(t, { PULLCAST_ADMINS: "99" })
+  await setUp(env)
+  const digits = await signIn(env, "digits")
+  assert.equal(digits.status, 403)
+  assert.equal(cookiePair(digits, "pullcast_session"), undefined)
+  assert.equal((await signIn(env, "friend")).status, 303)
+})
+
+test("removing an admin from PULLCAST_ADMINS ends their session at once", async (t) => {
+  const first = await boot(t, { PULLCAST_ADMINS: "friend" })
+  await setUp(first)
+  const session = cookiePair(await signIn(first, "friend"), "pullcast_session")?.pair ?? ""
+  assert.match(await (await first.get("/admin", session)).text(), /Signed in as Friend/)
+  assert.ok(first.lines.some((line) => line.includes("PULLCAST_ADMINS lists logins")))
+  await first.close()
+
+  const second = await boot(t, { PULLCAST_ADMINS: "" }, [], { dataDir: first.dataDir, key: first.key })
+  assert.match(await (await second.get("/admin", session)).text(), /Sign in with GitHub/)
+  const db = new DatabaseSync(join(first.dataDir, "pullcast.db"), { readOnly: true })
+  assert.equal((db.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number }).n, 0)
+  db.close()
+})
+
+test("sign-in uses PKCE and revokes the GitHub token once the user is known", async (t) => {
+  const env = await boot(t)
+  await setUp(env)
+  const login = await env.get("/auth/login")
+  const authorize = new URL(login.headers.get("location") ?? "")
+  assert.equal(authorize.searchParams.get("code_challenge_method"), "S256")
+  const challenge = authorize.searchParams.get("code_challenge")
+  const oauth = cookiePair(login, "pullcast_oauth")?.pair ?? ""
+  const pkce = cookiePair(login, "pullcast_pkce")?.pair ?? ""
+  const state = authorize.searchParams.get("state")
+  assert.equal((await env.get(`/auth/callback?code=owner&state=${state}`, oauth)).status, 403, "no verifier cookie")
+  const done = await env.get(`/auth/callback?code=owner&state=${state}`, `${oauth}; ${pkce}`)
+  assert.equal(done.status, 303)
+
+  const exchange = env.calls.find((c) => c.url.href === "https://github.com/login/oauth/access_token")
+  const verifier = JSON.parse(String(exchange?.init?.body)).code_verifier as string
+  assert.equal(createHash("sha256").update(verifier).digest("base64url"), challenge)
+  const revoke = env.calls.find((c) => c.url.pathname === "/applications/Iv1.client/token")
+  assert.equal(revoke?.init?.method, "DELETE")
+  assert.deepEqual(JSON.parse(String(revoke?.init?.body)), { access_token: "token-for-owner" })
+})
+
+test("setup refuses to build a manifest without PULLCAST_PUBLIC_URL, whatever the Host header says", async (t) => {
+  const env = await boot(t, { PULLCAST_PUBLIC_URL: "" })
+  const res = await fetch(`${env.base}/setup?token=${env.token()}`, { headers: { "x-forwarded-proto": "https" } })
+  assert.equal(res.status, 503)
+  assert.doesNotMatch(await res.text(), /name="manifest"/)
 })

@@ -25,18 +25,20 @@ services:
     image: ghcr.io/findmalek/pullcast:latest
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - pullcast-data:/data
     environment:
       PULLCAST_DATA_DIR: /data
       PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
-      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:-}
+      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
       PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
 
 volumes:
   pullcast-data:
 ```
+
+The port is published on `127.0.0.1` only: put a TLS-terminating reverse proxy on the same host in front of it (Caddy, nginx, Traefik), and point `PULLCAST_PUBLIC_URL` at the proxy's https address. Publish it on all interfaces only if the proxy runs elsewhere, and then firewall it.
 
 The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Until the image is on ghcr, build it from the repo root:
 
@@ -55,8 +57,8 @@ The image runs as the unprivileged `node` user (uid 1000), keeps its database in
 | `PULLCAST_DATA_DIR` | `./data` | Where the SQLite database lives. The image sets `/data`; mount a volume there. |
 | `PULLCAST_SECRET_KEY` | generated | 32 bytes, base64. Encrypts secrets at rest. |
 | `PULLCAST_WEBHOOK_SECRET` | none | Webhook secret used until setup stores the App's own. |
-| `PULLCAST_PUBLIC_URL` | request origin | The server's public origin, like `https://pullcast.example.com`. Goes into the App manifest (webhook, setup and sign-in URLs). Unset, setup uses the address the browser opened, and that is stored with the App. |
-| `PULLCAST_ADMINS` | none | Comma-separated GitHub logins or numeric user ids (ids survive renames) allowed into the admin page besides the App owner. Required when an organization owns the App. |
+| `PULLCAST_PUBLIC_URL` | required | The server's public https origin, like `https://pullcast.example.com`. Goes into the App manifest (webhook, setup and sign-in URLs). `/setup` refuses to start without it; the server never takes this from the request's `Host` header. |
+| `PULLCAST_ADMINS` | none | Comma-separated GitHub user ids or logins allowed into the admin page besides the App owner. Required when an organization owns the App. An all-digit entry is always a user id. Prefer ids: a login can be renamed and claimed by someone else, so the server warns at startup about login entries. Removing an entry signs that person out on their next request. |
 
 `PULLCAST_SECRET_KEY` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it with `openssl rand -base64 32`; it must decode to exactly 32 bytes. If it is unset, the server creates a random key in `secret.key` inside the data directory (mode `0600`) and reuses it on later boots, so the volume alone is enough. Either way, keep it: losing the key means re-creating the App and re-entering every secret.
 
