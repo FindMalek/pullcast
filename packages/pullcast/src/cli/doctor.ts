@@ -78,7 +78,9 @@ async function runChecks(cwd: string): Promise<Check[]> {
   checks.push(
     provider === undefined
       ? { name: "provider", status: "fail", detail: 'no provider: add provider: "<name>" from your Pullcast server' }
-      : { name: "provider", status: "pass", detail: String(provider) },
+      : typeof provider === "string"
+        ? { name: "provider", status: "pass", detail: provider }
+        : { name: "provider", status: "fail", detail: "provider must be a string" },
   )
   try {
     validateConfig(config)

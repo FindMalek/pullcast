@@ -191,6 +191,18 @@ test("doctor checks the config against the schema", async (t) => {
   assert.match(result.out, /apps\.web\.build\s+pass/)
 })
 
+test("doctor fails a provider that is not a string without crashing", async (t) => {
+  const root = await repo(t, {
+    Dockerfile: "FROM node:22\n",
+    "pullcast.config.ts":
+      'export default { provider: { name: "p" }, apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000 } } }\n',
+  })
+  const result = await run(root, "doctor")
+  assert.equal(result.code, 1)
+  assert.match(result.out, /provider\s+fail/)
+  assert.doesNotMatch(result.out + result.err, /Cannot convert object/)
+})
+
 test("doctor refuses build paths the server can't use", async (t) => {
   const root = await repo(t, {
     Dockerfile: "FROM node:22\n",
