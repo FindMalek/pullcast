@@ -51,3 +51,31 @@ jobs:
           curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^x-frame-options: deny'
           curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^cache-control:.*immutable'
           test "$(docker exec docs id -u)" != 0
+
+  server-image:
+    name: server image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compose template
+        run: |
+          if docker compose -f apps/server/compose.yaml config -q 2>/dev/null; then exit 1; fi
+          PULLCAST_SECRET_KEY=x docker compose -f apps/server/compose.yaml config -q
+      - run: docker build -f apps/server/Dockerfile -t pullcast-server .
+      - name: Run and probe
+        run: |
+          docker run -d --name server -p 3000:3000 \
+            -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
+            -e PULLCAST_WEBHOOK_SECRET=dummy \
+            pullcast-server
+          for i in $(seq 1 30); do
+            test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy && break
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy
+          test "$(docker exec server id -u)" != 0
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/healthz)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'x-github-event: ping' -H 'x-github-delivery: ci-1' -d '{}' http://127.0.0.1:3000/webhooks/github)" = 401
+      - if: failure()
+        run: docker logs server
