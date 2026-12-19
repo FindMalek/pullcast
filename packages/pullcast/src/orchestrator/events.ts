@@ -6,7 +6,8 @@ export class PayloadError extends Error {}
 type Obj = Record<string, unknown>
 
 const SHA = /^[0-9a-f]{40}$/
-const LOGIN = /^[A-Za-z0-9-]{1,39}(\[bot\])?$/
+// Enterprise managed users carry an `_shortcode` suffix.
+const LOGIN = /^[A-Za-z0-9_-]{1,100}(\[bot\])?$/
 const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/
 
 function obj(value: unknown, path: string): Obj {
@@ -77,7 +78,7 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
 
 export type OrchestratorEvent =
   | { kind: "pull_request"; pr: PullRequestView }
-  | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string }
+  | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string; createdAt: number }
   | { kind: "ignore"; reason: string }
 
 const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
@@ -101,11 +102,14 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
     const comment = obj(payload.comment, "comment")
     const body = str(comment.body, "comment.body", undefined, 65536)
     if (!/^\/pullcast deploy(\s|$)/.test(body.trim())) return { kind: "ignore", reason: "not a deploy command" }
+    const createdAt = Date.parse(str(comment.created_at, "comment.created_at"))
+    if (!Number.isFinite(createdAt)) throw new PayloadError("comment.created_at is not a time")
     return {
       kind: "deploy_command",
       repo: repoCoords(payload),
       number: id(issue.number, "issue.number"),
       login: str(obj(comment.user, "comment.user").login, "comment.user.login", LOGIN),
+      createdAt,
     }
   }
   return { kind: "ignore", reason: `event ${event}` }

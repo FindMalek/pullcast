@@ -129,20 +129,30 @@ export function setup(
     jobTimeoutMs?: number
     maxLiveApps?: number
     lostAfterMs?: number
+    routes?: ((call: Call) => { status?: number; body?: unknown; headers?: Record<string, string> } | undefined)[]
+    connections?: Record<string, { adapter: ProviderAdapter; domain: string; maxLiveApps?: number }>
+    probeImpl?: (probe: ProbeHealthOptions) => Promise<ProbeResult>
+    probeOptions?: Partial<ProbeHealthOptions>
+    pollMs?: number
+    stuckAfterMs?: number
+    allowConnection?: (name: string, repo: RepoCoords) => boolean
+    secret?: (repoId: number, name: string) => string | undefined
+    useRealProbe?: boolean
+    backoff?: number
     configs?: (sha: string) => PreviewConfig | null
   } = {},
 ) {
   const db = openDatabase(":memory:")
   const clock = { now: T0 }
   const now = () => clock.now
-  const jobs = createJobStore(db, { now, backoffMs: () => 0 })
+  const jobs = createJobStore(db, { now, backoffMs: () => options.backoff ?? 0 })
   const lines: string[] = []
   const log = createLogger((line) => lines.push(line))
   const fake = new FakeProvider()
   const other = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
-  const { app } = fakeGitHub([gh.route])
+  const { app, calls: ghCalls } = fakeGitHub([...(options.routes ?? []), gh.route])
   const configLoads: string[] = []
   const probes: string[] = []
   const orchestrator = createOrchestrator({
@@ -160,22 +170,35 @@ export function setup(
       },
     },
     source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
+    ...(options.pollMs ? { pollMs: options.pollMs } : {}),
+    ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
+    ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
+    ...(options.secret ? { secret: options.secret } : {}),
+    ...(options.probeOptions ? { probeOptions: options.probeOptions } : {}),
     connection: (name) =>
-      name === "keep"
-        ? {
-            adapter: provider,
-            domain: "preview.test",
-            ...(options.maxLiveApps ? { maxLiveApps: options.maxLiveApps } : {}),
-          }
-        : name === "other"
-          ? { adapter: other, domain: "other.test" }
-          : undefined,
-    probe: async (probe: ProbeHealthOptions): Promise<ProbeResult> => {
-      probes.push(probe.url)
-      return options.unhealthy?.has(probe.allowedHost)
-        ? { state: "unhealthy", status: 502 }
-        : { state: "ready", status: 200 }
-    },
+      options.connections
+        ? options.connections[name]
+        : name === "keep"
+          ? {
+              adapter: provider,
+              domain: "preview.test",
+              ...(options.maxLiveApps ? { maxLiveApps: options.maxLiveApps } : {}),
+            }
+          : name === "other"
+            ? { adapter: other, domain: "other.test" }
+            : undefined,
+    ...(options.useRealProbe
+      ? {}
+      : {
+          probe:
+            options.probeImpl ??
+            (async (probe: ProbeHealthOptions): Promise<ProbeResult> => {
+              probes.push(probe.url)
+              return options.unhealthy?.has(probe.allowedHost)
+                ? { state: "unhealthy", status: 502 }
+                : { state: "ready", status: 200 }
+            }),
+        }),
   })
   const runner = createRunner({
     jobs,
@@ -190,6 +213,8 @@ export function setup(
 
   return {
     db,
+    orchestrator,
+    ghCalls,
     fake,
     other,
     gh,
@@ -210,6 +235,16 @@ export function setup(
     /** Runs due jobs, moving the clock to the next scheduled one, until nothing is queued or `steps` run out. */
     async run(steps = 40) {
       for (let i = 0; i < steps; i++) {
+        if (await runner.runOnce()) continue
+        const at = nextRunAt()
+        if (at === null) return
+        clock.now = Math.max(clock.now, at)
+      }
+    },
+    /** Runs jobs as their time comes for `ms` of simulated time, or until none is left. */
+    async advance(ms: number, maxSteps = 20_000) {
+      const end = clock.now + ms
+      for (let i = 0; i < maxSteps && clock.now < end; i++) {
         if (await runner.runOnce()) continue
         const at = nextRunAt()
         if (at === null) return

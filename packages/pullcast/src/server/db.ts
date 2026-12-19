@@ -61,6 +61,8 @@ const MIGRATIONS: readonly string[] = [
     fork INTEGER NOT NULL,
     approved_sha TEXT,
     seen TEXT NOT NULL,
+    head_at INTEGER NOT NULL DEFAULT 0,
+    sync_failures INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (repo_id, pr_number)
   );
@@ -81,6 +83,7 @@ const MIGRATIONS: readonly string[] = [
     app_ref TEXT,
     resubmitted INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER,
     url TEXT,
     flagged TEXT,
     updated_at INTEGER NOT NULL,
@@ -95,7 +98,8 @@ const MIGRATIONS: readonly string[] = [
     sha TEXT NOT NULL,
     status TEXT NOT NULL,
     url TEXT,
-    detail TEXT
+    detail TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE github_objects (
     repo_id INTEGER NOT NULL,
