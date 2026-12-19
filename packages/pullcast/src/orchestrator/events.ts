@@ -45,6 +45,7 @@ export interface PullRequestView {
   headSha: string
   baseSha: string
   branch: string
+  baseBranch: string
   fork: boolean
   draft: boolean
   bot: boolean
@@ -69,6 +70,7 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
     headSha: str(head.sha, "pull_request.head.sha", SHA),
     baseSha: str(base.sha, "pull_request.base.sha", SHA),
     branch: str(head.ref, "pull_request.head.ref"),
+    baseBranch: str(base.ref, "pull_request.base.ref"),
     fork: headRepo === null || id(headRepo.id, "pull_request.head.repo.id") !== repo.id,
     draft: pr.draft === true,
     bot: user.type === "Bot",

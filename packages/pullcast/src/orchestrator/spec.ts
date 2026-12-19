@@ -68,6 +68,7 @@ export function appSpec(input: {
   config: AppConfig
   ctx: TemplateContext
   secret: (name: string) => string | undefined
+  git?: AppSpec["git"]
 }): AppSpec {
   const env: Record<string, EnvVar> = {}
   for (const [name, value] of Object.entries(input.config.env ?? {})) {
@@ -90,5 +91,6 @@ export function appSpec(input: {
     env,
     memoryMb: memoryMb(input.config.memory),
     ...(input.config.health ? { health: input.config.health } : {}),
+    ...(input.git ? { git: input.git } : {}),
   }
 }

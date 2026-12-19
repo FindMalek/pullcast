@@ -11,6 +11,8 @@ export interface PrRow {
   installation_id: number
   head_sha: string
   branch: string
+  /** Null for a row saved before the base branch was kept, until the PR's next event. */
+  base_branch: string | null
   open: number
   fork: number
   approved_sha: string | null
@@ -127,11 +129,12 @@ export function createStore(db: DatabaseSync, now: () => number) {
     },
     savePr(row: Omit<PrRow, "updated_at" | "sync_failures">): void {
       run(
-        `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
-           approved_sha, seen, head_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, base_branch, open,
+           fork, approved_sha, seen, head_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, pr_number) DO UPDATE SET owner = excluded.owner, repo = excluded.repo,
            installation_id = excluded.installation_id, head_sha = excluded.head_sha, branch = excluded.branch,
+           base_branch = excluded.base_branch,
            open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, seen = excluded.seen,
            head_at = excluded.head_at, updated_at = excluded.updated_at`,
         row.repo_id,
@@ -141,6 +144,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.installation_id,
         row.head_sha,
         row.branch,
+        row.base_branch,
         row.open,
         row.fork,
         row.approved_sha,

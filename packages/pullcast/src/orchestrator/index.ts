@@ -225,6 +225,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       installation_id: pr.repo.installationId,
       head_sha: pr.headSha,
       branch: pr.branch,
+      base_branch: pr.baseBranch,
       open: pr.open ? 1 : 0,
       fork: pr.fork ? 1 : 0,
       approved_sha: approved,
@@ -520,6 +521,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         config: row.spec.config,
         ctx: { host: row.spec.host, pr: row.pr_number, sha, branch: pr.branch, hosts },
         secret: (secretName) => options.secret?.(row.repo_id, secretName),
+        ...(pr.base_branch ? { git: { repository: `${pr.owner}/${pr.repo}`, branch: pr.base_branch } } : {}),
       })
       ref = await adapter.ensureApp(spec, signal)
       store.updateFlight(row, flight.id, { app_ref: ref })
