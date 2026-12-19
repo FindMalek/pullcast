@@ -1,9 +1,10 @@
 import type { AppSpec, BuildSpec, EnvVar } from "../providers/types.ts"
-import { type AppConfig, ConfigSchemaError, type PreviewConfig } from "./schema.ts"
+import { type AppConfig, ConfigSchemaError } from "./schema.ts"
 import { renderTemplate, type TemplateContext } from "./template.ts"
 
 export interface AppSpecInput {
-  config: PreviewConfig
+  /** The app's entry in a validated `PreviewConfig`. */
+  config: AppConfig
   app: string
   instance: string
   repoId: number
@@ -37,9 +38,9 @@ function build(config: AppConfig["build"]): BuildSpec {
 
 /** The provider's view of one validated app: templates filled, secrets resolved. */
 export function toAppSpec(input: AppSpecInput): AppSpec {
-  const app = input.config.apps[input.app]
+  const app = input.config
   const host = input.hosts[input.app]
-  if (!app || !host) throw new Error(`no app ${input.app} with a host in this config`)
+  if (!host) throw new Error(`no preview host for app ${input.app}`)
   const apps: Record<string, string> = {}
   for (const [name, h] of Object.entries(input.hosts)) apps[name] = `https://${h}`
   const ctx: TemplateContext = { url: `https://${host}`, pr: input.pr, sha: input.sha, branch: input.branch, apps }
@@ -57,7 +58,10 @@ export function toAppSpec(input: AppSpecInput): AppSpec {
       ])
     env[name] = { value: secret, buildArg: value.buildArg }
   }
-  if (app.protect && !input.protect) throw new Error(`apps.${input.app}.protect needs credentials`)
+  if (app.protect && !input.protect)
+    throw new ConfigSchemaError([
+      { path: `apps.${input.app}.protect`, message: "no basic auth credentials for this app" },
+    ])
 
   return {
     instance: input.instance,

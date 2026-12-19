@@ -144,7 +144,7 @@ test("templates never reach keys, and filled values are not expanded again", () 
 
   const parsed = validateConfig(config({ web: app({ env: { BRANCH: "{{branch}}", SHA: "{{shortSha}}" } }) }))
   const spec = toAppSpec({
-    config: parsed,
+    config: parsed.apps.web!,
     app: "web",
     instance: "abc123",
     repoId: 1,
@@ -172,7 +172,6 @@ test("toAppSpec fills templates, resolves secrets and maps the build", () => {
     }),
   )
   const base = {
-    config: parsed,
     instance: "abc123",
     repoId: 1,
     pr: 2,
@@ -181,7 +180,7 @@ test("toAppSpec fills templates, resolves secrets and maps the build", () => {
     hosts: { web: "web.preview.test", api: "api.preview.test" },
     secret: (name: string) => ({ T: "t0k", K: "k3y" })[name],
   }
-  const web = toAppSpec({ ...base, app: "web" })
+  const web = toAppSpec({ ...base, app: "web", config: parsed.apps.web! })
   assert.deepEqual(web.env, {
     API: { value: "https://api.preview.test/v1", buildArg: true },
     TOKEN: { value: "t0k", buildArg: false },
@@ -190,10 +189,13 @@ test("toAppSpec fills templates, resolves secrets and maps the build", () => {
   assert.equal(web.memoryMb, 1024)
   assert.equal(web.health, "/health")
   assert.equal(web.healthCheck, "true")
-  const api = toAppSpec({ ...base, app: "api" })
+  const api = toAppSpec({ ...base, app: "api", config: parsed.apps.api! })
   assert.deepEqual(api.build, { kind: "railpack", package: "api", startCmd: "node dist/main.js" })
   assert.equal(api.health, undefined)
-  assert.throws(() => toAppSpec({ ...base, app: "web", secret: () => undefined }), /secret T is not set/)
+  assert.throws(
+    () => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, secret: () => undefined }),
+    /secret T is not set/,
+  )
 })
 
 test("static builds serve on port 80 unless told otherwise", () => {
