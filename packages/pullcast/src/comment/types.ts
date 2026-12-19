@@ -33,6 +33,8 @@ export interface CommentApp {
   logsUrl?: string
   updatedAt?: string
   fields?: CommentField[]
+  /** Plain-text remarks about the build, e.g. source entries left out; display only, never embedded in the state. */
+  notes?: string[]
 }
 
 export interface CommentState {

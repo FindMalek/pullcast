@@ -384,7 +384,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   ): Promise<void> {
     const flight: Flight = { sha, submittedAt: now(), uploading: false }
     const claimed = transaction(db, () => {
-      if (!store.update(row, { flight, status: "building", sha, resubmitted: resubmit ? 1 : 0 }, true)) return false
+      const claim = { flight, status: "building" as AppStatus, sha, resubmitted: resubmit ? 1 : 0, notes: null }
+      if (!store.update(row, claim, true)) return false
       report(row, sha, "building", pullRequest(row).fork ? FORK_WARNING : undefined, row.url)
       return true
     })
@@ -416,6 +417,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const source = await options.source.fetch(coords(pr), sha, signal)
       archive = source.archive
       if (source.skipped.length > 0) {
+        const notes = source.skipped.map((entry) => `left out of the build: ${entry}`)
+        store.update(mine, { notes })
         log.warn("source entries left out", { app: row.app, sha, skipped: source.skipped.slice(0, 50) })
       }
       signal.throwIfAborted()
@@ -628,6 +631,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (position) app.queuePosition = position
       if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
       if (row.url) app.url = row.url
+      if (row.notes?.length) app.notes = row.notes
       return app
     })
     await upsertComment<IssueComment>(client, {

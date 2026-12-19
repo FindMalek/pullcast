@@ -129,6 +129,7 @@ export function setup(
     jobTimeoutMs?: number
     maxLiveApps?: number
     lostAfterMs?: number
+    skipped?: string[]
     configs?: (sha: string) => PreviewConfig | null
   } = {},
 ) {
@@ -158,7 +159,12 @@ export function setup(
         return options.configs ? options.configs(at) : config
       },
     },
-    source: { fetch: async (_repo, at) => ({ archive: new TextEncoder().encode(`zip of ${at}`), skipped: [] }) },
+    source: {
+      fetch: async (_repo, at) => ({
+        archive: new TextEncoder().encode(`zip of ${at}`),
+        skipped: options.skipped ?? [],
+      }),
+    },
     connection: (name) =>
       name === "keep"
         ? {

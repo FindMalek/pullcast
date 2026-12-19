@@ -300,3 +300,12 @@ test("a lost build of a commit the pr moved past is not resubmitted", async () =
     [sha(1), sha(2)],
   )
 })
+
+test("source entries left out of the build show as notes in the comment", async () => {
+  const h = setup({ skipped: ["link -> ../../etc/passwd (points outside the repo or loops)"] })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.match(h.comment(), /left out of the build: link -> \.\.\/\.\.\/etc\/passwd/)
+})

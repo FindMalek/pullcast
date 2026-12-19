@@ -187,14 +187,7 @@ export interface GitHubSourceOptions {
 /** Only a codeload URL is fetched: it carries a short-lived token, so nothing else may receive the request. */
 function codeloadUrl(location: string | null): URL {
   const url = location && URL.canParse(location) ? new URL(location) : null
-  if (
-    !url ||
-    url.protocol !== "https:" ||
-    url.hostname !== CODELOAD ||
-    url.port !== "" ||
-    url.username ||
-    url.password
-  ) {
+  if (url?.protocol !== "https:" || url.hostname !== CODELOAD || url.port !== "" || url.username || url.password) {
     throw new SourceError("GitHub redirected the tarball somewhere other than codeload.github.com")
   }
   return url
