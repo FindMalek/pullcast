@@ -1,5 +1,5 @@
 import { lookup as dnsLookup } from "node:dns/promises"
-import { request as httpRequest, type IncomingHttpHeaders, type RequestOptions } from "node:http"
+import { request as httpRequest, type IncomingHttpHeaders, type RequestOptions, validateHeaderValue } from "node:http"
 import { request as httpsRequest } from "node:https"
 import { BlockList, isIP, type LookupFunction } from "node:net"
 
@@ -10,6 +10,7 @@ export type SafeFetchMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEA
 export type SafeFetchOptions = {
   url: string
   allowedHost: string
+  allowedPort?: number
   method?: SafeFetchMethod
   headers?: Record<string, string>
   body?: string | Uint8Array
@@ -43,7 +44,7 @@ export class SafeFetchError extends Error {
 
 const METHODS = new Set<string>(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
-const HEADER_VALUE_FORBIDDEN = /[\r\n\0]/
+const BODYLESS_METHODS = new Set<string>(["GET", "DELETE", "HEAD"])
 const RESERVED_HEADERS = new Set(["host", "connection", "content-length", "transfer-encoding", "upgrade"])
 
 const FORBIDDEN_RANGES: Array<[string, number, "ipv4" | "ipv6"]> = [
@@ -64,7 +65,14 @@ const FORBIDDEN_RANGES: Array<[string, number, "ipv4" | "ipv6"]> = [
   ["fec0::", 10, "ipv6"],
   ["ff00::", 8, "ipv6"],
 ]
-const METADATA = new Set(["169.254.169.254", "fd00:ec2::254"])
+const METADATA = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "100.100.100.200",
+  "168.63.129.16",
+  "fd00:ec2::254",
+  "fd20:ce::254",
+])
 
 const forbidden = new BlockList()
 for (const [network, prefix, type] of FORBIDDEN_RANGES) forbidden.addSubnet(network, prefix, type)
@@ -92,13 +100,12 @@ function candidatesFor(address: string): Candidate[] | "refuse" {
   const self: Candidate = { address: canonical, type: "ipv6" }
   const leadingZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
   if (leadingZero && g[5] === 0xffff) return [ipv4From(g[6], g[7])]
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) return "refuse"
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return "refuse"
   if (g[0] === 0x2001 && g[1] === 0) return "refuse"
   if (g[0] === 0x2002) return [self, ipv4From(g[1], g[2])]
   if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return [self, ipv4From(g[6], g[7])]
-  }
-  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) {
-    return [self, ipv4From(g[6], g[7]), ipv4From(g[3], ((g[4] & 255) << 8) | (g[5] >> 8))]
   }
   return [self]
 }
@@ -106,6 +113,7 @@ function candidatesFor(address: string): Candidate[] | "refuse" {
 function buildAllowList(cidrs: string[]): BlockList {
   const list = new BlockList()
   for (const cidr of cidrs) {
+    if (typeof cidr !== "string") throw new SafeFetchError("bad_request", `invalid allowed cidr: ${String(cidr)}`)
     const [network, prefixText, extra] = cidr.split("/")
     const prefix = Number(prefixText)
     const type = network ? isIP(network) : 0
@@ -129,17 +137,48 @@ export function isForbiddenAddress(address: string, allowedCidrs: string[] = [])
 
 const defaultResolver: Resolver = (host) => dnsLookup(host, { all: true })
 
-function validateHeaders(headers: Record<string, string>): void {
+function validateHeaders(headers: Record<string, string>, protocol: string): void {
   for (const [name, value] of Object.entries(headers)) {
     if (!HEADER_NAME.test(name)) throw new SafeFetchError("bad_request", `invalid header name: ${JSON.stringify(name)}`)
     if (RESERVED_HEADERS.has(name.toLowerCase())) throw new SafeFetchError("bad_request", `header not allowed: ${name}`)
-    if (typeof value !== "string" || HEADER_VALUE_FORBIDDEN.test(value)) {
+    try {
+      if (typeof value !== "string") throw new TypeError()
+      validateHeaderValue(name, value)
+    } catch {
       throw new SafeFetchError("bad_request", `invalid value for header ${name}`)
+    }
+    if (protocol === "http:" && name.toLowerCase() === "authorization" && /^\s*basic\s/i.test(value)) {
+      throw new SafeFetchError("bad_request", "basic auth over plain http is not allowed")
     }
   }
 }
 
+const TIMED_OUT = Symbol("timed out")
+
+async function within<T>(work: () => Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<typeof TIMED_OUT>((done) => {
+    timer = setTimeout(done, Math.max(ms, 0), TIMED_OUT)
+  })
+  try {
+    return await Promise.race([Promise.resolve().then(work), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const connectFailures = new WeakSet<SafeFetchError>()
+
 export async function safeFetch(options: SafeFetchOptions): Promise<SafeFetchResponse> {
+  try {
+    return await fetchPinned(options)
+  } catch (error) {
+    if (error instanceof SafeFetchError) throw error
+    throw new SafeFetchError("network", (error as Error)?.message ?? String(error))
+  }
+}
+
+async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse> {
   const method = options.method ?? "GET"
   if (!METHODS.has(method)) throw new SafeFetchError("bad_request", `method not allowed: ${method}`)
   let url: URL
@@ -157,48 +196,68 @@ export async function safeFetch(options: SafeFetchOptions): Promise<SafeFetchRes
   if (!options.allowedHost || host !== options.allowedHost.toLowerCase()) {
     throw new SafeFetchError("host_mismatch", `host ${host} is not the allowed host`)
   }
+  const defaultPort = url.protocol === "https:" ? 443 : 80
+  const allowedPort = options.allowedPort ?? defaultPort
+  if (!Number.isInteger(allowedPort) || allowedPort < 1 || allowedPort > 65_535) {
+    throw new SafeFetchError("bad_request", `invalid allowed port: ${allowedPort}`)
+  }
+  const port = url.port ? Number(url.port) : defaultPort
+  if (port !== allowedPort) throw new SafeFetchError("host_mismatch", `port ${port} is not the allowed port`)
   const headers = options.headers ?? {}
-  validateHeaders(headers)
+  validateHeaders(headers, url.protocol)
+  const body = options.body
+  if (body !== undefined) {
+    if (typeof body !== "string" && !(body instanceof Uint8Array)) {
+      throw new SafeFetchError("bad_request", "body must be a string or bytes")
+    }
+    if (BODYLESS_METHODS.has(method)) throw new SafeFetchError("bad_request", `${method} must not have a body`)
+  }
   const allowedCidrs = options.allowedCidrs ?? []
   buildAllowList(allowedCidrs)
 
-  let addresses: ResolvedAddress[]
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const deadline = Date.now() + timeoutMs
+  const timedOut = () => new SafeFetchError("timeout", `request timed out after ${timeoutMs} ms`)
+  let resolved: ResolvedAddress[] | typeof TIMED_OUT
   try {
-    addresses = await (options.resolve ?? defaultResolver)(bareHost)
+    resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs)
   } catch (error) {
-    throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}: ${(error as Error).message}`)
+    throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}: ${(error as Error)?.message}`)
   }
-  if (addresses.length === 0) throw new SafeFetchError("dns_failed", `no addresses for ${bareHost}`)
-  for (const { address } of addresses) {
+  if (resolved === TIMED_OUT) throw timedOut()
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new SafeFetchError("dns_failed", `no addresses for ${bareHost}`)
+  }
+  const addresses = [...new Set(resolved.map((entry) => entry?.address))]
+  for (const address of addresses) {
     if (isForbiddenAddress(address, allowedCidrs)) {
       throw new SafeFetchError("forbidden_address", `${bareHost} resolves to a forbidden address ${address}`)
     }
   }
-  const pinned = addresses[0] as ResolvedAddress
-  const pinnedFamily = isIP(pinned.address)
 
-  const lookup: LookupFunction = (_hostname, lookupOptions, callback) => {
-    if (lookupOptions.all) {
-      ;(callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, [
-        { address: pinned.address, family: pinnedFamily },
-      ])
-    } else {
-      callback(null, pinned.address, pinnedFamily)
+  let lastError: SafeFetchError | undefined
+  for (const address of addresses) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw timedOut()
+    try {
+      return await send({
+        url,
+        method,
+        headers,
+        body,
+        servername: isIP(bareHost) ? undefined : bareHost,
+        address,
+        connectTimeoutMs: options.connectTimeoutMs ?? 5_000,
+        timeoutMs: remaining,
+        totalTimeoutMs: timeoutMs,
+        maxBodyBytes: options.maxBodyBytes ?? 1024 * 1024,
+      })
+    } catch (error) {
+      if (!(error instanceof SafeFetchError) || !connectFailures.has(error)) throw error
+      lastError = error
     }
   }
-
-  return send({
-    url,
-    method,
-    headers,
-    body: options.body,
-    lookup,
-    servername: isIP(bareHost) ? undefined : bareHost,
-    address: pinned.address,
-    connectTimeoutMs: options.connectTimeoutMs ?? 5_000,
-    timeoutMs: options.timeoutMs ?? 30_000,
-    maxBodyBytes: options.maxBodyBytes ?? 1024 * 1024,
-  })
+  throw lastError as SafeFetchError
 }
 
 type SendInput = {
@@ -206,15 +265,25 @@ type SendInput = {
   method: SafeFetchMethod
   headers: Record<string, string>
   body: string | Uint8Array | undefined
-  lookup: LookupFunction
   servername: string | undefined
   address: string
   connectTimeoutMs: number
   timeoutMs: number
+  totalTimeoutMs: number
   maxBodyBytes: number
 }
 
 function send(input: SendInput): Promise<SafeFetchResponse> {
+  const family = isIP(input.address)
+  const lookup: LookupFunction = (_hostname, lookupOptions, callback) => {
+    if (lookupOptions.all) {
+      ;(callback as unknown as (err: null, addresses: ResolvedAddress[]) => void)(null, [
+        { address: input.address, family },
+      ])
+    } else {
+      callback(null, input.address, family)
+    }
+  }
   return new Promise((resolve, reject) => {
     const requestOptions: RequestOptions & { servername?: string } = {
       protocol: input.url.protocol,
@@ -223,15 +292,17 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
       path: `${input.url.pathname}${input.url.search}`,
       method: input.method,
       headers: input.headers,
-      lookup: input.lookup,
+      lookup,
       agent: false,
     }
     if (input.servername) requestOptions.servername = input.servername
     const req = (input.url.protocol === "https:" ? httpsRequest : httpRequest)(requestOptions)
 
     let settled = false
-    const fail = (error: SafeFetchError) => {
+    let connected = false
+    const fail = (error: SafeFetchError, beforeConnect = false) => {
       if (settled) return
+      if (beforeConnect && !connected) connectFailures.add(error)
       settled = true
       clearTimeout(totalTimer)
       clearTimeout(connectTimer)
@@ -239,19 +310,22 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
       reject(error)
     }
     const totalTimer = setTimeout(
-      () => fail(new SafeFetchError("timeout", `request timed out after ${input.timeoutMs} ms`)),
+      () => fail(new SafeFetchError("timeout", `request timed out after ${input.totalTimeoutMs} ms`)),
       input.timeoutMs,
     )
     let connectTimer: NodeJS.Timeout | undefined
     req.on("socket", (socket) => {
       if (!socket.connecting) return
       connectTimer = setTimeout(
-        () => fail(new SafeFetchError("timeout", `connect timed out after ${input.connectTimeoutMs} ms`)),
+        () => fail(new SafeFetchError("timeout", `connect timed out after ${input.connectTimeoutMs} ms`), true),
         input.connectTimeoutMs,
       )
-      socket.once("connect", () => clearTimeout(connectTimer))
+      socket.once("connect", () => {
+        connected = true
+        clearTimeout(connectTimer)
+      })
     })
-    req.on("error", (error) => fail(new SafeFetchError("network", error.message)))
+    req.on("error", (error) => fail(new SafeFetchError("network", error.message), true))
     req.on("response", (res) => {
       const chunks: Buffer[] = []
       let size = 0
@@ -289,6 +363,7 @@ export type ProbeResult = { state: "ready"; status: number } | { state: "unhealt
 export type ProbeHealthOptions = {
   url: string
   allowedHost: string
+  allowedPort?: number
   intervalMs?: number
   timeoutMs?: number
   requestTimeoutMs?: number
@@ -301,6 +376,16 @@ export type ProbeHealthOptions = {
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
+const TERMINAL_CODES = new Set<SafeFetchErrorCode>(["host_mismatch", "bad_request", "forbidden_address"])
+
+async function isNew(check: (() => Promise<boolean>) | undefined, ms: number): Promise<boolean> {
+  if (!check) return true
+  try {
+    return (await within(check, ms)) === true
+  } catch {
+    return false
+  }
+}
 
 export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeResult> {
   const intervalMs = options.intervalMs ?? 3_000
@@ -317,16 +402,17 @@ export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeRes
   let error: string | undefined = "new container never appeared"
 
   while (true) {
-    if (!options.isNewContainer || (await options.isNewContainer())) {
+    if (await isNew(options.isNewContainer, deadline - now())) {
       try {
         const res = await safeFetch({
           url: options.url,
           allowedHost: options.allowedHost,
+          allowedPort: options.allowedPort,
           method: "GET",
           headers,
           allowedCidrs: options.allowedCidrs,
           resolve: options.resolve,
-          timeoutMs: options.requestTimeoutMs ?? 10_000,
+          timeoutMs: Math.max(1, Math.min(options.requestTimeoutMs ?? 10_000, deadline - now())),
           maxBodyBytes: 64 * 1024,
         })
         if (res.status >= 200 && res.status < 400) return { state: "ready", status: res.status }
@@ -335,7 +421,7 @@ export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeRes
       } catch (caught) {
         const capped = caught instanceof SafeFetchError ? caught.status : undefined
         if (capped !== undefined && capped >= 200 && capped < 400) return { state: "ready", status: capped }
-        if (caught instanceof SafeFetchError && (caught.code === "host_mismatch" || caught.code === "bad_request")) {
+        if (caught instanceof SafeFetchError && TERMINAL_CODES.has(caught.code)) {
           return { state: "unhealthy", error: caught.message }
         }
         status = capped

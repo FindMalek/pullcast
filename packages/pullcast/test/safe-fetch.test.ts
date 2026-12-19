@@ -67,7 +67,13 @@ async function rejectsWith(promise: Promise<unknown>, code: string) {
 
 describe("safeFetch", () => {
   test("returns 2xx with body and sends host header for the preview host", async () => {
-    const res = await safeFetch({ url: url("/ok"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK })
+    const res = await safeFetch({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+    })
     assert.equal(res.status, 200)
     assert.equal(res.body.toString(), "fine")
     assert.equal(seen.at(-1)?.headers.host, `${HOST}:${port}`)
@@ -75,20 +81,39 @@ describe("safeFetch", () => {
 
   test("returns 3xx as-is without following the redirect", async () => {
     const before = seen.length
-    const res = await safeFetch({ url: url("/redirect"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK })
+    const res = await safeFetch({
+      url: url("/redirect"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+    })
     assert.equal(res.status, 302)
     assert.equal(res.headers.location, "http://169.254.169.254/latest/meta-data")
     assert.equal(seen.length, before + 1)
   })
 
   test("returns 5xx as a response", async () => {
-    const res = await safeFetch({ url: url("/fail"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK })
+    const res = await safeFetch({
+      url: url("/fail"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+    })
     assert.equal(res.status, 503)
   })
 
   test("aborts after the total timeout", async () => {
     await rejectsWith(
-      safeFetch({ url: url("/slow"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK, timeoutMs: 100 }),
+      safeFetch({
+        url: url("/slow"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: local,
+        allowedCidrs: LOOPBACK,
+        timeoutMs: 100,
+      }),
       "timeout",
     )
   })
@@ -98,6 +123,7 @@ describe("safeFetch", () => {
       safeFetch({
         url: url("/big"),
         allowedHost: HOST,
+        allowedPort: port,
         resolve: local,
         allowedCidrs: LOOPBACK,
         maxBodyBytes: 1024 * 1024,
@@ -110,6 +136,7 @@ describe("safeFetch", () => {
     const res = await safeFetch({
       url: url("/echo"),
       allowedHost: HOST,
+      allowedPort: port,
       method: "POST",
       headers: { "x-seed-token": "s3cret", "content-type": "application/json" },
       body: '{"a":1}',
@@ -132,6 +159,7 @@ describe("safeFetch", () => {
       safeFetch({
         url: `http://evil.test:${port}/echo`,
         allowedHost: HOST,
+        allowedPort: port,
         headers: { "x-seed-token": "s3cret" },
         resolve,
         allowedCidrs: LOOPBACK,
@@ -175,7 +203,7 @@ describe("safeFetch", () => {
   for (const address of forbidden) {
     test(`refuses ${address}`, async () => {
       await rejectsWith(
-        safeFetch({ url: url("/ok"), allowedHost: HOST, resolve: resolverFor(address) }),
+        safeFetch({ url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: resolverFor(address) }),
         "forbidden_address",
       )
     })
@@ -191,7 +219,12 @@ describe("safeFetch", () => {
 
   test("refuses when any resolved address is forbidden", async () => {
     await rejectsWith(
-      safeFetch({ url: url("/ok"), allowedHost: HOST, resolve: resolverFor("93.184.216.34", "10.0.0.1") }),
+      safeFetch({
+        url: url("/ok"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: resolverFor("93.184.216.34", "10.0.0.1"),
+      }),
       "forbidden_address",
     )
   })
@@ -200,12 +233,19 @@ describe("safeFetch", () => {
     const res = await safeFetch({
       url: url("/ok"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: resolverFor("::ffff:127.0.0.1"),
       allowedCidrs: LOOPBACK,
     })
     assert.equal(res.status, 200)
     await rejectsWith(
-      safeFetch({ url: url("/ok"), allowedHost: HOST, resolve: resolverFor("10.0.0.1"), allowedCidrs: LOOPBACK }),
+      safeFetch({
+        url: url("/ok"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: resolverFor("10.0.0.1"),
+        allowedCidrs: LOOPBACK,
+      }),
       "forbidden_address",
     )
   })
@@ -215,6 +255,7 @@ describe("safeFetch", () => {
       safeFetch({
         url: url("/ok"),
         allowedHost: HOST,
+        allowedPort: port,
         resolve: resolverFor("169.254.169.254"),
         allowedCidrs: ["169.254.0.0/16"],
       }),
@@ -228,14 +269,92 @@ describe("safeFetch", () => {
       calls++
       return [{ address: calls === 1 ? "127.0.0.1" : "10.0.0.1", family: 4 }]
     }
-    const res = await safeFetch({ url: url("/ok"), allowedHost: HOST, resolve, allowedCidrs: LOOPBACK })
+    const res = await safeFetch({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve,
+      allowedCidrs: LOOPBACK,
+    })
     assert.equal(res.status, 200)
     assert.equal(res.address, "127.0.0.1")
     assert.equal(calls, 1)
   })
 
-  test("rejects bad methods, crlf in headers and host overrides", async () => {
+  test("refuses a port other than the scheme default or allowed port", async () => {
+    const before = seen.length
     const base = { url: url("/ok"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK }
+    await rejectsWith(safeFetch(base), "host_mismatch")
+    await rejectsWith(safeFetch({ ...base, allowedPort: port + 1 }), "host_mismatch")
+    await rejectsWith(safeFetch({ ...base, url: `http://${HOST}/ok`, allowedPort: port }), "host_mismatch")
+    await rejectsWith(safeFetch({ ...base, allowedPort: 70_000 }), "bad_request")
+    assert.equal(seen.length, before)
+  })
+
+  test("counts dns against the total timeout", { timeout: 2_000 }, async () => {
+    const hang: Resolver = () => new Promise(() => {})
+    await rejectsWith(
+      safeFetch({ url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: hang, timeoutMs: 100 }),
+      "timeout",
+    )
+  })
+
+  test("refuses siit and every 64:ff9b:1::/48 address, even public or allowed", () => {
+    const all = ["0.0.0.0/0", "::/0"]
+    assert.equal(isForbiddenAddress("::ffff:0:7f00:1"), true)
+    assert.equal(isForbiddenAddress("::ffff:0:5db8:d822", all), true)
+    assert.equal(isForbiddenAddress("64:ff9b:1:5db8:d822::", all), true)
+    assert.equal(isForbiddenAddress("64:ff9b:1::5db8:d822", all), true)
+  })
+
+  test("refuses cloud metadata addresses even inside an allowed cidr", () => {
+    const all = ["0.0.0.0/0", "::/0"]
+    for (const address of ["169.254.170.2", "100.100.100.200", "fd20:ce::254", "168.63.129.16", "::ffff:a83f:8110"]) {
+      assert.equal(isForbiddenAddress(address, all), true, address)
+    }
+  })
+
+  test("refuses a body on GET, DELETE and HEAD", async () => {
+    const before = seen.length
+    const base = { url: url("/echo"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
+    for (const method of ["GET", "DELETE", "HEAD"] as const) {
+      await rejectsWith(safeFetch({ ...base, method, body: "x" }), "bad_request")
+    }
+    assert.equal(seen.length, before)
+  })
+
+  test("falls back to the next validated address when connect fails", async () => {
+    const res = await safeFetch({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: resolverFor("::1", "127.0.0.1"),
+      allowedCidrs: [...LOOPBACK, "::1/128"],
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.address, "127.0.0.1")
+  })
+
+  test("wraps raw type errors as safe fetch errors", async () => {
+    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
+    await rejectsWith(safeFetch({ ...base, headers: { "x-a": "\u0100" } }), "bad_request")
+    await rejectsWith(safeFetch({ ...base, method: "POST", body: 42 as unknown as string }), "bad_request")
+    await rejectsWith(safeFetch({ ...base, allowedCidrs: [7 as unknown as string] }), "bad_request")
+    await rejectsWith(safeFetch({ ...base, resolve: async () => undefined as unknown as [] }), "dns_failed")
+  })
+
+  test("refuses basic auth over plain http", async () => {
+    const before = seen.length
+    const auth = `Basic ${Buffer.from("u:p").toString("base64")}`
+    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
+    await rejectsWith(safeFetch({ ...base, headers: { Authorization: auth } }), "bad_request")
+    const result = await probeHealth({ ...base, basicAuth: { username: "u", password: "p" } })
+    assert.equal(result.state, "unhealthy")
+    assert.equal(seen.length, before)
+  })
+
+  test("rejects bad methods, crlf in headers and host overrides", async () => {
+    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
     await rejectsWith(safeFetch({ ...base, method: "TRACE" as "GET" }), "bad_request")
     await rejectsWith(safeFetch({ ...base, headers: { "x-a": "1\r\nx-b: 2" } }), "bad_request")
     await rejectsWith(safeFetch({ ...base, headers: { "x a": "1" } }), "bad_request")
@@ -260,24 +379,24 @@ describe("probeHealth", () => {
     const result = await probeHealth({
       url: url("/redirect"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: local,
       allowedCidrs: LOOPBACK,
     })
     assert.deepEqual(result, { state: "ready", status: 302 })
   })
 
-  test("retries until healthy and sends basic auth", async () => {
+  test("retries until healthy", async () => {
     healthyAfter = 2
     const result = await probeHealth({
       url: url("/flaky"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: local,
       allowedCidrs: LOOPBACK,
-      basicAuth: { username: "u", password: "p" },
       ...clock(),
     })
     assert.deepEqual(result, { state: "ready", status: 200 })
-    assert.equal(seen.at(-1)?.headers.authorization, `Basic ${Buffer.from("u:p").toString("base64")}`)
   })
 
   test("unhealthy with the last status after the timeout", async () => {
@@ -285,6 +404,7 @@ describe("probeHealth", () => {
     const result = await probeHealth({
       url: url("/fail"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: local,
       allowedCidrs: LOOPBACK,
       intervalMs: 3000,
@@ -301,6 +421,7 @@ describe("probeHealth", () => {
     const result = await probeHealth({
       url: url("/ok"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: local,
       allowedCidrs: LOOPBACK,
       isNewContainer: async () => ++checks >= 3,
@@ -311,11 +432,58 @@ describe("probeHealth", () => {
     assert.equal(seen.length - before, 1)
   })
 
+  test("bounds a hanging new-container check by the deadline", { timeout: 2_000 }, async () => {
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      isNewContainer: () => new Promise(() => {}),
+      timeoutMs: 100,
+    })
+    assert.equal(result.state, "unhealthy")
+  })
+
+  test("a throwing new-container check means not new yet", async () => {
+    let checks = 0
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      isNewContainer: async () => {
+        if (++checks < 2) throw new Error("docker down")
+        return true
+      },
+      ...clock(),
+    })
+    assert.deepEqual(result, { state: "ready", status: 200 })
+  })
+
+  test("stops on a forbidden address instead of retrying", async () => {
+    let resolved = 0
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: async () => {
+        resolved++
+        return [{ address: "10.0.0.1", family: 4 }]
+      },
+      ...clock(),
+    })
+    assert.equal(result.state, "unhealthy")
+    assert.equal(resolved, 1)
+  })
+
   test("unhealthy when the new container never appears", async () => {
     const before = seen.length
     const result = await probeHealth({
       url: url("/ok"),
       allowedHost: HOST,
+      allowedPort: port,
       resolve: local,
       allowedCidrs: LOOPBACK,
       isNewContainer: async () => false,
