@@ -115,6 +115,9 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  ALTER TABLE pull_requests ADD COLUMN base_branch TEXT;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

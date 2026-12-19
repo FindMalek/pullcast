@@ -332,3 +332,11 @@ test("a config that moves to another provider tears the app down there, then dep
   )
   assert.match(h.comment(), /\| web \| Ready \| \[web-shop-pr12\.other\.test\]/)
 })
+
+test("the app spec names the base repo and branch, for providers that build from git", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  const [app] = [...h.fake.apps.values()]
+  assert.deepEqual(app?.spec.git, { repository: "acme/shop", branch: "main" })
+})
