@@ -20,7 +20,7 @@ Pullcast gives every pull request a Vercel-style preview comment on a self-hoste
 4. A check run and a GitHub deployment per app; inactive and provider resources deleted on PR close.
 5. A live build log page streaming provider logs over SSE.
 6. `pullcast.config.ts` with `definePreview()`: apps, ports, env, fields, HTTP hooks, plugins.
-7. `npx pullcast init` that detects apps, writes config, checks the provider connection.
+7. `npx pullcast init` that detects apps and writes config; `pullcast doctor` checks it.
 8. Landing page and docs site in findplate's docs style.
 
 Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying fork PRs without approval; k8s/Vercel/Railway/Fly adapters; per-PR databases; executing repo code on the server. After launch: Lighthouse and bundle-size plugins, compose apps, affected-only rebuilds.
@@ -29,7 +29,7 @@ Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying
 
 Operator, once: deploy `ghcr.io/findmalek/pullcast` with a volume for SQLite; first boot prints a one-time setup token; open `/setup?token=<token>`, which posts a GitHub App manifest (one click creates the App); add a provider connection (Dokploy URL, API key, optional `serverId`, wildcard domain, allowlist of installations/repos). After setup the admin page requires GitHub sign-in as the App owner.
 
-Repo owner, once: install the App; `npx pullcast init` detects apps, writes explicit `apps` in `pullcast.config.ts`, calls `/api/doctor`; open a PR with the config, it previews itself. A repo with no config gets nothing.
+Repo owner, once: install the App; `npx pullcast init` detects apps and writes explicit `apps` in `pullcast.config.ts`, `pullcast doctor` checks it; open a PR with the config, it previews itself. A repo with no config gets nothing.
 
 Every PR: comment with every app `Queued` (with queue position) and a check run per app; each app builds (`Building` with live logs, then `Ready` or `Failed` with log tail); after Ready the stable URL serves the new commit, HTTP hooks run, fields fill in; a new push replaces any queued build, a running build finishes first then the newest commit deploys; on close, queued jobs drop, running builds finish, then everything is deleted and the comment says `Torn down`.
 
