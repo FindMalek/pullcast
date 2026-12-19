@@ -2,9 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
-import { createLogger } from "../../src/server/log.ts"
-import { createLogService } from "../../src/server/logs/service.ts"
-import { repository, setup, sha } from "./harness.ts"
+import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
 
@@ -303,25 +301,31 @@ test("a lost build of a commit the pr moved past is not resubmitted", async () =
   )
 })
 
-test("a private repo's check run and comment link the build's signed log page", async () => {
-  const h = setup({
-    private: true,
-    logs: (db, provider, now) =>
-      createLogService({
-        db,
-        key: Buffer.alloc(32, 1),
-        publicUrl: "https://pullcast.test",
-        adapter: () => provider,
-        secret: () => undefined,
-        log: createLogger(() => {}),
-        now,
-      }),
-  })
+test("a pr converted to draft is skipped again", async () => {
+  const h = setup()
   h.pr("opened", 12, sha(1))
   await h.run()
   h.fake.drain()
   await h.run()
-  const link = (h.gh.check("web", sha(1)) as { details_url?: string } | undefined)?.details_url ?? ""
-  assert.match(link, /^https:\/\/pullcast\.test\/logs\/[\w-]+\.[\w-]{43}$/)
-  assert.ok(h.comment().includes(link), "the comment links the same page")
+  h.pr("converted_to_draft", 12, sha(1), { draft: true })
+  await h.run()
+  assert.match(h.comment(), /\| web \| Skipped \(draft\) \|/)
+})
+
+test("a config that moves to another provider tears the app down there, then deploys on the new one", async () => {
+  const h = setup({ configs: (at) => ({ ...config, provider: at === sha(2) ? "other" : "keep" }) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  h.other.drain()
+  await h.run()
+  assert.equal(h.fake.apps.size, 0)
+  assert.deepEqual(
+    h.other.deploys.map((d) => d.sha),
+    [sha(2)],
+  )
+  assert.match(h.comment(), /\| web \| Ready \| \[web-shop-pr12\.other\.test\]/)
 })
