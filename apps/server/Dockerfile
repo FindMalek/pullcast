@@ -1,5 +1,6 @@
 # Build context is the repo root: docker build -f apps/server/Dockerfile -t pullcast .
-FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
+# The build output is plain JavaScript, so the builder runs natively and only the runtime stage is per platform.
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 RUN npm install -g pnpm@12.16.1
 WORKDIR /app
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json tsconfig.base.json ./
