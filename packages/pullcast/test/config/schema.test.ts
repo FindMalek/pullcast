@@ -493,7 +493,10 @@ test("hosts are collected for apps named in hook paths, hook headers and field v
       d: app(),
       a: app({
         hooks: {
-          afterDeploy: { request: "POST /seed", headers: { "x-seed-key": { secret: "SEED_KEY" }, "x-origin": "{{ apps.b.url }}" } },
+          afterDeploy: {
+            request: "POST /seed",
+            headers: { "x-seed-key": { secret: "SEED_KEY" }, "x-origin": "{{ apps.b.url }}" },
+          },
           beforeTeardown: { request: "DELETE /{{apps.c.url}}" },
         },
         fields: [new FunctionMarker("() => []", 1), { label: "D", value: "{{apps.d.url}}/admin" }],
