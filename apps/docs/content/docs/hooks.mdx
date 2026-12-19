@@ -1,6 +1,6 @@
 ---
 title: Hooks
-description: Declarative HTTP requests to the preview after each deploy and before teardown.
+description: Declarative HTTP requests to the preview after each deploy and before teardown (M2).
 ---
 
 <Callout title="Coming in M2">HTTP hooks and the fields they fill in ship in M2.</Callout>
@@ -31,9 +31,11 @@ web: {
 
 ## The request
 
-`request` is `"<METHOD> <path>"`. There is no host: the request always goes to the app's own preview host. That is why there is no hook after teardown: by then the host is gone. Header values can be strings, templates or `{ secret: "NAME" }`.
+`request` is `"<METHOD> <path>"` with `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. There is no host: the request always goes to the app's own preview host. That is why there is no hook after teardown: by then the host is gone.
 
-The response, if it is JSON, becomes `{{hooks.<name>.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`.
+The path starts with a single `/` (never `//` or `/\`) and uses letters, digits, `._~%/-` and templates such as `{{pr}}`, with an optional `?query` that may also use `=&+,`. Header values can be strings, templates or `{ secret: "NAME" }`. Header names are case-insensitive, so each may appear once. Framing, hop-by-hop, proxy and cookie headers are refused: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Forwarded`, `Cookie`, `Proxy-*` and `X-Forwarded-*`, as are `__proto__`, `constructor` and `prototype`.
+
+The `afterDeploy` response, if it is JSON, becomes `{{hooks.afterDeploy.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`.
 
 ## Rules
 

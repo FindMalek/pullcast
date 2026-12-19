@@ -9,13 +9,13 @@ Pullcast deploys code from pull requests onto your server. The design starts fro
 
 | Threat | Defence |
 | --- | --- |
-| Someone claims a fresh server | `/setup` and admin need a one-time token from the container log; afterwards GitHub sign-in as the App owner. |
-| Forged webhooks | HMAC-SHA256 signature, compared in constant time. |
-| PR code on the server | None runs. Config is data, hooks are HTTP to the preview. |
-| Forged sticky comment | State is read only from comments authored by this App; provider ids are never read from a comment. |
-| Hostile field values | Markdown escaped, mentions neutralised, links only to the preview host, length and count caps. |
-| Git credentials | The archive is fetched with a 1-hour installation token and uploaded as a zip; the provider never sees a token. |
-| Secrets | Never in the comment, masked in log streams, encrypted at rest, shown on the log page (M2) only after sign-in. |
+| Someone claims a fresh server | M1. `/setup` and admin need a one-time token from the container log; afterwards GitHub sign-in as the App owner. |
+| Forged webhooks | M1. HMAC-SHA256 signature, compared in constant time. |
+| PR code on the server | None runs. Config is read as data (the evaluator is on main), hooks (M2) are HTTP to the preview. |
+| Forged sticky comment | M1. State is read only from comments authored by this App; provider ids are never read from a comment. |
+| Hostile field values | M1 renderer, fields in M2. Markdown escaped, mentions neutralised, links only to the preview host, length and count caps. |
+| Git credentials | M1. The archive is fetched with a 1-hour installation token and uploaded as a zip; the provider never sees a token. |
+| Secrets | M1. Never in the comment, masked in log streams, encrypted at rest, shown on the log page (M2) only after sign-in. |
 | Log links | M2 ([#16](https://github.com/FindMalek/pullcast/issues/16)). HMAC-signed, valid 14 days. Public repos also require sign-in. |
 | Private-repo previews | Opt-in `protect: true` puts basic auth in front; credentials are on the log page (M2). |
 | Runaway cost | M2 ([#15](https://github.com/FindMalek/pullcast/issues/15)). Per server: 20 live previews, 1 build in flight, 512 MB per app by default, drafts and bots skipped, 14-day idle sweep. |
@@ -26,19 +26,19 @@ Fork PRs are `Skipped` and use the base branch's config. A user with write acces
 
 ## Connection allowlist
 
-A provider connection lists which installations and repos may use it. Installing the App on a repo doesn't give that repo your server.
+A provider connection (M1) lists which installations and repos may use it. Installing the App on a repo doesn't give that repo your server.
 
 ## Hooks
 
-Hook requests go only to the app's preview host, connected by IP after one DNS lookup (no rebinding), never follow redirects, refuse private and loopback addresses unless the operator allows a range, and cap the response at 16 KB and 30 seconds. Secret headers go nowhere else. The health probe follows the same rules.
+Hook requests (M2) go only to the app's preview host, connected by IP after one DNS lookup (no rebinding), never follow redirects, refuse private and loopback addresses unless the operator allows a range, and cap the response at 16 KB and 30 seconds. Secret headers go nowhere else. The health probe follows the same rules.
 
 ## Same-site previews
 
-Previews often live under the same registrable domain as the server, which makes them same-site. Pullcast:
+Previews often live under the same registrable domain as the server, which makes them same-site. From M1, Pullcast:
 
 - uses `__Host-` host-only cookies for the session and OAuth state
 - rejects non-GET and API requests unless `Sec-Fetch-Site: same-origin` (an Origin check when the header is missing)
-- exempts only the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links
+- exempts only the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links (M2)
 - uses CSRF tokens on mutations and sends no CORS headers
 
 A separate registrable domain for previews is still recommended.
@@ -49,7 +49,7 @@ Previews run on the provider's network next to whatever else runs there. Put pre
 
 ## Encryption at rest
 
-The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory. That file sits in the same volume as the database, so a backup of the volume holds both the encrypted data and the key that opens it; set `PULLCAST_SECRET_KEY` and store it elsewhere if that matters to you.
+From M1, the App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory. That file sits in the same volume as the database, so a backup of the volume holds both the encrypted data and the key that opens it; set `PULLCAST_SECRET_KEY` and store it elsewhere if that matters to you.
 
 ## Reporting a vulnerability
 
