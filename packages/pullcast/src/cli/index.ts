@@ -1,6 +1,15 @@
 #!/usr/bin/env node
-const USAGE =
-  "usage: pullcast serve\n\nenv: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY"
+import { doctor } from "./doctor.ts"
+import { init } from "./init.ts"
+
+const USAGE = `usage: pullcast <command>
+
+  init     find the apps in this repo and write pullcast.config.ts
+  doctor   check pullcast.config.ts
+  serve    run the Pullcast server
+
+pullcast <command> --help for its options.
+serve env: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY`
 const SERVE_NODE_MAJOR = 26
 
 async function serve(): Promise<void> {
@@ -33,8 +42,19 @@ async function serve(): Promise<void> {
   process.once("SIGINT", shutdown)
 }
 
-const [command] = process.argv.slice(2)
-if (command === "serve") {
+const [command, ...rest] = process.argv.slice(2)
+const local = command === "init" ? init : command === "doctor" ? doctor : undefined
+if (local) {
+  local(rest, process.cwd()).then(
+    (code) => {
+      process.exitCode = code
+    },
+    (error: unknown) => {
+      console.error(`pullcast ${command} failed: ${error instanceof Error ? error.message : String(error)}`)
+      process.exitCode = 1
+    },
+  )
+} else if (command === "serve") {
   serve().catch((error: unknown) => {
     console.error(`pullcast serve failed: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(1)
