@@ -1,0 +1,84 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import type { BuildLogKey, BuildLogs } from "../../src/orchestrator/index.ts"
+import { createLogger } from "../../src/server/log.ts"
+import { createLogService } from "../../src/server/logs/service.ts"
+import { config, setup, sha } from "./harness.ts"
+
+const realLogs = (db: Parameters<typeof createLogService>[0]["db"], provider: unknown, now: () => number) =>
+  createLogService({
+    db,
+    key: Buffer.alloc(32, 1),
+    publicUrl: "https://pullcast.test",
+    adapter: () => provider as never,
+    secret: () => undefined,
+    log: createLogger(() => {}),
+    now,
+  })
+
+const detailsUrl = (h: ReturnType<typeof setup>) =>
+  (h.gh.check("web", sha(1)) as { details_url?: string } | undefined)?.details_url
+
+test("a private repo's check run and comment link the build's signed log page", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  const link = detailsUrl(h) ?? ""
+  assert.match(link, /^https:\/\/pullcast\.test\/logs\?t=[\w-]+\.[\w-]{43}$/)
+  assert.ok(h.comment().includes(link), "the comment links the same page")
+})
+
+test("a public repo gets no log link anywhere", async () => {
+  const h = setup({ logs: realLogs })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.gh.check("web", sha(1))?.conclusion, "success")
+  assert.equal(detailsUrl(h), undefined)
+  assert.doesNotMatch(h.comment(), /\/logs/)
+})
+
+test("the log service hears of each build with its secret env names, and of its end", async () => {
+  const calls: { kind: string; key: BuildLogKey; secretNames?: string[] }[] = []
+  const logs: BuildLogs = {
+    started: (build) => calls.push({ kind: "started", key: build, secretNames: build.secretNames }),
+    finished: (key) => calls.push({ kind: "finished", key }),
+    link: () => undefined,
+  }
+  const web = { ...config.apps.web!, env: { DB_URL: { secret: "DB_URL" }, MODE: "preview" } }
+  const h = setup({
+    logs: () => logs,
+    secret: (_repo, name) => (name === "DB_URL" ? "postgres://u:p@db/x" : undefined),
+    configs: () => ({ ...config, apps: { web } }),
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.deepEqual(
+    calls.map((c) => c.kind),
+    ["started", "finished"],
+  )
+  assert.deepEqual(calls[0]?.secretNames, ["DB_URL"])
+  const pick = ({ repoId, pr, app, sha, submittedAt }: BuildLogKey) => ({ repoId, pr, app, sha, submittedAt })
+  assert.deepEqual(pick(calls[1]!.key), pick(calls[0]!.key))
+})
+
+test("a failing log service never stops a deploy", async () => {
+  const boom = () => {
+    throw new Error("log store down")
+  }
+  const h = setup({ private: true, logs: () => ({ started: boom, finished: boom, link: boom }) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.gh.check("web", sha(1))?.conclusion, "success")
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.ok(h.lines.some((line) => line.includes("build log not started")))
+  assert.ok(h.lines.some((line) => line.includes("build log not finished")))
+  assert.ok(h.lines.some((line) => line.includes("log link not signed")))
+})

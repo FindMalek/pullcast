@@ -137,6 +137,7 @@ export function setup(
     lostAfterMs?: number
     configs?: (sha: string) => PreviewConfig | null
     private?: boolean
+    secret?: (repoId: number, name: string) => string | undefined
     logs?: (db: DatabaseSync, provider: ProviderAdapter, now: () => number) => BuildLogs
   } = {},
 ) {
@@ -161,6 +162,7 @@ export function setup(
     now,
     instance: "abc123",
     ...(logs ? { logs } : {}),
+    ...(options.secret ? { secret: options.secret } : {}),
     ...(options.lostAfterMs ? { lostAfterMs: options.lostAfterMs } : {}),
     github: (id, signal) => app.installation(id, signal),
     config: {

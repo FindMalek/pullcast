@@ -111,7 +111,6 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
-  // v6 (#16); v3 is #78, v4 #77, v5 #80.
   `
   ALTER TABLE pull_requests ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
   CREATE TABLE build_logs (

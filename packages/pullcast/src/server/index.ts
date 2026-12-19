@@ -37,6 +37,15 @@ export interface ServeOptions {
 /** Server-wide secrets that must never show in a build log. */
 const APP_SECRET_NAMES = ["webhook_secret", "private_key", "client_secret"]
 
+function trustedProxies(value: string | undefined): number {
+  if (value === undefined || value === "") return 0
+  const count = Number(value)
+  if (!Number.isInteger(count) || count < 0 || count > 10) {
+    throw new Error("PULLCAST_TRUSTED_PROXIES must be a whole number of proxies from 0 to 10")
+  }
+  return count
+}
+
 /** The log link key lives in the secret store, so rotating the store key rotates nothing else. */
 function logLinkKey(secrets: SecretStore): Buffer {
   const stored = secrets.get("app", "log_link_key")
@@ -69,6 +78,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       db,
       key: logLinkKey(secrets),
       publicUrl: env.PULLCAST_PUBLIC_URL ?? "",
+      trustedProxies: trustedProxies(env.PULLCAST_TRUSTED_PROXIES),
       adapter: (connection) => options.logAdapter?.(connection),
       secret: (repoId, name) => secrets.get(`repo:${repoId}`, name),
       globalSecrets: () =>
