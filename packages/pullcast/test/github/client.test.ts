@@ -168,3 +168,13 @@ test("a private key stored with literal \\n escapes still signs", async () => {
   const [header, payload, signature] = app.jwt().split(".") as [string, string, string]
   assert.ok(verify("sha256", Buffer.from(`${header}.${payload}`), keys.publicKey, Buffer.from(signature, "base64url")))
 })
+
+test("an installation client bound to an aborted signal makes no request", async () => {
+  const { app, apiCalls } = fakeGitHub([() => ({ body: {} })])
+  const controller = new AbortController()
+  const client = app.installation(7, controller.signal)
+  await client.request("GET", "/repos/acme/shop")
+  controller.abort(new Error("job timed out"))
+  await assert.rejects(client.request("GET", "/repos/acme/shop"), /job timed out/)
+  assert.equal(apiCalls().length, 1)
+})

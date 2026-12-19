@@ -1,0 +1,75 @@
+import type { DatabaseSync } from "node:sqlite"
+import type { GitHubClient } from "../github/index.ts"
+import type { ProbeHealthOptions, ProbeResult } from "../net/safe-fetch.ts"
+import type { ProviderAdapter } from "../providers/index.ts"
+import type { JobStore } from "../server/jobs.ts"
+import type { Logger } from "../server/log.ts"
+
+export interface RepoCoords {
+  id: number
+  owner: string
+  name: string
+  installationId: number
+}
+
+export type EnvValue = string | { secret: string; buildArg?: boolean }
+
+export interface AppConfig {
+  build: { dockerfile: string; context?: string } | { static: string }
+  port: number
+  health?: string
+  memory?: string
+  env?: Record<string, EnvValue>
+  dependsOn?: string[]
+}
+
+/** The validated data of `pullcast.config.ts`; functions are already dropped by the evaluator. */
+export interface PreviewConfig {
+  provider: string
+  skip?: { drafts?: boolean; bots?: boolean; paths?: string[] }
+  apps: Record<string, AppConfig>
+}
+
+/** Reads and evaluates the config at `sha`; null when the repo has none, so the PR gets no preview. */
+export interface ConfigLoader {
+  load(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<PreviewConfig | null>
+}
+
+/** A zip of the repo at `sha`, symlinks resolved, ready for `ProviderAdapter.deploy`. */
+export interface SourceFetcher {
+  fetch(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<Uint8Array>
+}
+
+/** A provider connection set up by the operator. One connection is one provider server and one build queue. */
+export interface Connection {
+  adapter: ProviderAdapter
+  /** Wildcard domain previews live under, e.g. `preview.example.com`. */
+  domain: string
+  /** Live preview apps the server may hold; spec default 20. */
+  maxLiveApps?: number
+}
+
+export interface OrchestratorOptions {
+  db: DatabaseSync
+  jobs: JobStore
+  log: Logger
+  /** 6-char id minted at setup; part of every provider app name. */
+  instance: string
+  github: (installationId: number, signal: AbortSignal) => GitHubClient
+  config: ConfigLoader
+  source: SourceFetcher
+  connection: (name: string) => Connection | undefined
+  /** The operator's allowlist; defaults to allowing every repo. */
+  allowConnection?: (name: string, repo: RepoCoords) => boolean
+  secret?: (repoId: number, name: string) => string | undefined
+  probe?: (options: ProbeHealthOptions) => Promise<ProbeResult>
+  /** Extra options for every health probe (allowed private ranges, resolver). */
+  probeOptions?: Partial<ProbeHealthOptions>
+  now?: () => number
+  pollMs?: number
+  commentDebounceMs?: number
+  /** A submitted build with no provider trace for this long is `lost`; spec minimum 30 min. */
+  lostAfterMs?: number
+  /** A build running this long is flagged in the log; it keeps running. */
+  stuckAfterMs?: number
+}
