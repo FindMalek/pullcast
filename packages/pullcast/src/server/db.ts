@@ -1,8 +1,12 @@
 import { chmodSync, closeSync, openSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 
-const MIGRATIONS: readonly string[] = [
-  `
+/**
+ * Keyed by schema version. Open PRs each claim a version, so one can land before a lower one: every version is
+ * applied once whether or not the ones below it ran, which needs migrations that do not depend on each other.
+ */
+export const MIGRATIONS: Readonly<Record<number, string>> = {
+  1: `
   CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value BLOB NOT NULL
@@ -47,7 +51,7 @@ const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (scope, name)
   );
   `,
-  `
+  2: `
   DROP TABLE previews;
   CREATE TABLE pull_requests (
     repo_id INTEGER NOT NULL,
@@ -111,12 +115,12 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
-  `
+  5: `
   CREATE INDEX deliveries_received ON deliveries (received_at);
   CREATE INDEX deliveries_job ON deliveries (job_id);
   CREATE INDEX jobs_finished ON jobs (status, updated_at);
   `,
-]
+}
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE")
@@ -150,16 +154,31 @@ export function openDatabase(path: string): DatabaseSync {
   return db
 }
 
-function migrate(db: DatabaseSync): void {
-  const row = db.prepare("PRAGMA user_version").get() as { user_version: number }
-  const current = row.user_version
-  if (current > MIGRATIONS.length) {
-    throw new Error(`database schema v${current} is newer than this pullcast (v${MIGRATIONS.length}); upgrade pullcast`)
+export function migrate(db: DatabaseSync, migrations: Readonly<Record<number, string>> = MIGRATIONS): void {
+  const versions = Object.keys(migrations)
+    .map(Number)
+    .sort((a, b) => a - b)
+  const latest = versions.at(-1) ?? 0
+  const current = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version
+  if (current > latest) {
+    throw new Error(`database schema v${current} is newer than this pullcast (v${latest}); upgrade pullcast`)
   }
-  for (let version = current; version < MIGRATIONS.length; version++) {
+  const readApplied = (): number[] => {
+    if (current === 0) return []
+    const row = db.prepare("SELECT value FROM meta WHERE key = 'migrations'").get() as { value: string } | undefined
+    // Databases from before this record ran every version up to user_version.
+    return row ? JSON.parse(String(row.value)) : versions.filter((v) => v <= current)
+  }
+  const applied = new Set(readApplied())
+  for (const version of versions) {
+    if (applied.has(version)) continue
     transaction(db, () => {
-      db.exec(MIGRATIONS[version]!)
-      db.exec(`PRAGMA user_version = ${version + 1}`)
+      db.exec(migrations[version]!)
+      applied.add(version)
+      db.prepare(
+        "INSERT INTO meta (key, value) VALUES ('migrations', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      ).run(JSON.stringify([...applied].sort((a, b) => a - b)))
+      db.exec(`PRAGMA user_version = ${Math.max(current, version)}`)
     })
   }
 }
