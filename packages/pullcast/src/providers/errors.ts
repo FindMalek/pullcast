@@ -1,0 +1,40 @@
+export class ProviderError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = new.target.name
+  }
+}
+
+/** The app or deployment does not exist on the provider. */
+export class NotFoundError extends ProviderError {}
+
+export class RateLimitedError extends ProviderError {
+  readonly retryAfterMs: number | undefined
+
+  constructor(message: string, retryAfterMs?: number, options?: ErrorOptions) {
+    super(message, options)
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+/** Dokploy buffers the whole upload, so archives above the limit are refused before upload. */
+export class ArchiveTooLargeError extends ProviderError {
+  readonly bytes: number
+  readonly limit: number
+
+  constructor(bytes: number, limit: number) {
+    super(`archive is ${bytes} bytes, the provider accepts at most ${limit}`)
+    this.bytes = bytes
+    this.limit = limit
+  }
+}
+
+/** Another app on the provider already serves the host; Traefik would split traffic between them. */
+export class HostConflictError extends ProviderError {
+  readonly host: string
+
+  constructor(host: string, owner: string) {
+    super(`host ${host} is already used by ${owner}`)
+    this.host = host
+  }
+}
