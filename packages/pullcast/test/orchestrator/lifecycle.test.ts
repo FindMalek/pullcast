@@ -264,3 +264,39 @@ test("a build the provider calls lost is only torn down after the bounded wait",
   assert.ok(fake.calls.includes("teardown"))
   assert.equal(fake.deploys.length, 1)
 })
+
+test("a provider busy with the app gets the upload again later", async () => {
+  const fake = new FakeProvider()
+  let calls = 0
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
+      if (++calls === 1) throw Object.assign(new Error("a build of this app is still queued"), { name: "BusyError" })
+      return fake.deploy(ref, source)
+    },
+  })
+  const h = setup({ provider })
+  h.pr("opened", 12, sha(1))
+  await h.run(10)
+  assert.equal(calls, 2)
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+})
+
+test("a lost build of a commit the pr moved past is not resubmitted", async () => {
+  const fake = new FakeProvider()
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async status(ref: DeployRef) {
+      return ref.sha === sha(1) ? { state: "lost" as const } : fake.status(ref)
+    },
+  })
+  const h = setup({ provider, lostAfterMs: 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.run(3)
+  h.pr("synchronize", 12, sha(2))
+  await h.run(40)
+  assert.deepEqual(
+    fake.deploys.map((d) => d.sha),
+    [sha(1), sha(2)],
+  )
+})

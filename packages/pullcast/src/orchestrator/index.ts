@@ -45,7 +45,8 @@ const WRITE_PERMISSIONS = new Set(["admin", "maintain", "write"])
 const FORK_WARNING = "approved fork commit: it builds with the base config's env and secrets"
 
 type SkipReason = NonNullable<AppRow["skip_reason"]>
-type Container = string | { id: string; running: boolean; healthy?: boolean }
+type Container =
+  string | { id: string; running: boolean; healthy?: boolean; health?: "healthy" | "unhealthy" | "starting" | "none" }
 
 export interface Orchestrator {
   handler: JobHandler
@@ -59,12 +60,21 @@ function cancelsQueued(adapter: ProviderAdapter): boolean {
   return adapter.cancel !== undefined && (caps.cancelQueued ?? caps.cancel ?? false)
 }
 
-/** The build serves once a container that was not there before deploy runs and is not unhealthy. */
+/**
+ * The build serves once a container that was not there before deploy is running and not unhealthy; with a
+ * healthcheck it must have passed it (`starting` does not count).
+ */
 function newContainerUp(current: readonly Container[], before: readonly string[]): boolean {
-  return current.some((c) =>
-    typeof c === "string" ? !before.includes(c) : !before.includes(c.id) && c.running && c.healthy !== false,
-  )
+  return current.some((c) => {
+    if (typeof c === "string") return !before.includes(c)
+    if (before.includes(c.id) || !c.running) return false
+    if (c.health !== undefined) return c.health === "healthy" || c.health === "none"
+    return c.healthy !== false
+  })
 }
+
+/** The provider refused the upload because a build of the app is still queued or running: nothing was sent. */
+const isBusy = (error: unknown): boolean => error instanceof Error && error.name === "BusyError"
 
 /** The commit an app waits to build, when no build of it was submitted yet. */
 const unsubmitted = (row: AppRow): string | null =>
@@ -419,6 +429,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       deployed = await adapter.deploy(ref, { sha, archive }, signal)
     } catch (error) {
       if (error instanceof ArchiveTooLargeError) return fail(mine, sha, error)
+      if (isBusy(error)) {
+        store.update(mine, { flight: null, status: "queued" })
+        log.info("provider busy with this app; retrying later", { app: ref.name, sha })
+        return
+      }
       throw error
     }
     // Saved even when this job already timed out: the ref is what lets the retry follow the build.
@@ -500,7 +515,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const superseded = row.teardown === 1 || row.target_sha !== flight.sha
     // A cancel we asked for only drops the build when the app still wants another commit.
     const dropped = (status.state === "lost" || status.state === "canceled") && (!flight.cancelRequested || !superseded)
-    if (dropped && row.resubmitted === 0 && row.teardown === 0) {
+    // Only a lost build of the commit the PR still wants is worth resubmitting; a stale sha never goes up again.
+    if (dropped && row.resubmitted === 0 && row.teardown === 0 && row.target_sha === flight.sha) {
       log.warn("build lost; resubmitting the same commit once", { app: row.app, sha: flight.sha, state: status.state })
       return submit(connection, row, flight.sha, signal, true)
     }
