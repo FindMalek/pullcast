@@ -6,7 +6,7 @@ import type { Hono } from "hono"
 import { transaction } from "./db.ts"
 import type { Logger } from "./log.ts"
 import type { SecretStore } from "./secrets.ts"
-import { clearCookie, escapeHtml, page, randomToken, readCookie, requestOrigin, safeEqual, setCookie } from "./web.ts"
+import { clearCookie, escapeHtml, page, randomToken, readCookie, safeEqual, setCookie } from "./web.ts"
 
 const TOKEN_FILE = "setup-token"
 const STATE_COOKIE = "pullcast_setup"
@@ -162,7 +162,15 @@ export function mountSetup(app: Hono, options: SetupOptions): void {
     const org = c.req.query("org")?.trim() || undefined
     if (org !== undefined && !ACCOUNT.test(org)) return page("Invalid organization", "<p>Not a GitHub login.</p>", 400)
 
-    const publicUrl = options.envPublicUrl ?? requestOrigin(c.req.raw)
+    // No fallback to the request's Host: it would let whoever reaches the port choose the App's webhook URL.
+    const publicUrl = options.envPublicUrl
+    if (!publicUrl) {
+      return page(
+        "Set PULLCAST_PUBLIC_URL first",
+        "<p>The App's webhook, setup and sign-in URLs come from <code>PULLCAST_PUBLIC_URL</code>, the https address GitHub and your browser use for this server, for example <code>https://pullcast.example.com</code>. Set it and restart, then open this link again.</p>",
+        503,
+      )
+    }
     const manifest = buildManifest(publicUrl, instanceId(secrets))
     const state = randomToken()
     const target = org ? `${GITHUB}/organizations/${org}/settings/apps/new` : `${GITHUB}/settings/apps/new`
@@ -182,7 +190,6 @@ ${
     ? ""
     : `<p class="err">This address is not https. Browsers drop the setup and sign-in cookies on plain http, so put the server behind TLS first.</p>`
 }
-${options.envPublicUrl ? "" : `<p class="note">PULLCAST_PUBLIC_URL is not set, so the address above comes from this request. Set it if that is not how GitHub reaches this server.</p>`}
 <form method="post" action="${escapeHtml(`${target}?state=${state}`)}">
 <input type="hidden" name="manifest" value="${escapeHtml(JSON.stringify(manifest))}">
 <button type="submit">Create the GitHub App on ${org ? escapeHtml(org) : "my account"}</button>
@@ -225,6 +232,8 @@ ${options.envPublicUrl ? "" : `<p class="note">PULLCAST_PUBLIC_URL is not set, s
         502,
       )
     }
+    const publicUrl = options.envPublicUrl
+    if (!publicUrl) return page("Set PULLCAST_PUBLIC_URL first", "<p>Set it and restart.</p>", 503)
     const conversion = res.ok ? asConversion(await res.json().catch(() => undefined)) : undefined
     if (!conversion) {
       log.warn("app manifest conversion failed", { status: res.status })
@@ -235,35 +244,53 @@ ${options.envPublicUrl ? "" : `<p class="note">PULLCAST_PUBLIC_URL is not set, s
       )
     }
 
-    const publicUrl = options.envPublicUrl ?? requestOrigin(c.req.raw)
-    const stored = transaction(options.db, () => {
-      if (isConfigured(secrets)) return false
-      const values: AppConfig = {
-        id: String(conversion.id),
-        slug: conversion.slug,
-        name: conversion.name,
-        htmlUrl: conversion.html_url,
-        ownerLogin: conversion.owner.login,
-        ownerId: conversion.owner.id,
-        ownerType: conversion.owner.type,
-        clientId: conversion.client_id,
-        clientSecret: conversion.client_secret,
-        privateKey: conversion.pem,
-        webhookSecret: conversion.webhook_secret,
-        publicUrl,
-      }
-      // id last: isConfigured keys off it.
-      for (const [field, name] of Object.entries(FIELDS)) {
-        if (field !== "id") secrets.set("app", name, String(values[field as keyof AppConfig]))
-      }
-      secrets.set("app", "id", values.id)
-      return true
-    })
+    const deleteUrl =
+      conversion.owner.type === "Organization"
+        ? `${GITHUB}/organizations/${encodeURIComponent(conversion.owner.login)}/settings/apps/${encodeURIComponent(conversion.slug)}/advanced`
+        : `${GITHUB}/settings/apps/${encodeURIComponent(conversion.slug)}/advanced`
+    const orphan = (why: string) =>
+      `<p>${why} The App <strong>${escapeHtml(conversion.slug)}</strong> still exists on GitHub; delete it at <a href="${escapeHtml(deleteUrl)}">${escapeHtml(deleteUrl)}</a> (Danger zone, Delete GitHub App).</p>`
+    let stored: boolean
+    try {
+      stored = transaction(options.db, () => {
+        if (isConfigured(secrets)) return false
+        const values: AppConfig = {
+          id: String(conversion.id),
+          slug: conversion.slug,
+          name: conversion.name,
+          htmlUrl: conversion.html_url,
+          ownerLogin: conversion.owner.login,
+          ownerId: conversion.owner.id,
+          ownerType: conversion.owner.type,
+          clientId: conversion.client_id,
+          clientSecret: conversion.client_secret,
+          privateKey: conversion.pem,
+          webhookSecret: conversion.webhook_secret,
+          publicUrl,
+        }
+        // id last: isConfigured keys off it.
+        for (const [field, name] of Object.entries(FIELDS)) {
+          if (field !== "id") secrets.set("app", name, String(values[field as keyof AppConfig]))
+        }
+        secrets.set("app", "id", values.id)
+        return true
+      })
+    } catch (error) {
+      log.error("storing the github app failed", { appId: conversion.id, slug: conversion.slug, error })
+      return page(
+        "Could not store the App",
+        orphan(
+          "GitHub created the App, but this server failed to save its credentials, and they can't be fetched again.",
+        ),
+        500,
+        [clearCookie(STATE_COOKIE)],
+      )
+    }
     if (!stored) {
       log.warn("second github app created after setup completed", { appId: conversion.id, slug: conversion.slug })
       return page(
         "Already set up",
-        `<p>Another App was stored first, and this one's credentials were discarded. Delete it at <a href="${escapeHtml(conversion.html_url)}">${escapeHtml(conversion.html_url)}</a>.</p>`,
+        orphan("Another App was stored first, and this one's credentials were discarded."),
         409,
         [clearCookie(STATE_COOKIE)],
       )

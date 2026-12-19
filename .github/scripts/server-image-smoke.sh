@@ -21,7 +21,8 @@ code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 echo "== run with a key"
 docker run -d --name server -p "$port:3000" \
-  -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" -e PULLCAST_WEBHOOK_SECRET=dummy "$image" >/dev/null
+  -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" -e PULLCAST_WEBHOOK_SECRET=dummy \
+  -e PULLCAST_PUBLIC_URL="$base" "$image" >/dev/null
 wait_healthy server
 test "$(docker exec server id -u)" != 0
 test "$(code "$base/healthz")" = 200

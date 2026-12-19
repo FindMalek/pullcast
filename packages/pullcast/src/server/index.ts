@@ -80,6 +80,15 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     const jobs = createJobStore(db)
     runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
 
+    const admins = parseAdmins(env.PULLCAST_ADMINS)
+    if (admins.logins.size > 0) {
+      log.warn(
+        "PULLCAST_ADMINS lists logins; a login can be renamed and re-registered by someone else, so prefer numeric user ids",
+        { logins: [...admins.logins] },
+      )
+    }
+    if (!envPublicUrl) log.warn("PULLCAST_PUBLIC_URL is not set; setup and sign-in need it")
+
     let setupToken: string | undefined
     if (isConfigured(secrets)) removeSetupToken(options.dataDir)
     else setupToken = ensureSetupToken(options.dataDir)
@@ -109,7 +118,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
           secrets,
           log,
           envPublicUrl,
-          admins: parseAdmins(env.PULLCAST_ADMINS),
+          admins,
           fetch: doFetch,
         })
       },
