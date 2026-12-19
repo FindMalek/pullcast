@@ -82,6 +82,12 @@ interface Env {
   is_buildtime: boolean
 }
 
+/** `EnvironmentVariable::withoutEdgeLineBreaks`: single-line values lose edge line breaks, multi-line ones are kept. */
+function withoutEdgeLineBreaks(value: string | null): string | null {
+  if (value === null) return null
+  const trimmed = value.replace(/^[\r\n]+|[\r\n]+$/g, "")
+  return trimmed.includes("\n") ? value : trimmed
+}
 export interface FakeApp {
   id: number
   uuid: string
@@ -407,7 +413,7 @@ export class FakeCoolify {
             }
             app.envs.push(env)
           }
-          if ("value" in item) env.value = (item.value as string | null) ?? null
+          if ("value" in item) env.value = withoutEdgeLineBreaks((item.value as string | null) ?? null)
           for (const flag of ["is_literal", "is_multiline", "is_runtime", "is_buildtime"] as const) {
             if (typeof item[flag] === "boolean") env[flag] = item[flag] as boolean
           }
