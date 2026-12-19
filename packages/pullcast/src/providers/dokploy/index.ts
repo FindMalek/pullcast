@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises"
-import { ArchiveTooLargeError, HostConflictError, NotFoundError, ProviderError } from "../errors.ts"
+import { ArchiveTooLargeError, BusyError, HostConflictError, NotFoundError, ProviderError } from "../errors.ts"
 import {
   type AppRef,
   type AppSpec,
@@ -53,12 +53,14 @@ export interface DokployOptions {
   /** How long streamLogs waits for the socket's first bytes once the build is over before reading the log file instead. */
   logGraceMs?: number
   teardownTimeoutMs?: number
-  /** Health check Swarm runs inside the preview image; see `SwarmHealthCheck`. */
+  /** Swarm health check for apps that set `health`; on by default, `{ enabled: false }` turns it off. See `SwarmHealthCheck`. */
   healthCheck?: Partial<SwarmHealthCheck>
   /** A build running longer than this keeps `building` but carries an `error` note: Dokploy cannot stop it and it holds the build slot. */
   stuckBuildMs?: number
   /** The Dokploy server runs nothing but previews, which is the only case where `pruneImages` is safe. */
   dedicatedPreviewServer?: boolean
+  /** Waits between 429 retries; replaced in tests. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 interface DokployDomain {
@@ -157,6 +159,14 @@ export class DokployProvider implements ProviderAdapter {
   private readonly domain: DomainSettings
   /** Jobs this process removed from the queue; after a restart they read as `lost`. */
   private readonly canceled = new Set<string>()
+  /**
+   * ensureApp runs one at a time per app name and deploy one at a time per app in this process, since Dokploy has no
+   * create-if-absent and its busy check and upload are separate calls. Across processes the orchestrator's one job per
+   * app is what keeps them apart.
+   */
+  private readonly locks = new Map<string, Promise<unknown>>()
+  /** `appName` of apps a teardown saw, so a retry after Dokploy dropped the row still checks for its containers. */
+  private readonly tornDown = new Map<string, string>()
 
   constructor(options: DokployOptions) {
     this.options = options
@@ -166,13 +176,13 @@ export class DokployProvider implements ProviderAdapter {
     this.domain = { https: true, certificateType: "letsencrypt", ...options.domain }
   }
 
-  private rowStatus(row: DeploymentRow): DeployStatus {
+  private async rowStatus(row: DeploymentRow, signal?: AbortSignal): Promise<DeployStatus> {
     const id = row.deploymentId
     switch (row.status) {
       case "done":
         return { state: "ready", id }
       case "error":
-        return { state: "failed", id, ...(row.errorMessage ? { error: row.errorMessage } : {}) }
+        return { state: "failed", id, error: row.errorMessage || (await this.failureReason(id, signal)) }
       case "cancelled":
         // Dokploy cancels every running row when it boots, so the build died with a restart.
         return { state: "lost", id, error: "dokploy restarted during the build" }
@@ -190,8 +200,25 @@ export class DokployProvider implements ProviderAdapter {
     }
   }
 
-  async ensureApp(spec: AppSpec): Promise<AppRef> {
+  async ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef> {
     const name = appName(spec, spec)
+    return this.serialized(`ensure:${name}`, signal, () => this.ensureAppOnce(spec, name, signal))
+  }
+
+  private serialized<T>(key: string, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+    const run = (this.locks.get(key) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => {
+        signal?.throwIfAborted()
+        return work()
+      })
+    this.locks.set(key, run)
+    return run.finally(() => {
+      if (this.locks.get(key) === run) this.locks.delete(key)
+    })
+  }
+
+  private async ensureAppOnce(spec: AppSpec, name: string, signal?: AbortSignal): Promise<AppRef> {
     if (spec.protect) throw new ProviderError("dokploy: basic auth (protect) is not supported yet")
     const railpackVersion = this.options.railpackVersion ?? DEFAULT_RAILPACK_VERSION
     const writes = (id: string): Array<[string, unknown]> => [
@@ -201,33 +228,43 @@ export class DokployProvider implements ProviderAdapter {
     ]
     writes("")
 
-    const owner = await this.hostOwner(spec.host, name)
+    const owner = await this.hostOwner(spec.host, name, signal)
     if (owner) throw new HostConflictError(spec.host, owner)
 
-    const app = (await this.findByName(name)) ?? (await this.create(name))
-    for (const [procedure, body] of writes(app.applicationId)) await this.client.post(procedure, body)
-    await this.ensureDomain(app.applicationId, spec)
+    const app = (await this.findByName(name, signal)) ?? (await this.create(name, signal))
+    for (const [procedure, body] of writes(app.applicationId)) await this.client.post(procedure, body, signal)
+    await this.ensureDomain(app.applicationId, spec, signal)
     return { instance: spec.instance, repoId: spec.repoId, pr: spec.pr, app: spec.app, id: app.applicationId, name }
   }
 
   /**
-   * The check and the upload are not atomic, so callers must not deploy one app twice at once (the orchestrator keeps one
-   * build in flight per server). Refuses while the app has a job queued or running: the upload wipes and replaces the app's code directory, so it would
-   * change what a queued job builds or pull files from under a running one.
+   * Refuses with `BusyError` while the app has a job queued or running: the upload wipes and replaces the app's code
+   * directory, so it would change what a queued job builds or pull files from under a running one.
    */
-  async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
+  deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef> {
+    return this.serialized(`deploy:${ref.id}`, signal, () => this.deployOnce(ref, source, signal))
+  }
+
+  private async deployOnce(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef> {
     if (source.archive.length > this.maxArchiveBytes)
       throw new ArchiveTooLargeError(source.archive.length, this.maxArchiveBytes)
-    if ((await this.queue()).some((j) => j.data?.applicationId === ref.id))
-      throw new ProviderError(`dokploy: ${ref.name} already has a build queued or running`)
-    const prior = (await this.rows(ref.id)).map((r) => r.deploymentId)
+    if ((await this.queue(signal)).some((j) => j.data?.applicationId === ref.id))
+      throw new BusyError(`dokploy: ${ref.name} already has a build queued or running`)
+    const prior = (await this.rows(ref.id, signal)).map((r) => r.deploymentId)
     const submittedAt = Date.now()
     const timeoutMs = this.options.uploadTimeoutMs ?? 60_000
+    const timeout = AbortSignal.timeout(timeoutMs)
     try {
-      await this.client.upload(ref.id, source.archive, this.maxArchiveBytes, AbortSignal.timeout(timeoutMs))
+      await this.client.upload(
+        ref.id,
+        source.archive,
+        this.maxArchiveBytes,
+        signal ? AbortSignal.any([signal, timeout]) : timeout,
+      )
     } catch (error) {
+      // Dokploy may have queued the build even though the answer never arrived; the next deploy's BusyError shows it.
       const proxyCut = error instanceof DokployHttpError && (error.status === 502 || error.status === 504)
-      if (proxyCut || (error instanceof Error && error.name === "TimeoutError"))
+      if (proxyCut || (timeout.aborted && !signal?.aborted))
         throw new ProviderError(
           `dokploy: the ${source.archive.length} byte upload did not finish in ${timeoutMs / 1000} s; run Pullcast next to Dokploy or call its internal URL`,
           { cause: error },
@@ -237,27 +274,36 @@ export class DokployProvider implements ProviderAdapter {
     return { app: ref, sha: source.sha, submittedAt, cursor: JSON.stringify({ prior }) }
   }
 
-  async status(ref: DeployRef): Promise<DeployStatus> {
+  async status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus> {
     if (this.canceled.has(jobKey(ref))) return { state: "canceled" }
-    return (await this.inspect(ref)).status
+    return (await this.inspect(ref, signal)).status
   }
 
-  async cancel(ref: DeployRef): Promise<void> {
-    const before = (await this.inspect(ref)).status
+  async cancel(ref: DeployRef, signal?: AbortSignal): Promise<void> {
+    const before = (await this.inspect(ref, signal)).status
     if (TERMINAL_STATES.has(before.state)) return
     if (before.state !== "queued") throw new ProviderError("dokploy cannot cancel a build that is already running")
-    await this.client.post("application.cleanQueues", { applicationId: ref.app.id })
+    await this.client.post("application.cleanQueues", { applicationId: ref.app.id }, signal)
     // cleanQueues reports nothing and only drops waiting jobs, so the job may have started in between.
-    const after = (await this.inspect(ref)).status
+    const after = (await this.inspect(ref, signal)).status
     if (after.state !== "lost") throw new ProviderError("dokploy started the build before it could be cancelled")
     this.canceled.add(jobKey(ref))
   }
 
+  /** Ends quietly when aborted, and when the app is torn down mid-stream. */
   async *streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string> {
+    try {
+      yield* this.followLogs(ref, signal)
+    } catch (error) {
+      if (!signal.aborted && !(error instanceof NotFoundError)) throw error
+    }
+  }
+
+  private async *followLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string> {
     let row: DeploymentRow | undefined
     for (;;) {
       if (signal.aborted) return
-      const seen = await this.inspect(ref)
+      const seen = await this.inspect(ref, signal)
       row = seen.row
       if (row) break
       if (TERMINAL_STATES.has(seen.status.state)) return
@@ -275,72 +321,129 @@ export class DokployProvider implements ProviderAdapter {
     for await (const line of this.pollLogs(ref, row.deploymentId, yielded, signal)) yield line
   }
 
-  async list(owner: InstanceTag): Promise<AppRef[]> {
+  async list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]> {
     const refs: AppRef[] = []
-    for (const app of await this.projectApps()) {
+    for (const app of await this.projectApps(signal)) {
       const parsed = parseAppName(app.name)
       if (parsed?.instance === owner.instance) refs.push({ ...parsed, id: app.applicationId, name: app.name })
     }
     return refs
   }
 
-  /** Never deletes under a queued or running build: Dokploy would drop the record and the build would still create an orphan Swarm service. */
-  async teardown(ref: AppRef): Promise<void> {
+  /**
+   * Drops the app's waiting jobs first, so a closed PR never builds, then never deletes under a running build: Dokploy
+   * would drop the record and the build would still create an orphan Swarm service.
+   */
+  async teardown(ref: AppRef, signal?: AbortSignal): Promise<void> {
     const deadline = Date.now() + (this.options.teardownTimeoutMs ?? 30 * 60_000)
+    const app = await this.client
+      .get<DokployApp>("application.one", { applicationId: ref.id }, signal)
+      .catch((error: unknown) => {
+        if (error instanceof NotFoundError) return undefined
+        throw error
+      })
+    if (app?.appName) this.tornDown.set(ref.id, app.appName)
+    if (app) await this.client.post("application.cleanQueues", { applicationId: ref.id }, signal)
     for (;;) {
-      const queued = (await this.queue()).some((j) => j.data?.applicationId === ref.id)
-      const rows = await goneIsEmpty(this.rows(ref.id))
-      if (!queued && !rows.some((r) => r.status === "running")) break
+      const active = (await this.queue(signal)).some((j) => j.data?.applicationId === ref.id && j.state === "active")
+      const rows = await goneIsEmpty(this.rows(ref.id, signal))
+      if (!active && !rows.some((r) => r.status === "running")) break
       if (Date.now() > deadline) throw new ProviderError(`dokploy: ${ref.name} still has a build in flight`)
-      await sleep(this.pollMs)
+      await sleep(this.pollMs, undefined, signal ? { signal } : {})
     }
     try {
-      await this.client.post("application.delete", { applicationId: ref.id })
+      await this.client.post("application.delete", { applicationId: ref.id }, signal)
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error
     }
     // A wrong base URL also 404s, so "gone" is confirmed by the project listing, not by the 404 alone.
-    const listed = (await this.projectApps()).some((a) => a.applicationId === ref.id)
+    const listed = (await this.projectApps(signal)).some((a) => a.applicationId === ref.id)
     if (listed) throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
+    // Dokploy deletes the row first and ignores a failed `docker service rm`, so the service is checked separately.
+    const stopBy = Date.now() + Math.min(this.options.teardownTimeoutMs ?? 30 * 60_000, 2 * 60_000)
+    for (;;) {
+      const left = await this.runningContainers(ref, signal)
+      if (!left) break
+      if (Date.now() > stopBy)
+        throw new ProviderError(`dokploy deleted ${ref.name} but ${left} of its containers still run`)
+      await sleep(this.pollMs, undefined, signal ? { signal } : {})
+    }
+    this.tornDown.delete(ref.id)
   }
 
-  async snapshotContainers(ref: AppRef): Promise<ContainerInfo[]> {
-    const app = await this.client.get<DokployApp>("application.one", { applicationId: ref.id })
+  /**
+   * Without the `appName` (the row is gone and this process never saw it), containers are matched by the name prefix
+   * Pullcast chose plus Dokploy's 6-character suffix, so `-web` never matches `-web-api`.
+   */
+  private async runningContainers(ref: AppRef, signal?: AbortSignal): Promise<number> {
+    const known = this.tornDown.get(ref.id)
+    const base = appNameBase(ref.name)
+    const ours = new RegExp(`^${base.replaceAll(".", "\\.")}-[a-z0-9]{6}\\.`)
+    const containers = await this.containers(known ?? base, signal)
+    return containers.filter((c) => c.state === "running" && (known !== undefined || ours.test(c.name ?? ""))).length
+  }
+
+  async snapshotContainers(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]> {
+    const app = await this.client.get<DokployApp>("application.one", { applicationId: ref.id }, signal)
     if (!app.appName) throw new ProviderError(`dokploy returned ${ref.name} without its appName`)
-    const containers = await this.client.get<Array<{ containerId: string; state?: string; status?: string }>>(
+    return (await this.containers(app.appName, signal)).map((c) => ({
+      id: c.containerId,
+      running: c.state === "running",
+      health: containerHealth(c.status),
+    }))
+  }
+
+  private containers(appName: string, signal?: AbortSignal): Promise<DockerContainer[]> {
+    return this.client.get<DockerContainer[]>(
       "docker.getContainersByAppNameMatch",
-      { appName: app.appName, serverId: this.options.serverId },
+      { appName, serverId: this.options.serverId },
+      signal,
     )
-    return containers.map((c) => {
-      const health = /\((healthy|unhealthy|health: starting)\)/.exec(c.status ?? "")?.[1]
-      return {
-        id: c.containerId,
-        running: c.state === "running",
-        ...(health ? { healthy: health === "healthy" } : {}),
-      }
-    })
+  }
+
+  /** Dokploy writes a failed build's reason to its log and leaves `errorMessage` empty, so the log's tail is the reason. */
+  private async failureReason(deploymentId: string, signal?: AbortSignal): Promise<string> {
+    let text: string
+    try {
+      text =
+        (await this.client.get<string>("deployment.readLogs", { deploymentId, tail: FAILURE_TAIL_LINES }, signal)) ?? ""
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error
+      return `build failed; its log could not be read (${error.message})`
+    }
+    const tail = text
+      .replace(ANSI, "")
+      .replace(/\r\n?/g, "\n")
+      .replace(CONTROL, "")
+      .split("\n")
+      .map((l) => l.trimEnd())
+      .filter(Boolean)
+      .slice(-FAILURE_TAIL_LINES)
+      .join("\n")
+    if (!tail) return "build failed with an empty log"
+    return tail.length > FAILURE_MAX_CHARS ? `…${tail.slice(-FAILURE_MAX_CHARS)}` : tail
   }
 
   /**
    * Dokploy only offers server-wide prunes (`docker image prune --all`, `docker builder prune --all`), which also remove
    * images of stopped production services, so this refuses unless the server is declared preview-only.
    */
-  async pruneImages(): Promise<void> {
+  async pruneImages(signal?: AbortSignal): Promise<void> {
     if (!this.options.dedicatedPreviewServer)
       throw new ProviderError(
         "dokploy: image prune is server-wide; set dedicatedPreviewServer only for a preview-only server",
       )
     const target = this.options.serverId ? { serverId: this.options.serverId } : {}
-    await this.client.post("settings.cleanUnusedImages", target)
-    await this.client.post("settings.cleanDockerBuilder", target)
+    await this.client.post("settings.cleanUnusedImages", target, signal)
+    await this.client.post("settings.cleanDockerBuilder", target, signal)
   }
 
-  private rows(applicationId: string): Promise<DeploymentRow[]> {
-    return this.client.get<DeploymentRow[]>("deployment.all", { applicationId })
+  private rows(applicationId: string, signal?: AbortSignal): Promise<DeploymentRow[]> {
+    return this.client.get<DeploymentRow[]>("deployment.all", { applicationId }, signal)
   }
 
-  private async queue(): Promise<QueueJob[]> {
-    const body = await this.client.get<QueueJob[] | { queue: QueueJob[] }>("deployment.queueList")
+  private async queue(signal?: AbortSignal): Promise<QueueJob[]> {
+    const body = await this.client.get<QueueJob[] | { queue: QueueJob[] }>("deployment.queueList", {}, signal)
     return Array.isArray(body) ? body : (body?.queue ?? [])
   }
 
@@ -349,14 +452,14 @@ export class DokployProvider implements ProviderAdapter {
    * leaves it only after its row exists, so a deploy is never missed between the two reads. The deploy's row is the
    * oldest one that did not exist before its upload, which needs no clock shared with Dokploy.
    */
-  private async inspect(ref: DeployRef): Promise<Inspection> {
+  private async inspect(ref: DeployRef, signal?: AbortSignal): Promise<Inspection> {
     const prior = priorIds(ref)
-    const queue = await this.queue()
-    const rows = await this.rows(ref.app.id)
+    const queue = await this.queue(signal)
+    const rows = await this.rows(ref.app.id, signal)
     const row = ref.id
       ? rows.find((r) => r.deploymentId === ref.id)
       : rows.filter((r) => !prior.has(r.deploymentId)).sort((a, b) => time(a.createdAt) - time(b.createdAt))[0]
-    if (row) return { status: this.rowStatus(row), row }
+    if (row) return { status: await this.rowStatus(row, signal), row }
     if (ref.id) return { status: { state: "lost", id: ref.id, error: "dokploy no longer has this deployment" } }
 
     const job = queue
@@ -419,7 +522,12 @@ export class DokployProvider implements ProviderAdapter {
     }
     socket.addEventListener("close", onClose)
     socket.addEventListener("error", onClose)
-    signal.addEventListener("abort", notify, { once: true })
+    // Dokploy never closes this socket, so an abort closes it even if the consumer stops pulling.
+    const onAbort = () => {
+      socket.close()
+      notify()
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
 
     const grace = this.options.logGraceMs ?? 5000
     const self = this
@@ -428,12 +536,12 @@ export class DokployProvider implements ProviderAdapter {
       let nextPoll = Date.now() + self.pollMs
       try {
         for (;;) {
-          while (pending.length) yield pending.shift()!
+          while (pending.length && !signal.aborted) yield pending.shift()!
           if (signal.aborted || closed) return
           const now = Date.now()
           if (terminalAt === undefined && now >= nextPoll) {
             nextPoll = now + self.pollMs
-            if (TERMINAL_STATES.has((await self.inspect(ref)).status.state)) terminalAt = now
+            if (TERMINAL_STATES.has((await self.inspect(ref, signal)).status.state)) terminalAt = now
           }
           if (terminalAt !== undefined) {
             const quiet = now - lastDataAt >= self.pollMs
@@ -445,7 +553,8 @@ export class DokployProvider implements ProviderAdapter {
             }
           }
           await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, Math.max(1, Math.min(self.pollMs, nextPoll - Date.now())))
+            const until = terminalAt === undefined ? Math.min(self.pollMs, nextPoll - Date.now()) : self.pollMs
+            const timer = setTimeout(resolve, Math.max(1, until))
             wake = () => {
               clearTimeout(timer)
               resolve()
@@ -453,7 +562,7 @@ export class DokployProvider implements ProviderAdapter {
           })
         }
       } finally {
-        signal.removeEventListener("abort", notify)
+        signal.removeEventListener("abort", onAbort)
         socket.removeEventListener("close", onClose)
         socket.removeEventListener("error", onClose)
         if (socket.readyState === socket.CONNECTING || socket.readyState === socket.OPEN) socket.close()
@@ -472,8 +581,8 @@ export class DokployProvider implements ProviderAdapter {
     let sent = skip
     for (;;) {
       if (signal.aborted) return
-      const terminal = TERMINAL_STATES.has((await this.inspect(ref)).status.state)
-      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: 10_000 })
+      const terminal = TERMINAL_STATES.has((await this.inspect(ref, signal)).status.state)
+      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: 10_000 }, signal)
       const lines = (text ?? "").split(/\r?\n/)
       // Until the build ends the last segment may be a line still being written.
       if (!terminal) lines.pop()
@@ -486,35 +595,39 @@ export class DokployProvider implements ProviderAdapter {
     }
   }
 
-  private async projectApps(): Promise<DokployApp[]> {
-    const project = await this.client.get<DokployProject>("project.one", { projectId: this.options.projectId })
+  private async projectApps(signal?: AbortSignal): Promise<DokployApp[]> {
+    const project = await this.client.get<DokployProject>("project.one", { projectId: this.options.projectId }, signal)
     return (project.environments ?? []).flatMap((e) => e.applications ?? [])
   }
 
-  private async findByName(name: string): Promise<DokployApp | undefined> {
-    return (await this.projectApps()).find((a) => a.name === name)
+  private async findByName(name: string, signal?: AbortSignal): Promise<DokployApp | undefined> {
+    return (await this.projectApps(signal)).find((a) => a.name === name)
   }
 
   /** `appName` is passed short because Dokploy appends a random suffix; the app is found again by `name` only. */
-  private async create(name: string): Promise<DokployApp> {
-    const created = await this.client.post<Partial<DokployApp> | undefined>("application.create", {
-      name,
-      appName: appNameBase(name),
-      description: "Pullcast preview",
-      environmentId: this.options.environmentId,
-      sourceType: "drop",
-      ...(this.options.serverId ? { serverId: this.options.serverId } : {}),
-    })
+  private async create(name: string, signal?: AbortSignal): Promise<DokployApp> {
+    const created = await this.client.post<Partial<DokployApp> | undefined>(
+      "application.create",
+      {
+        name,
+        appName: appNameBase(name),
+        description: "Pullcast preview",
+        environmentId: this.options.environmentId,
+        sourceType: "drop",
+        ...(this.options.serverId ? { serverId: this.options.serverId } : {}),
+      },
+      signal,
+    )
     if (created?.applicationId) return { ...created, applicationId: created.applicationId, name }
-    const found = await this.findByName(name)
+    const found = await this.findByName(name, signal)
     if (!found) throw new ProviderError(`dokploy created ${name} but does not list it`)
     return found
   }
 
   /** Traefik routes every Dokploy project from one table, so the host is checked against every service on the panel. */
-  private async hostOwner(host: string, ownName: string): Promise<string | undefined> {
+  private async hostOwner(host: string, ownName: string, signal?: AbortSignal): Promise<string | undefined> {
     const wanted = host.toLowerCase()
-    const projects = await this.client.get<DokployProject[]>("project.all")
+    const projects = await this.client.get<DokployProject[]>("project.all", {}, signal)
     const services = projects.flatMap((p) =>
       (p.environments ?? []).flatMap((e) => [
         ...(e.applications ?? [])
@@ -522,12 +635,13 @@ export class DokployProvider implements ProviderAdapter {
           .map((a) => ({
             name: a.name,
             domains: a.domains,
-            load: () => this.client.get<DokployDomain[]>("domain.byApplicationId", { applicationId: a.applicationId }),
+            load: () =>
+              this.client.get<DokployDomain[]>("domain.byApplicationId", { applicationId: a.applicationId }, signal),
           })),
         ...(e.compose ?? []).map((c) => ({
           name: c.name,
           domains: c.domains,
-          load: () => this.client.get<DokployDomain[]>("domain.byComposeId", { composeId: c.composeId }),
+          load: () => this.client.get<DokployDomain[]>("domain.byComposeId", { composeId: c.composeId }, signal),
         })),
       ]),
     )
@@ -546,24 +660,44 @@ export class DokployProvider implements ProviderAdapter {
   }
 
   /** The new host is added before stale ones are removed, so a host change never leaves the app unrouted. */
-  private async ensureDomain(applicationId: string, spec: AppSpec): Promise<void> {
-    const domains = await this.client.get<DokployDomain[]>("domain.byApplicationId", { applicationId })
+  private async ensureDomain(applicationId: string, spec: AppSpec, signal?: AbortSignal): Promise<void> {
+    const domains = await this.client.get<DokployDomain[]>("domain.byApplicationId", { applicationId }, signal)
     const body = domainBody(spec, this.domain)
     const current = domains.find((d) => d.host.toLowerCase() === spec.host.toLowerCase())
-    if (!current) await this.client.post("domain.create", { ...body, applicationId })
+    if (!current) await this.client.post("domain.create", { ...body, applicationId }, signal)
     else if (
       current.port !== spec.port ||
       current.https !== this.domain.https ||
       current.certificateType !== this.domain.certificateType
     )
-      await this.client.post("domain.update", { ...body, domainId: current.domainId })
+      await this.client.post("domain.update", { ...body, domainId: current.domainId }, signal)
     for (const stale of domains) {
-      if (stale !== current) await this.client.post("domain.delete", { domainId: stale.domainId })
+      if (stale !== current) await this.client.post("domain.delete", { domainId: stale.domainId }, signal)
     }
   }
 }
 
 const HOST_SCAN_CONCURRENCY = 6
+const FAILURE_TAIL_LINES = 20
+const FAILURE_MAX_CHARS = 2000
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal escapes from build logs
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal control bytes from build logs
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/g
+
+interface DockerContainer {
+  containerId: string
+  name?: string
+  state?: string
+  status?: string
+}
+
+/** Docker's status reads `Up 3 minutes (healthy)`, `(unhealthy)` or `(health: starting)`, and has no parens without a check. */
+function containerHealth(status: string | undefined): ContainerInfo["health"] {
+  const match = /\((healthy|unhealthy|health: starting)\)/.exec(status ?? "")?.[1]
+  if (match === "health: starting") return "starting"
+  return match === "healthy" || match === "unhealthy" ? match : "none"
+}
 
 const jobKey = (ref: DeployRef): string => `${ref.app.id}@${ref.submittedAt}`
 

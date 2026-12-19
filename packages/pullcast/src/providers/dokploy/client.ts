@@ -23,6 +23,7 @@ export interface DokployClientOptions {
   fetch?: typeof fetch
   /** Retries after a 429, waiting what `Retry-After` asks (capped at 30 s), before giving up with `RateLimitedError`. */
   rateLimitRetries?: number
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 const MAX_RETRY_WAIT_MS = 30_000
@@ -43,25 +44,28 @@ export class DokployClient {
   private readonly apiKey: string
   private readonly fetch: typeof fetch
   private readonly rateLimitRetries: number
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
 
   constructor(options: DokployClientOptions) {
     this.base = new URL(options.url.endsWith("/") ? options.url : `${options.url}/`)
     this.apiKey = options.apiKey
     this.fetch = options.fetch ?? globalThis.fetch
     this.rateLimitRetries = options.rateLimitRetries ?? 3
+    this.sleep = options.sleep ?? ((ms, signal) => sleep(ms, undefined, signal ? { signal } : {}))
   }
 
-  get<T>(procedure: string, query: Query = {}): Promise<T> {
+  get<T>(procedure: string, query: Query = {}, signal?: AbortSignal): Promise<T> {
     const url = new URL(`api/${procedure}`, this.base)
     for (const [k, v] of Object.entries(query)) if (v !== undefined) url.searchParams.set(k, String(v))
-    return this.send<T>(procedure, url, { method: "GET" })
+    return this.send<T>(procedure, url, { method: "GET", ...(signal ? { signal } : {}) })
   }
 
-  post<T>(procedure: string, body: unknown): Promise<T> {
+  post<T>(procedure: string, body: unknown, signal?: AbortSignal): Promise<T> {
     return this.send<T>(procedure, new URL(`api/${procedure}`, this.base), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     })
   }
 
@@ -70,14 +74,11 @@ export class DokployClient {
     const form = new FormData()
     form.set("applicationId", applicationId)
     form.set("zip", new Blob([archive as Uint8Array<ArrayBuffer>], { type: "application/zip" }), "source.zip")
-    // Dokploy answers 411 to a chunked multipart body, so the form is encoded up front and sent with its length.
-    const encoded = new Response(form)
-    const body = new Uint8Array(await encoded.arrayBuffer())
+    // Dokploy answers 411 to a chunked body; Node's fetch sends a FormData of Blobs with its Content-Length.
     try {
       await this.send("application.dropDeployment", new URL("api/application.dropDeployment", this.base), {
         method: "POST",
-        headers: { "content-type": encoded.headers.get("content-type")! },
-        body,
+        body: form,
         ...(signal ? { signal } : {}),
       })
     } catch (error) {
@@ -94,7 +95,7 @@ export class DokployClient {
       } catch (error) {
         if (!(error instanceof RateLimitedError) || attempt >= this.rateLimitRetries) throw error
         const wait = Math.min(error.retryAfterMs ?? 1000, MAX_RETRY_WAIT_MS)
-        await sleep(wait, undefined, init.signal ? { signal: init.signal } : {})
+        await this.sleep(wait, init.signal ?? undefined)
       }
     }
   }
@@ -122,12 +123,12 @@ export class DokployClient {
       }
     }
     const message = errorMessage(text) || res.statusText
-    if (res.status === 401 || res.status === 403)
-      throw new DokployHttpError(
-        procedure,
-        res.status,
-        `${message} (the API key must belong to a Dokploy owner or admin)`,
-      )
+    if (res.status === 401 || res.status === 403) {
+      const hint = mentionsServer(url, init)
+        ? "the API key must belong to a Dokploy owner or admin, and serverId must name a server that key's organization has"
+        : "the API key must belong to a Dokploy owner or admin"
+      throw new DokployHttpError(procedure, res.status, `${message} (${hint})`)
+    }
     if (res.status === 404) throw new NotFoundError(`dokploy ${procedure}: ${message}`)
     if (res.status === 429)
       throw new RateLimitedError(`dokploy ${procedure}: ${message}`, retryAfterMs(res.headers.get("retry-after")))
@@ -136,10 +137,30 @@ export class DokployClient {
   }
 }
 
+const mentionsServer = (url: URL, init: RequestInit): boolean =>
+  url.searchParams.has("serverId") || (typeof init.body === "string" && init.body.includes('"serverId"'))
+
+interface ErrorBody {
+  message?: unknown
+  issues?: Array<{ path?: unknown; message?: unknown }>
+  data?: { zodError?: { fieldErrors?: Record<string, unknown> } }
+}
+
+/** A 400 says only "Input validation failed"; the field and the reason are in `issues` or `data.zodError`. */
 function errorMessage(text: string): string {
+  let body: ErrorBody
   try {
-    const body = JSON.parse(text) as { message?: unknown }
-    if (typeof body?.message === "string") return body.message
-  } catch {}
-  return text.slice(0, 500)
+    body = JSON.parse(text) as ErrorBody
+  } catch {
+    return text.slice(0, 500)
+  }
+  if (typeof body?.message !== "string") return text.slice(0, 500)
+  const issues = (Array.isArray(body.issues) ? body.issues : []).map((i) => {
+    const path = Array.isArray(i.path) ? i.path.join(".") : ""
+    return path ? `${path}: ${String(i.message)}` : String(i.message)
+  })
+  if (!issues.length)
+    for (const [field, errors] of Object.entries(body.data?.zodError?.fieldErrors ?? {}))
+      issues.push(`${field}: ${Array.isArray(errors) ? errors.join(", ") : String(errors)}`)
+  return (issues.length ? `${body.message}: ${issues.join("; ")}` : body.message).slice(0, 1000)
 }

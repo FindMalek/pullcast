@@ -5,6 +5,7 @@ import { type DokployOptions, DokployProvider } from "../../../src/providers/dok
 import {
   ArchiveRejectedError,
   ArchiveTooLargeError,
+  BusyError,
   HostConflictError,
   NotFoundError,
   ProviderError,
@@ -19,6 +20,14 @@ after(() => Promise.all(servers.map((s) => s.close())))
 
 const sha = (c: string): string => c.repeat(40)
 const zip = (text: string): Uint8Array => new TextEncoder().encode(text)
+
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 2000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await sleep(2)
+  }
+}
 
 const spec = (overrides: Partial<AppSpec> = {}): AppSpec => {
   const key = { instance: "abc123", repoId: 42, pr: 7, app: "web", ...overrides }
@@ -59,6 +68,17 @@ async function dokployHarness(): Promise<ContractHarness> {
       fake.loseNextCreate = true
     },
     settle: async () => fake.drain(),
+    untilBuilding: async (deploy) => {
+      while (
+        fake.queue.some((j) => j.data.applicationId === deploy.app.id && j.state === "waiting") &&
+        fake.advance()
+      ) {}
+    },
+    createForeignApp: async (host) => {
+      const remove = fake.addForeignApp(host)
+      return async () => remove()
+    },
+    queuedDeploy: "refuses",
     archive: zip("ok"),
     failingArchive: zip(FAIL_MARKER),
     spec,
@@ -103,7 +123,29 @@ test("status follows the row the deploy's job created, not older or newer ones",
   fake.drain()
   await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
   fake.drain()
-  assert.deepEqual(await adapter.status(deploy), { state: "failed", id: building.id, error: "Error: build failed" })
+  assert.deepEqual(await adapter.status(deploy), {
+    state: "failed",
+    id: building.id,
+    error: "Initializing deployment\nBuilding image\nerror: build failed",
+  })
+})
+
+test("a failed build's reason is the sanitised tail of its log, since Dokploy leaves errorMessage null", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip(FAIL_MARKER) })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  fake.logs.set(
+    row.logPath,
+    `${Array.from({ length: 30 }, (_, i) => `step ${i}`).join("\n")}\n\x1b[31m${"x".repeat(3000)}\x07\x1b[0m\n`,
+  )
+  fake.drain()
+  const error = (await adapter.status(deploy)).error ?? ""
+  assert.ok(error.startsWith("…"))
+  assert.ok(error.length <= 2001)
+  assert.ok(!error.includes("\x07") && !error.includes("\x1b"))
+  assert.deepEqual(fake.called("deployment.readLogs").at(-1)?.query.tail, "20")
 })
 
 test("cancel drops a queued job and refuses a running one", async () => {
@@ -118,6 +160,7 @@ test("cancel drops a queued job and refuses a running one", async () => {
   fake.advance()
   await assert.rejects(adapter.cancel(running), ProviderError)
   assert.equal(fake.queue.length, 1)
+  assert.equal(fake.called("application.cleanQueues").length, 1)
 })
 
 test("teardown waits out the build so Dokploy leaves no orphan service", async () => {
@@ -125,8 +168,9 @@ test("teardown waits out the build so Dokploy leaves no orphan service", async (
   const app = await adapter.ensureApp(spec())
   await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
   fake.advance()
+  const polls = fake.called("deployment.all").length
   const teardown = adapter.teardown(app)
-  await sleep(30)
+  await until(() => fake.called("deployment.all").length >= polls + 3, "teardown to poll")
   assert.ok(fake.apps.has(app.id), "deleted under a running build")
   fake.drain()
   await teardown
@@ -142,8 +186,7 @@ test("streamLogs reads a finished build's log and closes the socket Dokploy leav
   const lines: string[] = []
   for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
   assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
-  await sleep(20)
-  assert.equal(fake.openSockets, 0)
+  await until(() => fake.openSockets === 0, "the socket to close")
 })
 
 test("streamLogs follows a running build to its end", async () => {
@@ -155,7 +198,7 @@ test("streamLogs follows a running build to its end", async () => {
   const following = (async () => {
     for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
   })()
-  await sleep(30)
+  await until(() => fake.openSockets === 1, "the socket to open")
   fake.drain()
   await following
   assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
@@ -249,7 +292,7 @@ test("deploy refuses while the app has a build queued, since the upload replaces
   const { fake, adapter } = await setup()
   const app = await adapter.ensureApp(spec())
   await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
-  await assert.rejects(adapter.deploy(app, { sha: sha("b"), archive: zip("ok") }), ProviderError)
+  await assert.rejects(adapter.deploy(app, { sha: sha("b"), archive: zip("ok") }), BusyError)
   assert.equal(fake.called("application.dropDeployment").length, 1)
 })
 
@@ -295,14 +338,21 @@ test("a 429 is retried after Retry-After", async () => {
   assert.equal(calls, 2)
 })
 
-test("snapshotContainers reports which containers run and pass their health check", async () => {
+test("snapshotContainers reads health from Docker's status text", async () => {
   const { fake, adapter } = await setup()
   const app = await adapter.ensureApp(spec())
   await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
   fake.drain()
-  const [container] = await adapter.snapshotContainers(app)
-  assert.equal(container?.running, true)
-  assert.equal(container?.healthy, true)
+  const health = async (status: string) => {
+    fake.containerStatus = status
+    const [container] = await adapter.snapshotContainers(app)
+    assert.equal(container?.running, true)
+    return container?.health
+  }
+  assert.equal(await health("Up 19 hours (healthy)"), "healthy")
+  assert.equal(await health("Up 3 seconds (unhealthy)"), "unhealthy")
+  assert.equal(await health("Up 2 seconds (health: starting)"), "starting")
+  assert.equal(await health("Up 5 seconds"), "none")
 })
 
 test("image prune is refused unless the server is declared preview-only", async () => {
@@ -320,4 +370,402 @@ test("teardown does not take a 404 from delete as proof the app is gone", async 
   const app = await adapter.ensureApp(spec())
   await assert.rejects(adapter.teardown(app), ProviderError)
   assert.ok(fake.apps.has(app.id))
+})
+
+test("cancel refuses when the job starts between its check and cleanQueues", async () => {
+  let fake: FakeDokploy | undefined
+  const startFirst: typeof fetch = (input, init) => {
+    if (String(input).endsWith("/application.cleanQueues")) fake!.advance()
+    return fetch(input, init)
+  }
+  const { fake: started, adapter } = await setup({ fetch: startFirst })
+  fake = started
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  await assert.rejects(adapter.cancel(deploy), /started the build before it could be cancelled/)
+  assert.equal((await adapter.status(deploy)).state, "building")
+})
+
+test("status reads the queue before the rows, so a job finishing between the reads is not lost", async () => {
+  let fake: FakeDokploy | undefined
+  let armed = false
+  const between: typeof fetch = async (input, init) => {
+    const res = await fetch(input, init)
+    const path = new URL(String(input)).pathname
+    if (armed && (path.endsWith("/deployment.queueList") || path.endsWith("/deployment.all"))) {
+      armed = false
+      fake!.drain()
+    }
+    return res
+  }
+  const { fake: started, adapter } = await setup({ fetch: between })
+  fake = started
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  armed = true
+  assert.equal((await adapter.status(deploy)).state, "ready")
+})
+
+test("a build running past stuckBuildMs stays building with a note", async () => {
+  const { fake, adapter } = await setup({ stuckBuildMs: 1 })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  await sleep(10)
+  const status = await adapter.status(deploy)
+  assert.equal(status.state, "building")
+  assert.match(status.error ?? "", /cannot be cancelled/)
+})
+
+test("teardown gives up at its deadline behind a hung build", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  await assert.rejects(adapter.teardown(app), /still has a build in flight/)
+  assert.ok(fake.apps.has(app.id))
+})
+
+test("teardown drops a queued build instead of waiting behind another app's hung one", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 2000 })
+  const hung = await adapter.ensureApp(spec({ app: "hung" }))
+  const mine = await adapter.ensureApp(spec({ app: "mine" }))
+  await adapter.deploy(hung, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  await adapter.deploy(mine, { sha: sha("b"), archive: zip("ok") })
+  await adapter.teardown(mine)
+  assert.equal(fake.apps.has(mine.id), false)
+  assert.ok(!fake.queue.some((j) => j.data.applicationId === mine.id))
+})
+
+test("teardown fails when Dokploy deletes the row but leaves the service running", async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  fake.leaveServiceOnDelete = true
+  await assert.rejects(adapter.teardown(app), /containers still run/)
+})
+
+test("a 429 waits what Retry-After asks, capped at 30 s", async () => {
+  const waits: number[] = []
+  const limited = (retryAfter: string): typeof fetch => {
+    let calls = 0
+    return async () => {
+      calls += 1
+      return calls === 1
+        ? new Response("{}", { status: 429, headers: { "retry-after": retryAfter } })
+        : new Response(JSON.stringify({ environments: [] }))
+    }
+  }
+  const options = { url: "http://dokploy.test", apiKey: "k", projectId: "p", environmentId: "e" }
+  const sleep = async (ms: number) => {
+    waits.push(ms)
+  }
+  await new DokployProvider({ ...options, sleep, fetch: limited("2") }).list({ instance: "abc123" })
+  await new DokployProvider({ ...options, sleep, fetch: limited("3600") }).list({ instance: "abc123" })
+  assert.deepEqual(waits, [2000, 30_000])
+})
+
+test("streamLogs authenticates the socket and names the server, so it never falls back to polling", async () => {
+  const { fake, adapter } = await setup({ serverId: "srv-previews" })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
+  assert.deepEqual(fake.sockets, [{ apiKey: fake.apiKey, serverId: "srv-previews" }])
+  assert.deepEqual(fake.called("deployment.readLogs"), [])
+})
+
+test("an upload that outlasts uploadTimeoutMs is reported as a slow upload", { timeout: 5000 }, async () => {
+  const hang: typeof fetch = (input, init) =>
+    String(input).includes("dropDeployment")
+      ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+      : fetch(input, init)
+  const { adapter } = await setup({ fetch: hang, uploadTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  await assert.rejects(adapter.deploy(app, { sha: sha("a"), archive: zip("ok") }), /did not finish in 0.05 s/)
+})
+
+test("a proxy 502 or 504 on upload is reported as a slow upload", async () => {
+  for (const status of [502, 504]) {
+    const cut: typeof fetch = (input, init) =>
+      String(input).includes("dropDeployment")
+        ? Promise.resolve(new Response("Bad Gateway", { status }))
+        : fetch(input, init)
+    const { adapter } = await setup({ fetch: cut })
+    const app = await adapter.ensureApp(spec())
+    await assert.rejects(adapter.deploy(app, { sha: sha("a"), archive: zip("ok") }), /run Pullcast next to Dokploy/)
+  }
+})
+
+test("teardown waits for a job that started before Dokploy wrote its row", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.queue[0]!.state = "active"
+  await assert.rejects(adapter.teardown(app), /still has a build in flight/)
+  assert.ok(fake.apps.has(app.id))
+})
+
+test("teardown drops a second job queued behind the running one, so it never builds", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  await adapter.client.upload(app.id, zip("ok"), 1000)
+  const teardown = adapter.teardown(app)
+  await until(() => fake.called("application.cleanQueues").length === 1, "cleanQueues")
+  fake.drain()
+  await teardown
+  assert.equal(fake.rows.filter((r) => r.applicationId === app.id).length, 1)
+})
+
+test("teardown passes on why Dokploy refused the delete", async () => {
+  const refuse: typeof fetch = (input, init) =>
+    String(input).includes("application.delete")
+      ? Promise.resolve(new Response(JSON.stringify({ message: "boom" }), { status: 500 }))
+      : fetch(input, init)
+  const { adapter } = await setup({ fetch: refuse })
+  const app = await adapter.ensureApp(spec())
+  await assert.rejects(adapter.teardown(app), /boom/)
+})
+
+test("an https or certificate change updates the existing domain", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const plain = new DokployProvider({
+    url: fake.url,
+    apiKey: fake.apiKey,
+    projectId: fake.projectId,
+    environmentId: fake.environmentId,
+    domain: { https: false, certificateType: "none" },
+  })
+  await plain.ensureApp(spec())
+  assert.equal(fake.domainOf(app.id)?.https, false)
+  assert.equal(fake.domainOf(app.id)?.certificateType, "none")
+})
+
+test("an archive of exactly maxArchiveBytes is uploaded", async () => {
+  const { fake, adapter } = await setup({ maxArchiveBytes: 100 })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: new Uint8Array(100) })
+  assert.equal(fake.called("application.dropDeployment").length, 1)
+})
+
+test("jobs queued in the same millisecond are not counted ahead of each other", async () => {
+  const { fake, adapter } = await setup()
+  const a = await adapter.ensureApp(spec({ app: "a" }))
+  const b = await adapter.ensureApp(spec({ app: "b" }))
+  const first = await adapter.deploy(a, { sha: sha("a"), archive: zip("ok") })
+  const second = await adapter.deploy(b, { sha: sha("b"), archive: zip("ok") })
+  fake.queue[1]!.timestamp = fake.queue[0]!.timestamp
+  assert.equal((await adapter.status(first)).ahead, 0)
+  assert.equal((await adapter.status(second)).ahead, 0)
+})
+
+test("ensureApp compares hosts without case and checks same-named apps in other projects", async () => {
+  const { fake, adapter } = await setup()
+  const removeMixed = fake.addForeignApp("Foreign.Example.Test")
+  await assert.rejects(adapter.ensureApp(spec({ host: "foreign.example.test" })), HostConflictError)
+  removeMixed()
+  fake.addForeignApp(spec().host, "pc-abc123-42-pr7-web")
+  await assert.rejects(adapter.ensureApp(spec()), HostConflictError)
+})
+
+test("streamLogs splits CRLF lines", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.logs.set(fake.rows.at(-1)!.logPath, "one\r\ntwo\r\n")
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, ["one", "two"])
+})
+
+test("streamLogs opens no socket for a row without a log file", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.rows.at(-1)!.logPath = ""
+  for await (const _ of adapter.streamLogs(deploy, new AbortController().signal)) assert.fail("no log expected")
+  assert.deepEqual(fake.sockets, [])
+})
+
+test("streamLogs ends quietly when aborted during a request", async () => {
+  const abort = new AbortController()
+  let polls = 0
+  const abortMidPoll: typeof fetch = (input, init) => {
+    if (String(input).endsWith("/deployment.queueList") && ++polls === 3) abort.abort()
+    return fetch(input, init)
+  }
+  const { adapter } = await setup({ fetch: abortMidPoll })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  for await (const _ of adapter.streamLogs(deploy, abort.signal)) assert.fail("no log expected")
+  assert.ok(abort.signal.aborted)
+})
+
+test("a remote server's containers are read with its serverId", async () => {
+  const { fake, adapter } = await setup({ serverId: "srv-previews" })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+})
+
+test("image prune on a preview-only server clears unused images and the build cache there", async () => {
+  const { fake, adapter } = await setup({ serverId: "srv-previews", dedicatedPreviewServer: true })
+  await adapter.pruneImages()
+  assert.deepEqual(
+    fake.calls.filter((c) => c.procedure.startsWith("settings.")).map((c) => [c.procedure, c.body]),
+    [
+      ["settings.cleanUnusedImages", { serverId: "srv-previews" }],
+      ["settings.cleanDockerBuilder", { serverId: "srv-previews" }],
+    ],
+  )
+})
+
+test("ensureApp finds the app by name when create answers without it", async () => {
+  const empty: typeof fetch = async (input, init) => {
+    const res = await fetch(input, init)
+    return String(input).endsWith("/application.create") ? new Response("") : res
+  }
+  const { fake, adapter } = await setup({ fetch: empty })
+  const app = await adapter.ensureApp(spec())
+  assert.ok(fake.apps.has(app.id))
+})
+
+test("a teardown retry after Dokploy dropped the row still finds the running service", async () => {
+  const { fake, make, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.leaveServiceOnDelete = true
+  await assert.rejects(adapter.teardown(app), /containers still run/)
+  await assert.rejects(adapter.teardown(app), /containers still run/)
+  await assert.rejects(make().teardown(app), /containers still run/)
+})
+
+test("teardown after a restart ignores another app's containers that share the name prefix", async () => {
+  const { fake, make, adapter } = await setup()
+  const web = await adapter.ensureApp(spec({ app: "web" }))
+  const api = await adapter.ensureApp(spec({ app: "web-api" }))
+  await adapter.deploy(api, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.apps.delete(web.id)
+  await make().teardown(web)
+  assert.ok(fake.apps.has(api.id))
+})
+
+test("an aborted log stream closes its socket even when nobody pulls again", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const abort = new AbortController()
+  const logs = adapter.streamLogs(deploy, abort.signal)[Symbol.asyncIterator]()
+  assert.equal((await logs.next()).value, "Initializing deployment")
+  abort.abort()
+  await until(() => fake.openSockets === 0, "the socket to close")
+  assert.equal((await logs.next()).done, true)
+})
+
+test("an aborted teardown stops waiting for the build", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ pollMs: 60_000 })
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const abort = new AbortController()
+  const reads = fake.called("deployment.all").length
+  const teardown = adapter.teardown(app, abort.signal)
+  await until(() => fake.called("deployment.all").length > reads, "the first poll")
+  await sleep(20)
+  abort.abort()
+  await assert.rejects(teardown, { name: "AbortError" })
+  assert.ok(fake.apps.has(app.id))
+})
+
+test("a caller abort during upload is not reported as a slow upload", { timeout: 5000 }, async () => {
+  const abort = new AbortController()
+  const hang: typeof fetch = (input, init) => {
+    if (!String(input).includes("dropDeployment")) return fetch(input, init)
+    abort.abort()
+    return new Promise((_, reject) => {
+      if (init?.signal?.aborted) reject(init.signal.reason)
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+    })
+  }
+  const { adapter } = await setup({ fetch: hang })
+  const app = await adapter.ensureApp(spec())
+  await assert.rejects(adapter.deploy(app, { sha: sha("a"), archive: zip("ok") }, abort.signal), { name: "AbortError" })
+})
+
+test("calls made with an aborted signal never reach Dokploy", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  const before = fake.calls.length
+  const aborted = AbortSignal.abort()
+  await assert.rejects(adapter.status(deploy, aborted), { name: "AbortError" })
+  await assert.rejects(adapter.list({ instance: "abc123" }, aborted), { name: "AbortError" })
+  await assert.rejects(adapter.ensureApp(spec(), aborted), { name: "AbortError" })
+  assert.equal(fake.calls.length, before)
+})
+
+test("concurrent deploys of one app upload once and refuse the other", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const results = await Promise.allSettled([
+    adapter.deploy(app, { sha: sha("a"), archive: zip("ok") }),
+    adapter.deploy(app, { sha: sha("b"), archive: zip("ok") }),
+  ])
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ["fulfilled", "rejected"],
+  )
+  assert.equal(fake.called("application.dropDeployment").length, 1)
+})
+
+test("an ensureApp queued behind a failed one for the same name still runs", async () => {
+  const { adapter } = await setup()
+  const [failed, ok] = await Promise.allSettled([
+    adapter.ensureApp(spec({ host: "www.example.test" })),
+    adapter.ensureApp(spec()),
+  ])
+  assert.equal(failed.status, "rejected")
+  assert.equal(ok.status, "fulfilled")
+})
+
+test("a stopped container reads as not running", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.containerState = "exited"
+  assert.equal((await adapter.snapshotContainers(app))[0]?.running, false)
+})
+
+test("a failed row's own errorMessage wins over the log, and an unreadable log still gives a reason", async () => {
+  const noLogs: typeof fetch = (input, init) =>
+    String(input).includes("deployment.readLogs")
+      ? Promise.resolve(new Response(JSON.stringify({ message: "log gone" }), { status: 500 }))
+      : fetch(input, init)
+  const { fake, adapter } = await setup({ fetch: noLogs })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip(FAIL_MARKER) })
+  fake.drain()
+  assert.match((await adapter.status(deploy)).error ?? "", /log could not be read.*log gone/)
+  fake.rows.at(-1)!.errorMessage = "could not write the log"
+  assert.equal((await adapter.status(deploy)).error, "could not write the log")
+})
+
+test("a log stream ends quietly when the app is torn down under it", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.apps.delete(app.id)
+  for await (const _ of adapter.streamLogs(deploy, new AbortController().signal)) assert.fail("no log expected")
 })

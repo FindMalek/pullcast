@@ -1,7 +1,10 @@
 import { ProviderError } from "../errors.ts"
 import type { AppSpec, BuildSpec, EnvVar } from "../types.ts"
 
-/** The railpack binary bundled with Dokploy v0.31.4; `null` makes Dokploy download `railpack-vnull` and fail. */
+/**
+ * The railpack version Dokploy v0.31.4 defaults to. Dokploy downloads it at build time (`railpack.com/install.sh` and the
+ * `ghcr.io/railwayapp/railpack-frontend` image), so railpack builds need outbound internet; `null` fetches `railpack-vnull` and fails.
+ */
 export const DEFAULT_RAILPACK_VERSION = "0.15.4"
 
 /** Dokploy appends `-<6 random chars>` to `appName`, and Docker service names stop at 63. */
@@ -51,16 +54,26 @@ function railpackEnv(build: BuildSpec): Record<string, EnvVar> {
   }
 }
 
-/** Dokploy reads env with dotenv: quote so `#`, spaces and `$` survive, and refuse what dotenv can't carry. */
+/**
+ * Dokploy reads env with dotenv 16: quote so `#`, spaces and `$` survive, and refuse what dotenv can't carry. dotenv
+ * reads `\'` and `\`` as escaped quotes, so a value ending in `\` would run into the next line in those forms. Only
+ * double quotes expand `\n`, so line breaks need a value with neither `"` nor `\`.
+ */
 function envLine(key: string, value: string): string {
   if (!ENV_KEY.test(key)) throw new ProviderError(`env name ${JSON.stringify(key)} is not a valid variable name`)
   if (value.includes("${{"))
     throw new ProviderError(`env ${key} contains \`\${{\`, which Dokploy resolves as a reference to another service`)
-  if (/[\r\n]/.test(value)) throw new ProviderError(`env ${key} contains a line break, which Dokploy cannot store`)
-  if (!value.includes("'")) return `${key}='${value}'`
-  if (!value.includes("`")) return `${key}=\`${value}\``
-  if (!value.includes('"') && !value.includes("\\")) return `${key}="${value}"`
-  throw new ProviderError(`env ${key} mixes quote characters Dokploy's env parser cannot keep`)
+  if (value.includes("\0")) throw new ProviderError(`env ${key} contains a NUL byte, which Dokploy cannot store`)
+  const plain = !value.includes('"') && !value.includes("\\")
+  if (/[\r\n]/.test(value)) {
+    if (plain) return `${key}="${value.replaceAll("\n", "\\n").replaceAll("\r", "\\r")}"`
+    throw new ProviderError(`env ${key} has a line break and a \`"\` or \`\\\`, which dotenv cannot carry together`)
+  }
+  const endsInBackslash = value.endsWith("\\")
+  if (!value.includes("'") && !endsInBackslash) return `${key}='${value}'`
+  if (!value.includes("`") && !endsInBackslash) return `${key}=\`${value}\``
+  if (plain) return `${key}="${value}"`
+  throw new ProviderError(`env ${key} mixes quote characters and backslashes Dokploy's env parser cannot keep`)
 }
 
 export function environmentBody(applicationId: string, spec: Pick<AppSpec, "env" | "build">) {
@@ -78,8 +91,13 @@ export function environmentBody(applicationId: string, spec: Pick<AppSpec, "env"
   }
 }
 
+/**
+ * On by default for apps that set `health`. It runs `sh` in the preview image and needs one of wget, curl or node, which
+ * shell-less, distroless and `python:*-slim` images lack: there every container stays unhealthy and Swarm rolls it back.
+ * Turn it off with `healthCheck: { enabled: false }` in `DokployOptions`.
+ */
 export interface SwarmHealthCheck {
-  /** Off when preview images ship none of wget, curl or node; Swarm then falls back to the image's own HEALTHCHECK. */
+  /** Off leaves the image's own HEALTHCHECK, if any. */
   enabled: boolean
   /** At least the orchestrator's Ready window, or Swarm kills a slow-booting app before Pullcast gives up on it. */
   startPeriodMs: number
