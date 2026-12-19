@@ -25,7 +25,7 @@ interface CheckRun {
 
 /** GitHub's side for one repo: comments, check runs, deployments and their statuses, kept in memory. */
 function githubState() {
-  const comments: { id: number; body: string; performed_via_github_app: { id: number } }[] = []
+  const comments: { id: number; issue: number; body: string; performed_via_github_app: { id: number } }[] = []
   const checkRuns: CheckRun[] = []
   const deployments: { id: number; sha: string; environment: string; performed_via_github_app: { id: number } }[] = []
   const statuses: { deployment: number; state: string; environment_url?: string }[] = []
@@ -38,8 +38,9 @@ function githubState() {
     const body = call.body as Record<string, unknown>
     const m1 = /^\/issues\/(\d+)\/comments/.exec(path)
     if (m1) {
-      if (call.method === "GET") return { body: comments }
-      const c = { id: ++seq, body: String(body.body), performed_via_github_app: { id: APP_ID } }
+      const issue = Number(m1[1])
+      if (call.method === "GET") return { body: comments.filter((c) => c.issue === issue) }
+      const c = { id: ++seq, issue, body: String(body.body), performed_via_github_app: { id: APP_ID } }
       comments.push(c)
       return { status: 201, body: c }
     }
@@ -199,6 +200,7 @@ export function setup(
     },
     pr(action: string, number: number, head: string, opts: Parameters<typeof pullRequest>[2] = {}) {
       const pr = pullRequest(number, head, { ...opts, ...(action === "closed" ? { state: "closed" } : {}) })
+      gh.pulls.set(number, pr)
       this.deliver("pull_request", { action, number, pull_request: pr, repository, installation: { id: 5 } })
     },
     /** Runs due jobs, moving the clock to the next scheduled one, until nothing is queued or `steps` run out. */

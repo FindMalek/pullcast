@@ -80,6 +80,7 @@ const MIGRATIONS: readonly string[] = [
     flight TEXT,
     app_ref TEXT,
     resubmitted INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
     url TEXT,
     flagged TEXT,
     updated_at INTEGER NOT NULL,

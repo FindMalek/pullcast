@@ -37,9 +37,11 @@ test("newest push wins: queued commits are replaced, a running build finishes fi
     h.fake.deploys.map((d) => d.sha),
     [sha(2)],
   )
-  assert.equal(h.gh.check("web", sha(1))?.conclusion, "neutral")
+  assert.equal(h.gh.check("web", sha(1)), undefined, "a head that moved before handling is never queued")
 
   h.pr("synchronize", 12, sha(3))
+  await h.run()
+  assert.equal(h.gh.check("web", sha(3))?.status, "queued")
   h.pr("synchronize", 12, sha(4))
   await h.run()
   assert.equal(h.fake.deploys.length, 1, "no upload over a build that is still queued or running")
@@ -202,4 +204,63 @@ test("a build lost without a trace is resubmitted once with the same commit", as
   fake.drain()
   await h.run()
   assert.match(h.comment(), /\| web \| Ready \|/)
+})
+
+test("a webhook delivered after close does not bring the preview back", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  const { pullRequest, repository: repo } = await import("./harness.ts")
+  h.deliver("pull_request", {
+    action: "synchronize",
+    number: 12,
+    pull_request: pullRequest(12, sha(1)),
+    repository: repo,
+    installation: { id: 5 },
+  })
+  await h.run()
+  assert.equal(h.fake.apps.size, 0)
+  assert.match(h.comment(), /\| web \| Torn down \|/)
+})
+
+test("one app that keeps failing does not block other prs on the connection", async () => {
+  const fake = new FakeProvider()
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async ensureApp(spec: Parameters<FakeProvider["ensureApp"]>[0]) {
+      if (spec.pr === 12) throw new Error("provider 500")
+      return fake.ensureApp(spec)
+    },
+  })
+  const h = setup({ provider })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(2))
+  await h.run(80)
+  assert.deepEqual(
+    fake.deploys.map((d) => d.sha),
+    [sha(2)],
+  )
+  assert.ok(h.gh.comments.some((c) => /\| web \| Failed \|/.test(c.body)))
+})
+
+test("a build the provider calls lost is only torn down after the bounded wait", async () => {
+  const fake = new FakeProvider()
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async status() {
+      return { state: "lost" as const }
+    },
+  })
+  const h = setup({ provider, lostAfterMs: 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.run(3)
+  h.pr("closed", 12, sha(1))
+  await h.run(5)
+  assert.ok(!fake.calls.includes("teardown"), "a lost build may still sit in the provider's queue")
+  fake.drain()
+  await h.run(40)
+  assert.ok(fake.calls.includes("teardown"))
+  assert.equal(fake.deploys.length, 1)
 })

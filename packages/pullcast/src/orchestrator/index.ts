@@ -3,6 +3,7 @@ import { type AppStatus, type CommentApp, findStickyComment, MAX_APPS, renderCom
 import {
   createDeployment,
   type GitHubClient,
+  GitHubNotFoundError,
   type IssueComment,
   type PreviewStatus,
   type RepoRef,
@@ -15,6 +16,7 @@ import {
   type AppRef,
   ArchiveTooLargeError,
   appName,
+  canTeardown,
   type DeployRef,
   type DeployStatus,
   HostConflictError,
@@ -26,7 +28,7 @@ import type { Job } from "../server/jobs.ts"
 import type { JobHandler } from "../server/runner.ts"
 import { PayloadError, type PullRequestView, readEvent, readPullRequest } from "./events.ts"
 import { appSpec, previewHost, SpecError } from "./spec.ts"
-import { type AppRow, createStore, type Flight, type PrRow } from "./store.ts"
+import { type AppRow, createStore, type Flight, type OutboxRow, type PrRow } from "./store.ts"
 import type { AppConfig, Connection, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
 
 export { PayloadError, type PullRequestView, readEvent } from "./events.ts"
@@ -37,6 +39,8 @@ export const TICK_JOB = "orchestrator.tick"
 export const SYNC_JOB = "orchestrator.sync"
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
+const MAX_FAILURES = 5
+const SYNC_RETRY_MS = 30_000
 const WRITE_PERMISSIONS = new Set(["admin", "maintain", "write"])
 const FORK_WARNING = "approved fork commit: it builds with the base config's env and secrets"
 
@@ -174,8 +178,10 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const existing = store.apps(...key)
       if (!config || !connection) return markForTeardown(existing)
       const names = Object.keys(config.apps).filter((name) => {
-        if (APP_NAME.test(name)) return true
-        log.warn("app name is not a lowercase slug; ignored", { repo: pr.repo.id, app: name })
+        try {
+          if (APP_NAME.test(name)) return appName(tag, { repoId: pr.repo.id, pr: pr.number, app: name }) !== ""
+        } catch {}
+        log.warn("app name is not a short lowercase slug; ignored", { repo: pr.repo.id, app: name })
         return false
       })
       const wanted = names.slice(0, MAX_APPS)
@@ -237,7 +243,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     if (found && row.target_sha === pr.headSha && row.teardown === 0) return
     if (row.flight !== null) {
       // A running or possibly queued build of another commit finishes first; the newest commit goes next.
-      store.update(row, { ...base, target_sha: pr.headSha, resubmitted: 0 })
+      store.update(row, { ...base, target_sha: pr.headSha })
     } else {
       store.update(row, {
         ...base,
@@ -263,7 +269,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       log.info("deploy command from a non-writer ignored", { repo: repo.id, pr: number, login })
       return
     }
-    const pr = readPullRequest(repo, await client.request("GET", `${base}/pulls/${number}`))
+    const pr = await currentPullRequest(repo, number, signal)
+    const known = store.pr(repo.id, number)
+    if (known && known.head_sha !== pr.headSha) {
+      // A push landed after the commit the writer saw; approving it would run code nobody reviewed.
+      log.info("deploy command ignored: the pr moved since", { repo: repo.id, pr: number, sha: pr.headSha })
+      return
+    }
     if (pr.open) await onPullRequest(pr, signal, pr.headSha)
   }
 
@@ -275,10 +287,45 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       log.error("tick for an unknown connection", { connection: name })
       return
     }
-    for (const row of store.inFlight(name)) await poll(connection, row, signal)
-    for (const row of store.toTearDown(name)) await tearDown(connection, row, signal)
-    if (store.inFlight(name).length === 0) await submitNext(connection, name, signal)
-    if (store.inFlight(name).length > 0 || store.queued(name).length > 0) tickSoon(name, pollMs)
+    try {
+      for (const row of store.inFlight(name)) await guard(row, signal, () => poll(connection, row, signal))
+      for (const row of store.toTearDown(name)) await guard(row, signal, () => tearDown(connection, row, signal))
+      if (store.inFlight(name).length === 0) await submitNext(connection, name, signal)
+    } finally {
+      // The chain re-arms itself rather than leaning on runner retries, which give up after a few attempts.
+      const pending =
+        store.inFlight(name).length > 0 || store.queued(name).length > 0 || store.toTearDown(name).length > 0
+      if (pending && !signal.aborted) tickSoon(name, pollMs)
+    }
+  }
+
+  /**
+   * Runs one app's step so its error cannot stall the rest of the connection. A row that keeps failing outside a
+   * build is failed; a build in flight keeps being polled, since the provider being down says nothing about it.
+   */
+  async function guard(row: AppRow, signal: AbortSignal, step: () => Promise<void>): Promise<void> {
+    try {
+      await step()
+      const after = store.app(row.repo_id, row.pr_number, row.app)
+      if (after && after.failures > 0) store.update(after, { failures: 0 })
+    } catch (error) {
+      if (signal.aborted) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      log.warn("preview step failed", { repo: row.repo_id, pr: row.pr_number, app: row.app, error: detail })
+      const current = store.app(row.repo_id, row.pr_number, row.app)
+      if (!current) return
+      const failures = current.failures + 1
+      // A teardown keeps retrying (giving up would leak the provider app); so does a build that may be queued.
+      if (failures < MAX_FAILURES || current.flight?.uploading || current.teardown === 1) {
+        store.update(current, { failures })
+        return
+      }
+      transaction(db, () => {
+        const failed = { status: "failed" as AppStatus, flight: null, failures: 0, target_sha: null }
+        if (store.update(current, failed, true) && current.sha) report(current, current.sha, "failed", detail)
+      })
+      syncSoon(row.repo_id, row.pr_number)
+    }
   }
 
   function pullRequest(row: AppRow): PrRow {
@@ -300,7 +347,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         syncSoon(row.repo_id, row.pr_number)
         continue
       }
-      await submit(connection, row, row.target_sha!, signal)
+      await guard(row, signal, () => submit(connection, row, row.target_sha!, signal))
       return
     }
   }
@@ -308,7 +355,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   function dependencies(row: AppRow): "ok" | "wait" | "failed" {
     for (const dep of row.spec.config.dependsOn ?? []) {
       const other = store.app(row.repo_id, row.pr_number, dep)
-      if (!other || other.teardown === 1) return "failed"
+      if (!other || other.teardown === 1 || dep === row.app) return "failed"
+      if (other.spec.config.dependsOn?.includes(row.app)) return "failed"
       if (other.sha !== row.target_sha || other.flight !== null) return "wait"
       if (other.status === "ready" || other.status === "hook-failed") continue
       if (other.status === "queued" || other.status === "building") return "wait"
@@ -398,8 +446,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       store.update(row, { flight: null, status: "queued" }, true)
       return
     }
-    const elapsed = now() - flight.submittedAt
     if (!flight.deploy) {
+      const elapsed = now() - flight.submittedAt
       // The upload never returned a ref, so the build may sit in the provider's queue with no trace we can read.
       if (elapsed > lostAfterMs) {
         return finish(
@@ -414,11 +462,15 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     const adapter = connection.adapter
     const status = await adapter.status(flight.deploy, signal)
+    const elapsed = now() - flight.submittedAt
     if (status.id && !flight.deploy.id) {
       flight.deploy = { ...flight.deploy, id: status.id }
       if (!store.update(row, { flight })) return
     }
-    if (TERMINAL_STATES.has(status.state)) return finish(connection, row, flight, status, signal)
+    // `lost` may still sit in the provider's queue: only after the bounded wait is it safe to tear down or overwrite.
+    const settled = TERMINAL_STATES.has(status.state) && (canTeardown(status.state) || elapsed > lostAfterMs)
+    if (settled) return finish(connection, row, flight, status, signal)
+    if (status.state === "lost") return
 
     const unwanted = row.teardown === 1 || row.target_sha !== flight.sha
     if (unwanted && !flight.cancelRequested && cancelsQueued(adapter)) {
@@ -446,7 +498,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     signal: AbortSignal,
   ): Promise<void> {
     const superseded = row.teardown === 1 || row.target_sha !== flight.sha
-    const dropped = (status.state === "lost" || status.state === "canceled") && !flight.cancelRequested
+    // A cancel we asked for only drops the build when the app still wants another commit.
+    const dropped = (status.state === "lost" || status.state === "canceled") && (!flight.cancelRequested || !superseded)
     if (dropped && row.resubmitted === 0 && row.teardown === 0) {
       log.warn("build lost; resubmitting the same commit once", { app: row.app, sha: flight.sha, state: status.state })
       return submit(connection, row, flight.sha, signal, true)
@@ -468,7 +521,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const next =
         superseded && row.teardown === 0 && row.target_sha
           ? { status: "queued" as AppStatus, sha: row.target_sha, queued_at: now(), resubmitted: 0 }
-          : { status: result as AppStatus }
+          : superseded && row.teardown === 0 && row.skip_reason
+            ? { status: "skipped" as AppStatus }
+            : { status: result as AppStatus }
       if (!store.update(row, { flight: null, flagged: null, url, ...next })) return
       report(row, flight.sha, result, detail, url)
     })
@@ -520,38 +575,27 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   // GitHub writes, serialised and debounced per PR
 
   async function sync(repoId: number, number: number, signal: AbortSignal): Promise<void> {
+    try {
+      await write(repoId, number, signal)
+    } catch (error) {
+      if (signal.aborted) throw error
+      // Retried on its own timer: runner retries give up after a few attempts and would strand the outbox.
+      log.warn("github write failed; retrying", { repo: repoId, pr: number, error: String(error) })
+      schedule(`sync:${repoId}:${number}`, SYNC_JOB, { repoId, pr: number }, now() + SYNC_RETRY_MS)
+    }
+  }
+
+  async function write(repoId: number, number: number, signal: AbortSignal): Promise<void> {
     const pr = store.pr(repoId, number)
     if (!pr) return
     const client = options.github(pr.installation_id, signal)
     const repo: RepoRef = { owner: pr.owner, repo: pr.repo }
     for (const entry of store.outbox(repoId, number)) {
-      const status = entry.status as PreviewStatus
-      const known = store.objects(repoId, number, entry.app, entry.sha)
-      const checkRunId = await upsertCheckRun(client, {
-        repo,
-        sha: entry.sha,
-        app: entry.app,
-        status,
-        ...(known?.check_run_id ? { checkRunId: known.check_run_id } : {}),
-        ...(entry.url ? { previewUrl: entry.url } : {}),
-        ...(entry.detail ? { detail: entry.detail } : {}),
-      })
-      store.saveObjects(repoId, number, entry.app, entry.sha, { check_run_id: checkRunId })
-      if (status === "torn-down") {
-        for (const deploymentId of store.deployments(repoId, number, entry.app)) {
-          await setDeploymentStatus(client, { repo, deploymentId, status })
-        }
-      } else if (status !== "queued" && status !== "skipped" && (status !== "superseded" || known?.deployment_id)) {
-        const deploymentId =
-          known?.deployment_id ?? (await createDeployment(client, { repo, sha: entry.sha, app: entry.app }))
-        store.saveObjects(repoId, number, entry.app, entry.sha, { deployment_id: deploymentId })
-        await setDeploymentStatus(client, {
-          repo,
-          deploymentId,
-          status,
-          ...(entry.url ? { environmentUrl: entry.url } : {}),
-          ...(entry.detail ? { description: entry.detail } : {}),
-        })
+      try {
+        await send(client, repo, entry)
+      } catch (error) {
+        if (!(error instanceof GitHubNotFoundError)) throw error
+        log.warn("github object gone; write dropped", { repo: repoId, pr: number, app: entry.app, sha: entry.sha })
       }
       store.sent(entry.id)
     }
@@ -572,6 +616,38 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       body: renderComment({ version: 1, sha: pr.head_sha, branch: pr.branch, apps }),
       findSticky: (comments) => findStickyComment(comments, client.appId),
     })
+  }
+
+  async function send(client: GitHubClient, repo: RepoRef, entry: OutboxRow): Promise<void> {
+    const { repo_id: repoId, pr_number: number } = entry
+    const status = entry.status as PreviewStatus
+    const known = store.objects(repoId, number, entry.app, entry.sha)
+    const checkRunId = await upsertCheckRun(client, {
+      repo,
+      sha: entry.sha,
+      app: entry.app,
+      status,
+      ...(known?.check_run_id ? { checkRunId: known.check_run_id } : {}),
+      ...(entry.url ? { previewUrl: entry.url } : {}),
+      ...(entry.detail ? { detail: entry.detail } : {}),
+    })
+    store.saveObjects(repoId, number, entry.app, entry.sha, { check_run_id: checkRunId })
+    if (status === "torn-down") {
+      for (const deploymentId of store.deployments(repoId, number, entry.app)) {
+        await setDeploymentStatus(client, { repo, deploymentId, status })
+      }
+    } else if (status !== "queued" && status !== "skipped" && (status !== "superseded" || known?.deployment_id)) {
+      const deploymentId =
+        known?.deployment_id ?? (await createDeployment(client, { repo, sha: entry.sha, app: entry.app }))
+      store.saveObjects(repoId, number, entry.app, entry.sha, { deployment_id: deploymentId })
+      await setDeploymentStatus(client, {
+        repo,
+        deploymentId,
+        status,
+        ...(entry.url ? { environmentUrl: entry.url } : {}),
+        ...(entry.detail ? { description: entry.detail } : {}),
+      })
+    }
   }
 
   function queuePosition(row: AppRow): number | undefined {
@@ -600,14 +676,21 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     if (event.kind === "ignore") return
     if (event.kind === "deploy_command") return onDeployCommand(event.repo, event.number, event.login, signal)
-    return onPullRequest(event.pr, signal)
+    // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
+    return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)
   }
 
-  return {
-    handler: handle,
-    resume() {
-      for (const connection of store.pendingConnections()) tickSoon(connection)
-      for (const { repo_id, pr_number } of store.outboxPrs()) syncSoon(repo_id, pr_number)
-    },
+  async function currentPullRequest(repo: RepoCoords, number: number, signal: AbortSignal): Promise<PullRequestView> {
+    const client = options.github(repo.installationId, signal)
+    const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls/${number}`
+    return readPullRequest(repo, await client.request("GET", path))
   }
+
+  function resume(): void {
+    for (const connection of store.pendingConnections()) tickSoon(connection)
+    for (const { repo_id, pr_number } of store.outboxPrs()) syncSoon(repo_id, pr_number)
+  }
+  resume()
+
+  return { handler: handle, resume }
 }

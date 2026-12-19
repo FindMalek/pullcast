@@ -52,6 +52,8 @@ export interface AppRow {
   flight: Flight | null
   app_ref: AppRef | null
   resubmitted: number
+  /** Errors in a row while working on this app; past a limit it fails instead of blocking the queue. */
+  failures: number
   url: string | null
   flagged: string | null
   updated_at: number
