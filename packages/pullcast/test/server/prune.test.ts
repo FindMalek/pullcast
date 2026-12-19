@@ -158,6 +158,25 @@ test("batches of github objects step past the rows they keep", async () => {
   )
 })
 
+test("keeps github objects of a closed PR with an outbox row or a live app", async () => {
+  const { db, clock, pruner } = setup()
+  for (let pr = 1; pr <= 3; pr++) closedPr(db, pr, 0, clock.t - 8 * DAY)
+  db.prepare(
+    "INSERT INTO github_outbox (repo_id, pr_number, app, sha, status) VALUES (1, 1, 'web', 'sha', 'queued')",
+  ).run()
+  db.prepare(
+    "INSERT INTO preview_apps (repo_id, pr_number, app, connection, spec, status, updated_at) VALUES (1, 2, 'web', 'c', '{}', 'building', 0)",
+  ).run()
+  assert.equal((await pruner.prune()).github_objects, 1)
+  assert.deepEqual(
+    db
+      .prepare("SELECT pr_number FROM github_objects ORDER BY pr_number")
+      .all()
+      .map((r) => r.pr_number),
+    [1, 2],
+  )
+})
+
 test("the prune job re-arms itself and survives a crash mid-run", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pullcast-prune-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -198,32 +217,71 @@ test("the prune job re-arms itself and survives a crash mid-run", async (t) => {
   assert.deepEqual(others, ["github.pull_request"])
 })
 
-test("vacuums every freed page, a chunk at a time", async () => {
-  const { db, clock, jobs, pruner } = setup()
-  clock.t -= 8 * DAY
+function oldBigJobs(db: DatabaseSync, clock: { t: number }, jobs: ReturnType<typeof createJobStore>): void {
   const big = { pad: "x".repeat(8000) }
-  for (let i = 0; i < 1000; i++) jobs.enqueue("github.pull_request", big, clock.t)
-  db.prepare("UPDATE jobs SET status = 'done'").run()
-  clock.t += 8 * DAY
+  for (let i = 0; i < 1000; i++) jobs.enqueue("github.pull_request", big, clock.t - 8 * DAY)
+  db.prepare("UPDATE jobs SET status = 'done', updated_at = ?").run(clock.t - 8 * DAY)
+}
+
+const freePages = (db: DatabaseSync) =>
+  (db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count
+
+test("vacuums every freed page in chunks, yielding between them", async () => {
+  const { db, clock, jobs, pruner } = setup()
+  oldBigJobs(db, clock, jobs)
+  const events: string[] = []
+  const exec = db.exec.bind(db)
+  db.exec = (sql: string) => {
+    if (sql.includes("incremental_vacuum")) {
+      events.push("vacuum")
+      setImmediate(() => events.push("tick"))
+    }
+    exec(sql)
+  }
   assert.equal((await pruner.prune()).jobs, 1000)
-  assert.equal((db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count, 0)
+  assert.equal(freePages(db), 0)
+  const chunks = events.filter((e) => e === "vacuum").length
+  assert.ok(chunks > 1, `${chunks} chunk`)
+  assert.ok(!events.join().includes("vacuum,vacuum"), events.join())
 })
 
-test("a reader holding the database does not stall the checkpoint", async (t) => {
+test("a reader holding the database does not stall the checkpoint or grow the wal", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pullcast-prune-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const path = join(dir, "pullcast.db")
-  const { db, clock, pruner, lines } = setup(openDatabase(path))
+  const { db, clock, jobs, pruner, lines } = setup(openDatabase(path))
   t.after(() => db.close())
-  const delivery = db.prepare("INSERT INTO deliveries (guid, event, received_at) VALUES (?, 'e', ?)")
-  for (let i = 0; i < 10; i++) delivery.run(`g${i}`, clock.t - 8 * DAY)
+  oldBigJobs(db, clock, jobs)
   const reader = new DatabaseSync(path)
   t.after(() => reader.close())
   reader.exec("BEGIN")
-  reader.prepare("SELECT count(*) FROM deliveries").get()
+  reader.prepare("SELECT count(*) FROM jobs").get()
 
   const started = performance.now()
-  assert.equal((await pruner.prune()).deliveries, 10)
+  assert.equal((await pruner.prune()).jobs, 1000)
   assert.ok(performance.now() - started < 1000)
   assert.ok(lines.some((line) => line.includes("wal checkpoint skipped")))
+  assert.ok(freePages(db) > 0, "vacuum waits for the reader")
+  assert.equal((db.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout, 5000)
+})
+
+test("an aborted prune deletes nothing", async () => {
+  const { db, clock, pruner, count } = setup()
+  const delivery = db.prepare("INSERT INTO deliveries (guid, event, received_at) VALUES (?, 'e', ?)")
+  for (let i = 0; i < 3; i++) delivery.run(`g${i}`, clock.t - 8 * DAY)
+  assert.deepEqual(await pruner.prune(AbortSignal.abort()), { deliveries: 0, jobs: 0, timers: 0, github_objects: 0 })
+  assert.equal(count("deliveries"), 3)
+})
+
+test("a prune that throws still leaves the next one queued", async () => {
+  const { db, clock, jobs, pruner } = setup(openDatabase(":memory:"), { maxAttempts: 1 })
+  const runner = createRunner({ jobs, log: quiet, owner: "w", handler: pruner.wrap(async () => {}) })
+  pruner.schedule(clock.t)
+  db.exec("DROP TABLE timers")
+  assert.equal(await runner.runOnce(), true)
+  const queued = db.prepare("SELECT run_after FROM jobs WHERE kind = ? AND status = 'queued'").all(PRUNE_JOB)
+  assert.deepEqual(
+    queued.map((r) => r.run_after),
+    [clock.t + 60 * 60_000],
+  )
 })

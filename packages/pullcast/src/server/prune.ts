@@ -113,9 +113,9 @@ export function createPruner(options: PruneOptions): Pruner {
     }
   }
 
-  async function vacuum(signal?: AbortSignal): Promise<void> {
+  async function vacuum(signal?: AbortSignal): Promise<boolean> {
     const { auto_vacuum } = db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
-    if (auto_vacuum !== 2) return
+    if (auto_vacuum !== 2) return false
     const free = () => (freelist.get() as { freelist_count: number }).freelist_count
     let before = Number.POSITIVE_INFINITY
     let left = free()
@@ -125,15 +125,17 @@ export function createPruner(options: PruneOptions): Pruner {
       before = left
       left = free()
     }
+    return before !== Number.POSITIVE_INFINITY
   }
 
-  function checkpoint(): void {
+  function checkpoint(): boolean {
     const { timeout } = db.prepare("PRAGMA busy_timeout").get() as { timeout: number }
     // Another reader (a backup, a sqlite3 shell) would otherwise hold the event loop for the whole busy timeout.
     db.exec("PRAGMA busy_timeout = 0")
     try {
       const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy: number }
       if (result.busy) log.warn("wal checkpoint skipped, database busy")
+      return !result.busy
     } finally {
       db.exec(`PRAGMA busy_timeout = ${timeout}`)
     }
@@ -161,8 +163,8 @@ export function createPruner(options: PruneOptions): Pruner {
         timers: await drain((n) => Number(batches.timers.run(n).changes), signal),
         github_objects: await drain(githubObjects(t - closedPrMs), signal),
       }
-      await vacuum(signal)
-      if (Object.values(deleted).some((n) => n > 0) && !signal?.aborted) checkpoint()
+      // While another reader pins the WAL, vacuuming would only grow it.
+      if (!signal?.aborted && checkpoint() && (await vacuum(signal)) && !signal?.aborted) checkpoint()
       log.info("database pruned", { deleted, rows: await sizes() })
       return deleted
     },

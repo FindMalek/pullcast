@@ -1,7 +1,11 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
-import { MIGRATIONS, migrate } from "../../src/server/db.ts"
+import { MIGRATIONS, migrate, openDatabase } from "../../src/server/db.ts"
+
+// Append only: a shipped migration never changes, a new one adds its hash at the end.
+const SHIPPED = ["9f13e641507250bc", "c6548b986400b313", "0b932216feba4b37"]
 
 function schema(db: DatabaseSync): unknown {
   return {
@@ -25,4 +29,22 @@ test("refuses a database newer than this pullcast", () => {
   const db = new DatabaseSync(":memory:")
   migrate(db)
   assert.throws(() => migrate(db, MIGRATIONS.slice(0, -1)), /is newer than this pullcast/)
+})
+
+test("shipped migrations are never edited or reordered", () => {
+  const hashes = MIGRATIONS.map((sql) => createHash("sha256").update(sql).digest("hex").slice(0, 16))
+  assert.deepEqual(hashes.slice(0, SHIPPED.length), SHIPPED)
+})
+
+test("the prune lookups have their indexes", () => {
+  const db = openDatabase(":memory:")
+  const columns = (index: string) =>
+    db
+      .prepare(`PRAGMA index_info(${index})`)
+      .all()
+      .map((c) => c.name)
+  assert.deepEqual(columns("deliveries_received"), ["received_at"])
+  assert.deepEqual(columns("deliveries_job"), ["job_id"])
+  assert.deepEqual(columns("jobs_finished"), ["status", "updated_at"])
+  assert.deepEqual(columns("github_outbox_pr"), ["repo_id", "pr_number"])
 })
