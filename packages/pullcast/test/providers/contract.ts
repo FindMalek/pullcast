@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
-import { HostConflictError, NotFoundError } from "../../src/providers/errors.ts"
+import { BusyError, HostConflictError, NotFoundError } from "../../src/providers/errors.ts"
 import {
   type AppKey,
   type AppRef,
@@ -23,8 +23,8 @@ export interface ContractHarness {
   untilBuilding(deploy: DeployRef): Promise<void>
   /** Creates an app outside Pullcast's naming that serves `host`; returns its cleanup. */
   createForeignApp(host: string): Promise<() => Promise<void>>
-  /** Whether an upload replaces the code of a job still queued for the same app (Dokploy does). */
-  overwritesQueuedUpload: boolean
+  /** What a deploy does while the app already has one queued: refuse with `BusyError`, or replace the queued job's code. */
+  queuedDeploy: "refuses" | "overwrites"
   /** A zip that builds into an app answering on `spec.port`. */
   archive: Uint8Array
   /** A zip whose build fails. */
@@ -83,7 +83,8 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
 
   test(`${name}: cancel is offered exactly when the capability says so`, async () => {
     const h = await make()
-    assert.equal(typeof h.adapter.cancel === "function", h.adapter.capabilities.cancel)
+    const { cancelQueued, cancelRunning } = h.adapter.capabilities
+    assert.equal(typeof h.adapter.cancel === "function", cancelQueued || cancelRunning)
   })
 
   contract("ensureApp is idempotent by name and applies spec updates", async (h, track) => {
@@ -202,14 +203,22 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     await assert.rejects(h.adapter.deploy(app, { sha: sha("a"), archive: h.archive }), NotFoundError)
   })
 
-  contract("status reports the sha actually built when an upload overwrote a queued job", async (h, track) => {
-    const app = track(await h.adapter.ensureApp(h.spec()))
-    const first = await h.adapter.deploy(app, { sha: sha("1"), archive: h.archive })
-    await h.adapter.deploy(app, { sha: sha("2"), archive: h.archive })
-    await h.settle()
-    const built = (await h.adapter.status(first)).sha
-    if (built !== undefined) assert.equal(built, h.overwritesQueuedUpload ? sha("2") : sha("1"))
-  })
+  contract(
+    "a deploy while one is queued is refused, or the status reports the sha actually built",
+    async (h, track) => {
+      const app = track(await h.adapter.ensureApp(h.spec()))
+      const first = await h.adapter.deploy(app, { sha: sha("1"), archive: h.archive })
+      const second = h.adapter.deploy(app, { sha: sha("2"), archive: h.archive })
+      if (h.queuedDeploy === "refuses") {
+        await assert.rejects(second, BusyError)
+        return
+      }
+      await second
+      await h.settle()
+      const built = (await h.adapter.status(first)).sha
+      if (built !== undefined) assert.equal(built, sha("2"))
+    },
+  )
 
   contract("a failing build reaches failed", async (h, track) => {
     const app = track(await h.adapter.ensureApp(h.spec()))

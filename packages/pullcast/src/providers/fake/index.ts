@@ -77,7 +77,13 @@ const running = (d: FakeDeploy): boolean => d.state === "queued" || d.state === 
  */
 export class FakeProvider implements ProviderAdapter {
   readonly name = "fake"
-  readonly capabilities = { pinCommit: true, cancel: false, logStream: "stream", compose: false } as const
+  readonly capabilities = {
+    pinCommit: true,
+    cancelQueued: false,
+    cancelRunning: false,
+    logStream: "stream",
+    compose: false,
+  } as const
 
   readonly store: FakeStore
   readonly calls: string[] = []
@@ -164,9 +170,13 @@ export class FakeProvider implements ProviderAdapter {
     return [...this.apps.values()].map((a) => a.ref).filter((r) => parseAppName(r.name)?.instance === owner.instance)
   }
 
-  async teardown(ref: AppRef): Promise<void> {
+  async teardown(ref: AppRef, signal?: AbortSignal): Promise<void> {
     this.calls.push("teardown")
-    while (this.deploys.some((d) => d.appId === ref.id && running(d))) await this.store.changed()
+    while (this.deploys.some((d) => d.appId === ref.id && running(d))) {
+      signal?.throwIfAborted()
+      await this.store.changed()
+    }
+    signal?.throwIfAborted()
     this.apps.delete(ref.id)
   }
 
