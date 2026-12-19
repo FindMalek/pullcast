@@ -81,7 +81,9 @@ test("403 without rate-limit signals is a permission error, 404 and 410 are not-
   const forbidden = await client.request("POST", "/forbidden", {}).catch((e: unknown) => e)
   assert.ok(forbidden instanceof GitHubPermissionError)
   assert.equal(forbidden.status, 403)
-  await assert.rejects(client.request("GET", "/gone"), GitHubNotFoundError)
+  const gone = await client.request("GET", "/gone").catch((e: unknown) => e)
+  assert.ok(gone instanceof GitHubNotFoundError)
+  assert.equal(gone.apiMessage, "Issues are disabled")
   await assert.rejects(client.request("GET", "/missing"), GitHubNotFoundError)
 })
 
