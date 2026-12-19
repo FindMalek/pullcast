@@ -26,6 +26,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
+      - run: node .github/scripts/docs-public-url.mjs
       - run: pnpm check-types
       - run: pnpm test
       - run: pnpm build
