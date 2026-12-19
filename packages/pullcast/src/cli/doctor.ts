@@ -1,16 +1,19 @@
-import { readFile } from "node:fs/promises"
+import { lstat } from "node:fs/promises"
 import { join } from "node:path"
 import { ConfigError, type ConfigValue, evaluateConfig, FunctionMarker, PluginCall } from "../config/evaluate.ts"
 import { clean, nodeFs, type WorkspaceFs } from "../workspace/index.ts"
 import { parseArgs } from "./args.ts"
-import { CONFIG_FILE } from "./init.ts"
+import { CONFIG_FILE, rootProblem } from "./root.ts"
 
 export const DOCTOR_USAGE = `usage: pullcast doctor
 
-Checks ${CONFIG_FILE} in this directory without running it: that it parses, and that every app has a
-build source in the repo and a port. Exits 1 when something is wrong.`
+Checks ${CONFIG_FILE} at the repo root without running it: that it parses, names a provider, and that
+every app has a build source in the repo and a port. The full schema is not checked yet. Exits 1 when
+something is wrong.`
 
 type Status = "pass" | "warn" | "fail"
+const MAX_NAME_WIDTH = 60
+
 interface Check {
   name: string
   status: Status
@@ -28,28 +31,39 @@ export async function doctor(argv: string[], cwd: string): Promise<number> {
     return 1
   }
 
-  const checks = await runChecks(cwd)
-  const width = Math.max(...checks.map((c) => c.name.length), "check".length)
-  console.log(`${"check".padEnd(width)}  result  detail`)
-  for (const check of checks) {
-    console.log(`${clean(check.name).padEnd(width)}  ${check.status.padEnd(6)}  ${clean(check.detail)}`)
+  const misplaced = await rootProblem(cwd)
+  if (misplaced) {
+    console.error(misplaced)
+    return 1
   }
+
+  const checks = (await runChecks(cwd)).map((c) => ({ ...c, name: clean(c.name), detail: clean(c.detail) }))
+  const width = Math.min(Math.max(...checks.map((c) => c.name.length), "check".length), MAX_NAME_WIDTH)
+  console.log(`${"check".padEnd(width)}  result  detail`)
+  for (const check of checks) console.log(`${check.name.padEnd(width)}  ${check.status.padEnd(6)}  ${check.detail}`)
   const failed = checks.filter((c) => c.status === "fail").length
   const warned = checks.filter((c) => c.status === "warn").length
   console.log(
     failed > 0
       ? `\n${failed} problem${failed === 1 ? "" : "s"} to fix${warned ? `, ${warned} warning${warned === 1 ? "" : "s"}` : ""}`
-      : `\nall good${warned ? ` (${warned} warning${warned === 1 ? "" : "s"})` : ""}`,
+      : `\nall good${warned ? ` (${warned} warning${warned === 1 ? "" : "s"})` : ""}, schema not checked yet`,
   )
   return failed > 0 ? 1 : 0
 }
 
 async function runChecks(cwd: string): Promise<Check[]> {
-  let source: string
-  try {
-    source = await readFile(join(cwd, CONFIG_FILE), "utf8")
-  } catch {
-    return [{ name: "config", status: "fail", detail: `no ${CONFIG_FILE} here, run pullcast init` }]
+  const fs = nodeFs(cwd)
+  // through the repo fs: a config that is a symlink out of the repo, a FIFO, a device or over 1 MB is never read
+  const source = await fs.readFile(CONFIG_FILE)
+  if (source === undefined) {
+    const present = await lstat(join(cwd, CONFIG_FILE)).then(
+      () => true,
+      () => false,
+    )
+    const detail = present
+      ? `${CONFIG_FILE} is not a regular file in the repo under 1 MB`
+      : `no ${CONFIG_FILE} here, run pullcast init`
+    return [{ name: "config", status: "fail", detail }]
   }
   let config: ConfigValue
   try {
@@ -60,12 +74,19 @@ async function runChecks(cwd: string): Promise<Check[]> {
   }
   // TODO(#4): validate against the config schema once it lands; until then only what is checked below.
   const checks: Check[] = [{ name: "config", status: "pass", detail: `${CONFIG_FILE} parses as data` }]
+  const provider = record(config)?.provider
+  checks.push(
+    typeof provider === "string" && provider !== ""
+      ? { name: "provider", status: "pass", detail: provider }
+      : provider === undefined
+        ? { name: "provider", status: "warn", detail: 'no provider: add provider: "<name>" from your Pullcast server' }
+        : { name: "provider", status: "fail", detail: "must be the name of a provider connection" },
+  )
   const apps = record(record(config)?.apps)
   if (!apps || Object.keys(apps).length === 0) {
     checks.push({ name: "apps", status: "fail", detail: "no apps: add at least one under apps" })
     return checks
   }
-  const fs = nodeFs(cwd)
   for (const [name, raw] of Object.entries(apps)) {
     checks.push(...(await checkApp(fs, name, record(raw))))
   }
@@ -79,7 +100,12 @@ async function checkApp(fs: WorkspaceFs, name: string, app: Record<string, Confi
   const build = record(app.build)
   const dockerfile = build?.dockerfile
   const staticDir = build?.static
-  if (typeof dockerfile === "string") {
+  const railpack = build?.railpack
+  const path = typeof dockerfile === "string" ? dockerfile : typeof staticDir === "string" ? staticDir : undefined
+  const badPath = path === undefined ? undefined : pathProblem(path)
+  if (badPath) {
+    checks.push({ name: `${at}.build`, status: "fail", detail: badPath })
+  } else if (typeof dockerfile === "string") {
     const found = (await fs.readFile(dockerfile)) !== undefined
     checks.push(
       found
@@ -93,11 +119,17 @@ async function checkApp(fs: WorkspaceFs, name: string, app: Record<string, Confi
         ? { name: `${at}.build`, status: "pass", detail: `static ${staticDir}` }
         : { name: `${at}.build`, status: "fail", detail: `${staticDir} is not a directory in the repo` },
     )
+  } else if (railpack !== undefined) {
+    checks.push({ name: `${at}.build`, status: "pass", detail: "railpack" })
   } else {
-    checks.push({ name: `${at}.build`, status: "fail", detail: "needs build: { dockerfile } or build: { static }" })
+    checks.push({
+      name: `${at}.build`,
+      status: "fail",
+      detail: "needs build: { dockerfile }, { static } or { railpack }",
+    })
   }
 
-  const port = app.port
+  const port = app.port ?? (typeof staticDir === "string" ? 80 : undefined)
   checks.push(
     typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65536
       ? { name: `${at}.port`, status: "pass", detail: String(port) }
@@ -107,6 +139,8 @@ async function checkApp(fs: WorkspaceFs, name: string, app: Record<string, Confi
   const health = app.health
   if (typeof health === "string" && health.startsWith("/")) {
     checks.push({ name: `${at}.health`, status: "pass", detail: health })
+  } else if (health === false) {
+    checks.push({ name: `${at}.health`, status: "pass", detail: "off: Ready once the provider is done" })
   } else if (health === undefined || health === null) {
     checks.push({
       name: `${at}.health`,
@@ -117,6 +151,14 @@ async function checkApp(fs: WorkspaceFs, name: string, app: Record<string, Confi
     checks.push({ name: `${at}.health`, status: "fail", detail: 'must be a path starting with "/"' })
   }
   return checks
+}
+
+/** The server builds on Linux from the repo root, so only relative posix paths inside the repo work there. */
+function pathProblem(path: string): string | undefined {
+  if (path.includes("\\")) return `${path}: use / in paths, not \\`
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) return `${path}: must be relative to the repo root`
+  if (path.split("/").includes("..")) return `${path}: must stay inside the repo, no ..`
+  return undefined
 }
 
 function record(value: ConfigValue | undefined): Record<string, ConfigValue> | undefined {

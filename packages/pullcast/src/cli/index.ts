@@ -54,6 +54,11 @@ if (local) {
       process.exitCode = 1
     },
   )
+} else if (command === "serve" && rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+  console.log(USAGE)
+} else if (command === "serve" && rest.length > 0) {
+  console.error(`unknown option ${rest[0]}\n\n${USAGE}`)
+  process.exitCode = 1
 } else if (command === "serve") {
   serve().catch((error: unknown) => {
     console.error(`pullcast serve failed: ${error instanceof Error ? error.message : String(error)}`)

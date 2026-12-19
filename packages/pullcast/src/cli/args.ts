@@ -12,8 +12,12 @@ export function parseArgs(argv: string[], flags: string[], valued: string[] = []
     const [name, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg]
     if (flags.includes(name!) && inline === undefined) out.flags.add(name!)
     else if (valued.includes(name!)) {
-      const value = inline ?? argv[++i]
+      // a separated value that looks like an option is a missing value: `--provider --dry-run` must not write
+      const separated = inline === undefined ? argv[i + 1] : undefined
+      const value = inline ?? (separated?.startsWith("-") ? undefined : separated)
+      if (inline === undefined && value !== undefined) i++
       if (value === undefined || value === "") out.errors.push(`${name} needs a value`)
+      else if (out.values.has(name!)) out.errors.push(`${name} given twice`)
       else out.values.set(name!, value)
     } else out.errors.push(`unknown option ${arg}`)
   }

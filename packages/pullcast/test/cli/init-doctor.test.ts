@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { execFile, execFileSync } from "node:child_process"
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { test } from "node:test"
@@ -10,9 +10,14 @@ const CLI = join(dirname(fileURLToPath(import.meta.url)), "../../src/cli/index.t
 
 function run(cwd: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, [CLI, ...args], { cwd, env: { ...process.env, NO_COLOR: "1" } }, (error, out, err) => {
-      resolve({ code: error ? Number(error.code ?? 1) : 0, out, err })
-    })
+    execFile(
+      process.execPath,
+      [CLI, ...args],
+      { cwd, env: { ...process.env, NO_COLOR: "1" }, timeout: 20_000 },
+      (error, out, err) => {
+        resolve({ code: error ? Number(error.code ?? 1) : 0, out, err })
+      },
+    )
   })
 }
 
@@ -83,12 +88,146 @@ test("init leaves an existing config alone unless forced, and dry-run only print
 })
 
 test("doctor fails on a config the evaluator refuses, without running it", async (t) => {
+  const configs = [
+    'import { writeFileSync } from "node:fs"\nwriteFileSync("marker", "ran")\nexport default { apps: {} }\n',
+    'export default (() => { process.getBuiltinModule("node:fs").writeFileSync("marker", "ran"); return { apps: {} } })()\n',
+  ]
+  for (const config of configs) {
+    const root = await repo(t, { "pullcast.config.ts": config })
+    const result = await run(root, "doctor")
+    assert.equal(result.code, 1)
+    assert.match(result.out, /config\s+fail/)
+    await assert.rejects(access(join(root, "marker")))
+  }
+})
+
+test("doctor reads only a regular config file inside the repo", async (t) => {
+  const outside = await repo(t, { "outside.ts": 'export default { provider: "x", apps: {} }\n' })
+  const linked = await repo(t, {})
+  await symlink(join(outside, "outside.ts"), join(linked, "pullcast.config.ts"))
+  const zero = await repo(t, {})
+  await symlink("/dev/zero", join(zero, "pullcast.config.ts"))
+  const fifo = await repo(t, {})
+  execFileSync("mkfifo", [join(fifo, "pullcast.config.ts")])
+  for (const root of [linked, zero, fifo]) {
+    const result = await run(root, "doctor")
+    assert.equal(result.code, 1, result.out)
+    assert.match(result.out, /config\s+fail\s+pullcast\.config\.ts is not a regular file in the repo/)
+  }
+})
+
+test("init --force never writes through a symlinked config", async (t) => {
+  const outside = await repo(t, { "victim.txt": "PRECIOUS" })
+  const root = await repo(t, turborepo)
+  await symlink(join(outside, "victim.txt"), join(root, "pullcast.config.ts"))
+  const dangling = await repo(t, turborepo)
+  await symlink(join(outside, "new.txt"), join(dangling, "pullcast.config.ts"))
+  for (const dir of [root, dangling]) {
+    const result = await run(dir, "init", "--force")
+    assert.equal(result.code, 1)
+    assert.match(result.err, /is not a regular file/)
+  }
+  assert.equal(await readFile(join(outside, "victim.txt"), "utf8"), "PRECIOUS")
+  await assert.rejects(access(join(outside, "new.txt")))
+})
+
+test("init refuses an option where a value belongs, and a repeated provider", async (t) => {
+  const root = await repo(t, turborepo)
+  for (const args of [
+    ["--provider", "--dry-run"],
+    ["--provider", "-x"],
+    ["--provider", "a", "--provider", "b"],
+  ]) {
+    const result = await run(root, "init", ...args)
+    assert.equal(result.code, 1, args.join(" "))
+    assert.match(result.err, /--provider (needs a value|given twice)/)
+  }
+  await assert.rejects(access(join(root, "pullcast.config.ts")))
+})
+
+test("init and doctor run only at the repo root", async (t) => {
+  const root = await repo(t, { ...turborepo, ".git/HEAD": "ref: refs/heads/main\n" })
+  for (const command of ["init", "doctor"]) {
+    const result = await run(join(root, "apps/api"), command)
+    assert.equal(result.code, 1)
+    assert.match(result.err, /lives at the repo root: run from .*pullcast-cli-/)
+  }
+  await assert.rejects(access(join(root, "apps/api/pullcast.config.ts")))
+
+  const worktree = await repo(t, { ...turborepo, ".git": "gitdir: /elsewhere\n" })
+  assert.equal((await run(worktree, "init", "--dry-run")).code, 0)
+})
+
+test("init asks for a provider when none was given and doctor warns about it", async (t) => {
+  const root = await repo(t, turborepo)
+  const result = await run(root, "init")
+  assert.equal(result.code, 0, result.err)
+  assert.match(result.out, /1\. add provider: "<name>"/)
+  await writeFile(join(root, "apps/web/Dockerfile"), "FROM node:22\n")
+  const checked = await run(root, "doctor")
+  assert.equal(checked.code, 0, checked.out)
+  assert.match(checked.out, /provider\s+warn\s+no provider/)
+  assert.match(checked.out, /all good \(\d+ warnings?\), schema not checked yet/)
+})
+
+test("doctor refuses build paths the server can't use", async (t) => {
   const root = await repo(t, {
-    "pullcast.config.ts": 'import { execSync } from "node:child_process"\nexport default { apps: {} }\n',
+    Dockerfile: "FROM node:22\n",
+    "apps/web/Dockerfile": "FROM node:22\n",
+    "pullcast.config.ts": `export default {
+  provider: "p",
+  apps: {
+    abs: { build: { dockerfile: "${"/"}tmp/Dockerfile" }, port: 1 },
+    up: { build: { dockerfile: "../x/Dockerfile" }, port: 1 },
+    back: { build: { dockerfile: "apps\\\\web\\\\Dockerfile" }, port: 1 },
+    out: { build: { static: "apps/../../out" } },
+  },
+}
+`,
   })
   const result = await run(root, "doctor")
   assert.equal(result.code, 1)
-  assert.match(result.out, /config\s+fail\s+.*node:child_process/)
+  assert.match(result.out, /apps\.abs\.build\s+fail\s+.*must be relative to the repo root/)
+  assert.match(result.out, /apps\.up\.build\s+fail\s+.*no \.\./)
+  assert.match(result.out, /apps\.back\.build\s+fail\s+.*use \/ in paths/)
+  assert.match(result.out, /apps\.out\.build\s+fail\s+.*no \.\./)
+  assert.match(result.out, /apps\.out\.port\s+pass\s+80/)
+})
+
+test("doctor pads the table to the printed names, not the raw ones", async (t) => {
+  const root = await repo(t, {
+    "pullcast.config.ts": `export default { provider: "p", apps: { "${"a".repeat(20_000)}": { port: 1 } } }\n`,
+  })
+  const result = await run(root, "doctor")
+  assert.equal(result.code, 1)
+  for (const line of result.out.split("\n")) assert.ok(line.length < 500, `${line.length} columns`)
+})
+
+test("init says in the terminal when apps were left out of the config", async (t) => {
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ name: "big", packageManager: "pnpm@10.0.0" }),
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+  }
+  for (let i = 0; i < 52; i++) {
+    files[`apps/a${i}/package.json`] = JSON.stringify({ name: `a${i}` })
+    files[`apps/a${i}/Dockerfile`] = "FROM node:22\nEXPOSE 3000\n"
+  }
+  const result = await run(await repo(t, files), "init", "--dry-run", "--provider", "p")
+  assert.equal(result.code, 0, result.err)
+  assert.match(result.out, /found 52 apps in a pnpm workspace/)
+  assert.match(result.out, /! only the first 50 apps by name go in the config, add any of the other 2 by hand/)
+})
+
+test("init exits 1 in a repo with nothing to deploy", async (t) => {
+  const result = await run(await repo(t, {}), "init")
+  assert.equal(result.code, 1)
+  assert.match(result.err, /no deployable apps found/)
+})
+
+test("serve --help prints usage instead of starting", async (t) => {
+  const result = await run(await repo(t, {}), "serve", "--help")
+  assert.equal(result.code, 0)
+  assert.match(result.out, /usage: pullcast <command>/)
 })
 
 test("both commands answer --help and reject unknown options", async (t) => {

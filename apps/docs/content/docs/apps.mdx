@@ -28,7 +28,7 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it s
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `build.dockerfile` | `string` | required | Path to the Dockerfile. The build context is always the repo root. |
+| `build` | `Build` | required | Exactly one of `dockerfile`, `static` or `railpack`, see below. |
 | `port` | `number` | required | The port the container listens on. |
 | `health` | `string` | none | Path probed after deploy. Strongly recommended, see below. |
 | `memory` | `string` | `"512m"` | Memory limit for the preview container. |
