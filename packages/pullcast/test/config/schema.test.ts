@@ -5,6 +5,7 @@ import { test } from "node:test"
 import { toAppSpec } from "../../src/config/app-spec.ts"
 import { definePreview } from "../../src/config/define.ts"
 import { type ConfigValue, evaluateConfig, FunctionMarker, PluginCall } from "../../src/config/evaluate.ts"
+import { appUrls, templateApps } from "../../src/config/index.ts"
 import { ConfigFetchError, createConfigLoader } from "../../src/config/loader.ts"
 import { ConfigSchemaError, type PreviewConfig, validateConfig } from "../../src/config/schema.ts"
 import { renderTemplate } from "../../src/config/template.ts"
@@ -432,6 +433,7 @@ test("the loader returns null only for a missing config file, not other not-foun
       }),
     }).load({ owner: "o", name: "r", installationId: 1 }, sha, new AbortController().signal)
   assert.equal(await load(new GitHubNotFoundError(404, "GET", contents, "Not Found")), null)
+  await assert.rejects(load(new GitHubNotFoundError(404, "GET", contents, "Branch: Not Found")), ConfigFetchError)
   await assert.rejects(
     load(new GitHubNotFoundError(404, "GET", contents, "No commit found for the ref")),
     ConfigFetchError,
@@ -469,6 +471,68 @@ test("app urls work for any app in the config, without dependsOn", () => {
     () => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: { web: "web.preview.test" } }),
     (e: unknown) => e instanceof ConfigSchemaError && e.issues[0]!.path === "apps.web.env.API",
   )
+})
+
+test("an app named constructor needs its own host, not Object's", () => {
+  const parsed = validateConfig(config({ constructor: app(), a: app({ env: { API: "{{apps.constructor.url}}" } }) }))
+  assert.throws(
+    () => appUrls({ config: parsed.apps.a!, app: "a", hosts: { a: "a.test" } }),
+    (e: unknown) => e instanceof ConfigSchemaError && e.issues[0]!.path === "apps.a.env.API",
+  )
+  assert.deepEqual(appUrls({ config: parsed.apps.a!, app: "a", hosts: { a: "a.test", constructor: "c.test" } }), {
+    constructor: "https://c.test",
+  })
+})
+
+test("hosts are collected for apps named in hook paths, hook headers and field values", () => {
+  assert.deepEqual(templateApps("{{ apps.b.url }}/x {{apps.c.url}} {{apps.b.url}}"), ["b", "c"])
+  const parsed = validateConfig(
+    config({
+      b: app(),
+      c: app(),
+      d: app(),
+      a: app({
+        hooks: {
+          afterDeploy: {
+            request: "POST /seed",
+            headers: { "x-seed-key": { secret: "SEED_KEY" }, "x-origin": "{{ apps.b.url }}" },
+          },
+          beforeTeardown: { request: "DELETE /{{apps.c.url}}" },
+        },
+        fields: [new FunctionMarker("() => []", 1), { label: "D", value: "{{apps.d.url}}/admin" }],
+      }),
+    }),
+  )
+  const hosts = { a: "a.test", b: "b.test", c: "c.test", d: "d.test" }
+  assert.deepEqual(appUrls({ config: parsed.apps.a!, app: "a", hosts }), {
+    b: "https://b.test",
+    c: "https://c.test",
+    d: "https://d.test",
+  })
+  const missing: Array<[string, string]> = [
+    ["b", "apps.a.hooks.afterDeploy.headers.x-origin"],
+    ["c", "apps.a.hooks.beforeTeardown.request"],
+    ["d", "apps.a.fields[1].value"],
+  ]
+  for (const [gone, path] of missing) {
+    const { [gone as "b"]: _, ...rest } = hosts
+    assert.throws(
+      () =>
+        toAppSpec({
+          config: parsed.apps.a!,
+          app: "a",
+          instance: "abc123",
+          repoId: 1,
+          pr: 2,
+          sha: "b".repeat(40),
+          branch: "main",
+          hosts: rest,
+          secret: () => undefined,
+        }),
+      (e: unknown) => e instanceof ConfigSchemaError && e.issues[0]!.path === path,
+      path,
+    )
+  }
 })
 
 test("field values are capped at 200 characters", () => {
