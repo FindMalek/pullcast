@@ -1,0 +1,54 @@
+---
+title: Contributing
+description: Set up the repo, run the checks, and open a pull request.
+---
+
+```bash
+git clone https://github.com/FindMalek/pullcast
+cd pullcast
+pnpm install
+pnpm lint && pnpm check-types && pnpm test && pnpm build
+```
+
+You need Node 26 and pnpm 12. Node 26 runs the TypeScript sources directly, so tests need no build step: `node --test 'test/**/*.test.ts'` inside `packages/pullcast`.
+
+## Layout
+
+<FileTree
+  items={[
+    { name: "packages/pullcast/", note: "the npm package: core, config, providers, plugins, cli, server" },
+    { name: "apps/server/", note: "Dockerfile and compose template" },
+    { name: "apps/docs/", note: "this site: landing page and docs" },
+    { name: ".github/", note: "ci, labels, templates" },
+    { name: "SPEC.md", note: "the MVP design" },
+  ]}
+/>
+
+## Workflow
+
+- Pick an [issue](https://github.com/FindMalek/pullcast/issues) and branch from it: `gh issue develop <n> --checkout`.
+- Open a pull request whose body starts with `closes #<n>`. Keep it small.
+- Commits are `type(scope): subject`, subject five words or less, lowercase.
+- CI must be green, then it is squash merged.
+
+## Code style
+
+- TypeScript with erasable syntax only: no enums, namespaces or parameter properties. Relative imports end in `.ts`.
+- `pnpm lint` runs Biome, `pnpm check` fixes what it can.
+- One focused test per behavior, through the public function. Mock only external boundaries: network, time, GitHub, the provider.
+
+## Adding a provider
+
+A provider is a folder in `packages/pullcast/src/providers/<name>/` implementing [`ProviderAdapter`](/docs/providers). Run the shared contract suite against it, add a page under `apps/docs/content/docs/providers/`, and declare its capabilities honestly: the orchestrator relies on them.
+
+## Adding a plugin
+
+A plugin is `definePlugin({ name, afterDeploy })` in `packages/pullcast/src/plugins/`, exported from `pullcast/plugins`. Heavy dependencies go in `peerDependenciesMeta` as optional. Document it on the [Plugins](/docs/plugins) page.
+
+## The docs
+
+```bash
+pnpm --filter pullcast-docs dev
+```
+
+Pages are MDX in `apps/docs/content/docs/`. Sidebar groups come from the `---Label---` separators in `content/docs/meta.json`.

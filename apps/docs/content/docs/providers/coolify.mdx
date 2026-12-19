@@ -1,0 +1,24 @@
+---
+title: Coolify
+description: The second provider, for Coolify v4.
+---
+
+<Callout type="warn" title="Coming in M3">
+  The Coolify adapter is designed from the Coolify v4 source but not built yet. Support is claimed only after the
+  contract suite passes against a live Coolify box.
+</Callout>
+
+## Planned mapping
+
+| Step | Coolify v4 API |
+| --- | --- |
+| Create | `POST /applications/private-github-app` or `/applications/public` |
+| Env | `PATCH /applications/{uuid}/envs/bulk` |
+| Deploy | set `git_commit_sha`, then `POST /deploy` |
+| Status | `GET /deployments/{uuid}` |
+| Logs | polled, the API token needs `read:sensitive` |
+| Teardown | `DELETE /applications/{uuid}?delete_volumes=true&docker_cleanup=true` |
+
+Unlike Dokploy, Coolify can pin a commit SHA on a git source, so `capabilities.pinCommit` is true and logs are polled rather than streamed.
+
+Want it sooner? Running a Coolify box you can test against helps: see [Contributing](/docs/contributing).

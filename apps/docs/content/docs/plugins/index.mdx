@@ -1,0 +1,35 @@
+---
+title: Plugins
+description: Extra output in the comment, from the server or from your own GitHub Action.
+---
+
+<Callout type="warn" title="Coming in M3">
+  Plugins ship with the GitHub Action in M3. The QR plugin is the only one planned to run on the server.
+</Callout>
+
+```ts
+import { qr, screenshot } from "pullcast/plugins"
+
+web: {
+  plugins: [qr(), screenshot({ paths: ["/", "/pricing"] })],
+}
+```
+
+## Where plugins run
+
+The server never runs code from your repo, so plugins split in two:
+
+| Plugin | Runs on | What it adds |
+| --- | --- | --- |
+| `qr()` | the server | A QR code of the preview URL, for opening it on a phone. Pure, no dependencies. |
+| `screenshot({ paths })` | your GitHub Action | Screenshots of the listed paths, taken with Chromium. |
+
+Plugins that need Chromium or your code run in the optional `pullcast` GitHub Action on your runner, after the preview is `Ready`. The Action posts the results to your Pullcast server, authenticated with the run's GitHub OIDC token, and they show up in the comment.
+
+## After launch
+
+Lighthouse and bundle-size plugins are planned after the first release.
+
+## Writing a plugin
+
+A plugin is `definePlugin({ name, afterDeploy })` exported from `pullcast/plugins`. Heavy dependencies are optional peer dependencies. See [Contributing](/docs/contributing#adding-a-plugin).
