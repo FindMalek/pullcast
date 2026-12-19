@@ -473,6 +473,17 @@ test("app urls work for any app in the config, without dependsOn", () => {
   )
 })
 
+test("an app named constructor needs its own host, not Object's", () => {
+  const parsed = validateConfig(config({ constructor: app(), a: app({ env: { API: "{{apps.constructor.url}}" } }) }))
+  assert.throws(
+    () => appUrls({ config: parsed.apps.a!, app: "a", hosts: { a: "a.test" } }),
+    (e: unknown) => e instanceof ConfigSchemaError && e.issues[0]!.path === "apps.a.env.API",
+  )
+  assert.deepEqual(appUrls({ config: parsed.apps.a!, app: "a", hosts: { a: "a.test", constructor: "c.test" } }), {
+    constructor: "https://c.test",
+  })
+})
+
 test("hosts are collected for apps named in hook paths, hook headers and field values", () => {
   assert.deepEqual(templateApps("{{ apps.b.url }}/x {{apps.c.url}} {{apps.b.url}}"), ["b", "c"])
   const parsed = validateConfig(
@@ -482,7 +493,7 @@ test("hosts are collected for apps named in hook paths, hook headers and field v
       d: app(),
       a: app({
         hooks: {
-          afterDeploy: { request: "POST /seed", headers: { "x-origin": "{{ apps.b.url }}" } },
+          afterDeploy: { request: "POST /seed", headers: { "x-seed-key": { secret: "SEED_KEY" }, "x-origin": "{{ apps.b.url }}" } },
           beforeTeardown: { request: "DELETE /{{apps.c.url}}" },
         },
         fields: [new FunctionMarker("() => []", 1), { label: "D", value: "{{apps.d.url}}/admin" }],
