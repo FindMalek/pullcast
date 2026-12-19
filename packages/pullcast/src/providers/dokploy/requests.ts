@@ -46,11 +46,14 @@ export function buildTypeBody(applicationId: string, build: BuildSpec, railpackV
 
 /** Railpack runs the root build and finds no start command in a pnpm workspace unless both are set. */
 function railpackEnv(build: BuildSpec): Record<string, EnvVar> {
-  if (build.kind !== "railpack" || !build.package) return {}
-  if (!PACKAGE.test(build.package)) throw new ProviderError(`${JSON.stringify(build.package)} is not a package name`)
+  if (build.kind !== "railpack") return {}
+  if (build.package !== undefined && !PACKAGE.test(build.package))
+    throw new ProviderError(`${JSON.stringify(build.package)} is not a package name`)
+  const buildCmd = build.buildCmd ?? (build.package && `pnpm --filter ${build.package}... build`)
+  const startCmd = build.startCmd ?? (build.package && `pnpm --filter ${build.package} start`)
   return {
-    RAILPACK_BUILD_CMD: { value: `pnpm --filter ${build.package}... build`, buildArg: false },
-    RAILPACK_START_CMD: { value: `pnpm --filter ${build.package} start`, buildArg: false },
+    ...(buildCmd ? { RAILPACK_BUILD_CMD: { value: buildCmd, buildArg: false } } : {}),
+    ...(startCmd ? { RAILPACK_START_CMD: { value: startCmd, buildArg: false } } : {}),
   }
 }
 
@@ -109,8 +112,18 @@ export const DEFAULT_HEALTH_CHECK: SwarmHealthCheck = { enabled: true, startPeri
  * With a check, Swarm's start-first update keeps the old container until the new one is healthy and rolls back one that
  * crashes. It runs inside the preview image, so it tries wget, curl, then node. `null` leaves the image's own check.
  */
-export function healthCheckSwarm(port: number, health: string | undefined, check: SwarmHealthCheck) {
-  if (!health || !check.enabled) return null
+export function healthCheckSwarm(
+  port: number,
+  health: string | undefined,
+  check: SwarmHealthCheck,
+  command?: string | false,
+) {
+  if (command === false || !check.enabled) return null
+  if (command !== undefined) {
+    if (/[\r\n]/.test(command)) throw new ProviderError("health check command must be one line")
+    return { Test: ["CMD-SHELL", command], ...swarmTimings(check) }
+  }
+  if (!health) return null
   const path = health.startsWith("/") ? health : `/${health}`
   if (!SHELL_SAFE_PATH.test(path))
     throw new ProviderError(`health path ${JSON.stringify(health)} may only use letters, digits and ._~/-`)
@@ -123,16 +136,20 @@ export function healthCheckSwarm(port: number, health: string | undefined, check
   ].join(" || ")
   return {
     Test: ["CMD-SHELL", `${probe} || exit 1`],
-    Interval: 5 * SECOND_NS,
-    Timeout: 3 * SECOND_NS,
-    StartPeriod: Math.ceil(check.startPeriodMs / 1000) * SECOND_NS,
-    Retries: 3,
+    ...swarmTimings(check),
   }
 }
 
+const swarmTimings = (check: SwarmHealthCheck) => ({
+  Interval: 5 * SECOND_NS,
+  Timeout: 3 * SECOND_NS,
+  StartPeriod: Math.ceil(check.startPeriodMs / 1000) * SECOND_NS,
+  Retries: 3,
+})
+
 export function updateBody(
   applicationId: string,
-  spec: Pick<AppSpec, "memoryMb" | "port" | "health">,
+  spec: Pick<AppSpec, "memoryMb" | "port" | "health" | "healthCheck">,
   check: SwarmHealthCheck = DEFAULT_HEALTH_CHECK,
 ) {
   if (!Number.isSafeInteger(spec.memoryMb) || spec.memoryMb <= 0)
@@ -140,7 +157,7 @@ export function updateBody(
   return {
     applicationId,
     memoryLimit: String(spec.memoryMb * 1024 * 1024),
-    healthCheckSwarm: healthCheckSwarm(spec.port, spec.health, check),
+    healthCheckSwarm: healthCheckSwarm(spec.port, spec.health, check, spec.healthCheck),
   }
 }
 

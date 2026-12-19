@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises"
 import { request as httpRequest, type IncomingHttpHeaders, type RequestOptions, validateHeaderValue } from "node:http"
 import { request as httpsRequest } from "node:https"
 import { BlockList, isIP, type LookupFunction } from "node:net"
+import { isRefusedHeader } from "./headers.ts"
 
 export type ResolvedAddress = { address: string; family: number }
 export type Resolver = (host: string) => Promise<ResolvedAddress[]>
@@ -46,7 +47,6 @@ export class SafeFetchError extends Error {
 const METHODS = new Set<string>(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 const BODYLESS_METHODS = new Set<string>(["GET", "DELETE", "HEAD"])
-const RESERVED_HEADERS = new Set(["host", "connection", "content-length", "transfer-encoding", "upgrade"])
 
 const FORBIDDEN_RANGES: Array<[string, number, "ipv4" | "ipv6"]> = [
   ["0.0.0.0", 8, "ipv4"],
@@ -142,7 +142,7 @@ const defaultResolver: Resolver = (host) => dnsLookup(host, { all: true })
 function validateHeaders(headers: Record<string, string>, protocol: string): void {
   for (const [name, value] of Object.entries(headers)) {
     if (!HEADER_NAME.test(name)) throw new SafeFetchError("bad_request", `invalid header name: ${JSON.stringify(name)}`)
-    if (RESERVED_HEADERS.has(name.toLowerCase())) throw new SafeFetchError("bad_request", `header not allowed: ${name}`)
+    if (isRefusedHeader(name)) throw new SafeFetchError("bad_request", `header not allowed: ${name}`)
     try {
       if (typeof value !== "string") throw new TypeError()
       validateHeaderValue(name, value)

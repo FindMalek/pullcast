@@ -119,11 +119,11 @@ export default definePreview({
 })
 ```
 
-- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.<hook>.<key>}}`; `apps.<name>.url` is the dependency's preview URL for the same PR; unknown keys fail validation.
+- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.afterDeploy.<key>}}`; `apps.<name>.url` is the preview URL of an app in `dependsOn` for the same PR; hook keys work in fields only; unknown keys fail validation.
 - Plain env values go in as runtime env and Docker build args. Secret values are runtime-only unless the variable sets `buildArg: true`. Approving a fork SHA warns that it runs with the base config's secrets.
 - `dependsOn` graph; cycles fail validation; a failed dependency makes dependants `Skipped`.
 - `{ secret: "NAME" }` reads the server's per-repo secret store (set in the admin page); masked in logs, never in the comment.
-- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s becomes `{{hooks.<name>.*}}`; failure = `Ready, hook failed`.
+- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s from `afterDeploy` becomes `{{hooks.afterDeploy.*}}`; failure = `Ready, hook failed`.
 - Function fields and Chromium plugins run in the optional `pullcast` GitHub Action, which posts results authenticated by the run's GitHub OIDC token. Only pure plugins (QR) run on the server.
 - Field values are untrusted: markdown-escaped, `@` mentions neutralised, links only for https on the preview's host, 200 chars per value, 20 fields per app.
 - `secret: true` values never enter the comment; the log page shows them after GitHub sign-in with repo read access.
