@@ -76,19 +76,20 @@ export interface ProviderCapabilities {
   compose: boolean
 }
 
+/** Every call takes the caller's job signal, so a timed-out job stops touching the provider. */
 export interface ProviderAdapter {
   readonly name: string
   readonly capabilities: ProviderCapabilities
-  ensureApp(spec: AppSpec): Promise<AppRef>
-  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef>
-  status(ref: DeployRef): Promise<DeployStatus>
-  cancel?(ref: DeployRef): Promise<void>
+  ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef>
+  deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef>
+  status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus>
+  cancel?(ref: DeployRef, signal?: AbortSignal): Promise<void>
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
-  list(owner: InstanceTag): Promise<AppRef[]>
+  list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]>
   /** Waits until no build of the app is running, deletes it, verifies it is gone. A gone app is not an error. */
-  teardown(ref: AppRef): Promise<void>
+  teardown(ref: AppRef, signal?: AbortSignal): Promise<void>
   /** Ids of the app's running containers; the orchestrator snapshots them before deploy and probes only once they change. */
-  snapshotContainers?(ref: AppRef): Promise<string[]>
+  snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<string[]>
 }
 
 export const MAX_APP_NAME_LENGTH = 63

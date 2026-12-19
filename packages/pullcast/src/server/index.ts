@@ -1,11 +1,13 @@
 import { mkdirSync } from "node:fs"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
+import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
 import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
-import { createJobStore } from "./jobs.ts"
+import { createJobStore, type JobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
+import { createPruner } from "./prune.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey } from "./secrets.ts"
 
@@ -13,6 +15,7 @@ export { createApp } from "./app.ts"
 export { openDatabase } from "./db.ts"
 export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
+export { createPruner, PRUNE_JOB, type Pruner } from "./prune.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 
@@ -23,6 +26,8 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv
   log?: Logger
   handler?: JobHandler
+  /** Builds the handler once the database and job store exist, e.g. the orchestrator. */
+  createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger }) => JobHandler
 }
 
 export interface RunningServer {
@@ -43,7 +48,10 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     if (source === "generated") log.warn("generated a new secret key file; back it up", { dataDir: options.dataDir })
     const secrets = createSecretStore(db, key)
     const jobs = createJobStore(db)
-    runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
+    const handler = options.handler ?? options.createHandler?.({ db, jobs, log })
+    const pruner = createPruner({ db, jobs, log })
+    if (handler) pruner.schedule(Date.now())
+    runner = handler ? createRunner({ jobs, handler: pruner.wrap(handler), log }) : undefined
     const app = createApp({
       db,
       jobs,
