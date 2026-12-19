@@ -34,6 +34,7 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 - **No cancel.** Dokploy's cancel is cloud-only and `killBuild` kills every build on the host, so a running build always finishes.
 - **One queue per server.** Dokploy builds one job at a time per server (with `buildsConcurrency: 1`), shared with production. Pullcast submits one build per server at a time and keeps its own queue, which is where "newest commit wins" happens.
 - **Symlinks.** Dokploy rejects symlink entries in the zip. Links inside the repo are dereferenced; links pointing outside are dropped and listed in the comment.
+- **File names.** Dokploy aborts the whole upload on a path outside a short allowlist (letters, digits, `_ / . : [ ] + @ ~ ( ) , = % -` and spaces, 500 characters with its own prefix). Files whose names fall outside it, such as `app/routes/$id.tsx` or non-ASCII names, are left out of the upload and listed in the comment.
 - **Size.** Zips over 200 MB fail with a clear message, because Dokploy buffers the whole upload.
 - **Builds.** Dockerfile and static builds. Railpack and nixpacks wait for the spike to map a monorepo build command.
 - **Duplicate hosts.** Dokploy doesn't check for them and Traefik would split traffic, so Pullcast refuses a host already in use.

@@ -45,6 +45,14 @@ export function tar(entries: TarSpec[], options: { end?: boolean } = {}): Buffer
 
 export const tgz = (entries: TarSpec[]) => gzipSync(tar(entries))
 
+/** One pax extended-header record, its length prefix counting itself. */
+export function paxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`
+  let length = Buffer.byteLength(body) + 1
+  while (Buffer.byteLength(`${length}${body}`) !== length) length++
+  return `${length}${body}`
+}
+
 export async function* chunks(buffer: Buffer, size = 7919): AsyncGenerator<Uint8Array> {
   for (let i = 0; i < buffer.length; i += size) yield buffer.subarray(i, i + size)
 }
@@ -52,6 +60,7 @@ export async function* chunks(buffer: Buffer, size = 7919): AsyncGenerator<Uint8
 export interface UnzippedEntry {
   data: Buffer
   mode: number
+  method: number
 }
 
 /** Reads the central directory back, checking each local header points at matching data. */
@@ -73,7 +82,7 @@ export function unzip(zip: Uint8Array): Map<string, UnzippedEntry> {
     const dataAt = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28)
     const raw = buf.subarray(dataAt, dataAt + compressed)
     if (out.has(name)) throw new Error(`duplicate zip entry ${name}`)
-    out.set(name, { data: method === 8 ? inflateRawSync(raw) : Buffer.from(raw), mode: mode & 0o777 })
+    out.set(name, { data: method === 8 ? inflateRawSync(raw) : Buffer.from(raw), mode: mode & 0o777, method })
     at += 46 + nameLength + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32)
   }
   return out

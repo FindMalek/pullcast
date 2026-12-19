@@ -21,11 +21,13 @@ export interface TarLimits {
 const BLOCK = 512
 const MAX_META_BYTES = 1024 * 1024
 
-/** Pulls exact byte counts out of a chunk stream while enforcing the uncompressed byte cap. */
+const EMPTY = Buffer.alloc(0)
+
+/** Pulls exact byte counts out of a chunk stream into buffers of their own, enforcing the uncompressed byte cap. */
 class Reader {
   private readonly iterator: AsyncIterator<Uint8Array>
-  private chunks: Buffer[] = []
-  private buffered = 0
+  private chunk: Buffer = EMPTY
+  private offset = 0
   private consumed = 0
   private readonly maxBytes: number
 
@@ -34,31 +36,51 @@ class Reader {
     this.maxBytes = maxBytes
   }
 
-  /** `n` bytes, or fewer only when the stream ended. */
-  async read(n: number): Promise<Buffer> {
+  private async fill(): Promise<boolean> {
+    while (this.offset >= this.chunk.length) {
+      const next = await this.iterator.next()
+      if (next.done) return false
+      this.chunk = Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength)
+      this.offset = 0
+    }
+    return true
+  }
+
+  private claim(n: number): void {
     if (this.consumed + n > this.maxBytes) {
       throw new SourceError(`repo archive is over ${this.maxBytes} bytes uncompressed`)
     }
-    while (this.buffered < n) {
-      const next = await this.iterator.next()
-      if (next.done) break
-      const chunk = Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength)
-      this.chunks.push(chunk)
-      this.buffered += chunk.length
+  }
+
+  /** `n` bytes copied into one new buffer, or fewer only when the stream ended. */
+  async read(n: number): Promise<Buffer> {
+    this.claim(n)
+    const out = Buffer.allocUnsafe(n)
+    let filled = 0
+    while (filled < n && (await this.fill())) {
+      const take = Math.min(n - filled, this.chunk.length - this.offset)
+      this.chunk.copy(out, filled, this.offset, this.offset + take)
+      this.offset += take
+      filled += take
     }
-    const all = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.buffered)
-    const out = all.subarray(0, Math.min(n, all.length))
-    const rest = all.subarray(out.length)
-    this.chunks = rest.length > 0 ? [rest] : []
-    this.buffered = rest.length
-    this.consumed += out.length
-    return out
+    this.consumed += filled
+    return filled === n ? out : out.subarray(0, filled)
   }
 
   async skip(n: number): Promise<void> {
-    if ((await this.read(n)).length < n) throw new SourceError("repo archive is truncated")
+    this.claim(n)
+    let left = n
+    while (left > 0 && (await this.fill())) {
+      const take = Math.min(left, this.chunk.length - this.offset)
+      this.offset += take
+      left -= take
+    }
+    this.consumed += n - left
+    if (left > 0) throw new SourceError("repo archive is truncated")
   }
 }
+
+const isZero = (block: Buffer): boolean => block.every((byte) => byte === 0)
 
 function text(block: Buffer, start: number, length: number): string {
   const field = block.subarray(start, start + length)
@@ -123,9 +145,13 @@ export async function* readTar(source: AsyncIterable<Uint8Array>, limits: TarLim
 
   for (;;) {
     const block = await reader.read(BLOCK)
-    if (block.length === 0) return
     if (block.length < BLOCK) throw new SourceError("repo archive is truncated")
-    if (block.every((byte) => byte === 0)) return
+    if (isZero(block)) {
+      const next = await reader.read(BLOCK)
+      if (next.length < BLOCK) throw new SourceError("repo archive is truncated")
+      if (isZero(next)) return
+      throw new SourceError("repo archive has a stray zero block")
+    }
     if (!checksumOk(block)) throw new SourceError("repo archive has a corrupt header")
 
     const flag = text(block, 156, 1)
@@ -142,14 +168,18 @@ export async function* readTar(source: AsyncIterable<Uint8Array>, limits: TarLim
       continue
     }
 
-    entries++
-    if (entries > limits.maxEntries) throw new SourceError(`repo archive has over ${limits.maxEntries} entries`)
+    const type = TYPES[flag] ?? "other"
+    if (type !== "dir" && ++entries > limits.maxEntries) {
+      throw new SourceError(`repo archive has over ${limits.maxEntries} entries`)
+    }
     const prefix = text(block, 345, 155)
     const name = text(block, 0, 100)
     const path = pax.get("path") ?? longName ?? (prefix ? `${prefix}/${name}` : name)
     const linkname = pax.get("linkpath") ?? longLink ?? text(block, 157, 100)
-    const type = TYPES[flag] ?? "other"
-    const fileSize = pax.has("size") ? Number(pax.get("size")) : octal(block, 124, 12)
+    const paxSize = type === "file" ? pax.get("size") : undefined
+    if (paxSize !== undefined && !/^\d{1,16}$/.test(paxSize))
+      throw new SourceError("repo archive has a corrupt pax header")
+    const fileSize = paxSize === undefined ? octal(block, 124, 12) : Number(paxSize)
     if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > limits.maxBytes) {
       throw new SourceError(`repo archive declares an entry of ${fileSize} bytes, over the ${limits.maxBytes} byte cap`)
     }
@@ -159,9 +189,10 @@ export async function* readTar(source: AsyncIterable<Uint8Array>, limits: TarLim
     longLink = undefined
 
     if (type === "file") {
-      const data = await reader.read(fileSpan)
-      if (data.length < fileSpan) throw new SourceError("repo archive is truncated")
-      yield { path, type, mode: octal(block, 100, 8), linkname, data: Buffer.from(data.subarray(0, fileSize)) }
+      const data = await reader.read(fileSize)
+      if (data.length < fileSize) throw new SourceError("repo archive is truncated")
+      await reader.skip(fileSpan - fileSize)
+      yield { path, type, mode: octal(block, 100, 8), linkname, data }
     } else {
       await reader.skip(fileSpan)
       yield { path, type, mode: octal(block, 100, 8), linkname, data: Buffer.alloc(0) }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { verify } from "node:crypto"
 import { test } from "node:test"
 import {
+  createGitHubApp,
   GitHubError,
   GitHubNotFoundError,
   GitHubPermissionError,
@@ -149,6 +150,25 @@ test("redirects are never followed and surface as a typed error", async () => {
   assert.ok(error instanceof GitHubRedirectError)
   assert.equal(error.location, "https://api.github.com/repositories/777")
   assert.equal(apiCalls()[0]!.redirect, "manual")
+})
+
+test("a redirect's body is cancelled, not left holding the connection", async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    cancel: () => {
+      cancelled = true
+    },
+  })
+  const client = createGitHubApp({
+    appId: 1,
+    privateKey,
+    fetch: (async (input: string | URL) =>
+      String(input).endsWith("/access_tokens")
+        ? Response.json({ token: "t", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, { status: 201 })
+        : new Response(body, { status: 302, headers: { location: "https://codeload.github.com/x" } })) as typeof fetch,
+  }).installation(7)
+  await assert.rejects(client.request("GET", "/repos/a/b/tarball/x"), GitHubRedirectError)
+  assert.equal(cancelled, true)
 })
 
 test("a malformed token response is an error, not a cached `undefined`", async () => {
