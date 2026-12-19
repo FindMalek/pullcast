@@ -203,15 +203,34 @@ test("a 502 then 200 succeeds after a jittered backoff; three failures surface",
   assert.deepEqual(down.sleeps, [2000, 2000])
 })
 
-test("a POST is retried after a 5xx only when the caller says it is safe", async () => {
-  const unsafe = fakeGitHub([() => ({ status: 500 })])
-  await assert.rejects(unsafe.client.request("POST", "/x", {}), GitHubError)
-  assert.equal(unsafe.apiCalls().length, 1)
+test("a POST is not retried after a 5xx", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ status: 500 })])
+  await assert.rejects(client.request("POST", "/x", {}), GitHubError)
+  assert.equal(apiCalls().length, 1)
+})
 
-  let hits = 0
-  const safe = fakeGitHub([() => (hits++ === 0 ? { status: 500 } : { status: 201, body: { id: 1 } })])
-  assert.deepEqual(await safe.client.request("POST", "/x", {}, { retryPost: true }), { id: 1 })
-  assert.equal(safe.apiCalls().length, 2)
+test("a list that reaches the endpoint's item cap is reported incomplete", async () => {
+  let page = 0
+  const { client } = fakeGitHub([
+    () =>
+      ++page < 30
+        ? {
+            body: Array(100).fill(page),
+            headers: { link: `<https://api.github.com/files?page=${page + 1}>; rel="next"` },
+          }
+        : { body: Array(100).fill(page), headers: { link: `<https://api.github.com/files?page=1>; rel="first"` } },
+  ])
+  const { items, complete } = await client.paginate("/files", { maxPages: 30, maxItems: 3000 })
+  assert.equal(items.length, 3000)
+  assert.equal(complete, false)
+})
+
+test("the token exchange backoff is aborted with the job signal", async () => {
+  const controller = new AbortController()
+  const { app } = fakeGitHub([], { token: () => ({ status: 502 }) })
+  const pending = app.installation(7, controller.signal).request("GET", "/x")
+  controller.abort(new Error("job timed out"))
+  await assert.rejects(pending, /job timed out/)
 })
 
 test("network errors are retried for idempotent requests, and an abort stops the backoff", async () => {

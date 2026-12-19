@@ -3,7 +3,7 @@ import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../s
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
 import { createJobStore, createLogger, createRunner, openDatabase } from "../../src/server/index.ts"
-import { type Call, fakeGitHub, T0 } from "../github/fake.ts"
+import { type Call, fakeGitHub, type Reply, T0 } from "../github/fake.ts"
 
 export const sha = (n: number) => n.toString(16).padStart(40, "0")
 export const APP_ID = 4242
@@ -48,7 +48,7 @@ function githubState() {
     if (m2) {
       const c = comments.find((x) => x.id === Number(m2[1]))
       if (!c) return { status: 404, body: { message: "Not Found" } }
-      c.body = String(body.body)
+      if (call.method === "PATCH") c.body = String(body.body)
       return { body: c }
     }
     const m3 = /^\/commits\/([0-9a-f]+)\/check-runs/.exec(path)
@@ -131,6 +131,8 @@ export function setup(
     maxLiveApps?: number
     lostAfterMs?: number
     configs?: (sha: string) => PreviewConfig | null
+    /** Answer before the in-memory GitHub does. */
+    routes?: ((call: Call) => Reply | undefined)[]
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -142,7 +144,7 @@ export function setup(
   const fake = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
-  const { app, apiCalls } = fakeGitHub([gh.route])
+  const { app, apiCalls } = fakeGitHub([...(options.routes ?? []), gh.route])
   const configLoads: string[] = []
   const probes: string[] = []
   const orchestrator = createOrchestrator({

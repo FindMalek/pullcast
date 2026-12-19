@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
-import { repository, setup, sha } from "./harness.ts"
+import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
 
@@ -318,4 +318,46 @@ test("the sticky comment id is kept, so updates skip the comment scan until the 
   assert.equal(scans(), 2)
   assert.equal(h.gh.comments.length, 1)
   assert.match(h.comment(), /\| web \|/)
+})
+
+test("a pr whose file list reaches GitHub's 3000-file cap is built even if every listed path is skipped", async () => {
+  const pages: string[] = []
+  const h = setup({
+    configs: () => ({ ...config, skip: { paths: ["docs/**"] } }),
+    routes: [
+      (call) => {
+        const files = /\/pulls\/12\/files\?(.*)$/.exec(call.url)
+        if (!files) return undefined
+        const page = Number(new URLSearchParams(files[1]).get("page") ?? 1)
+        pages.push(String(page))
+        const body = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }))
+        const next = `<https://api.github.com/repos/acme/shop/pulls/12/files?per_page=100&page=${page + 1}>; rel="next"`
+        return page < 30 ? { body, headers: { link: next } } : { body }
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.equal(pages.length, 30)
+  assert.equal(h.gh.check("web", sha(1))?.status, "in_progress")
+})
+
+test("a github rate limit pushes the sync retry out to the time github gives", async () => {
+  let limitedAt: number | undefined
+  const h = setup({
+    routes: [
+      (call) => {
+        if (limitedAt !== undefined || call.method !== "POST" || !call.url.endsWith("/check-runs")) return undefined
+        limitedAt = h.clock.now
+        return { status: 403, body: { message: "secondary rate limit" }, headers: { "retry-after": "600" } }
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  for (let i = 0; i < 20 && limitedAt === undefined; i++) await h.run(1)
+  assert.notEqual(limitedAt, undefined)
+  const retry = h.db
+    .prepare("SELECT run_after FROM jobs WHERE kind = 'orchestrator.sync' AND status = 'queued'")
+    .get() as { run_after: number }
+  assert.ok(retry.run_after - limitedAt! > 500_000, String(retry.run_after - limitedAt!))
 })

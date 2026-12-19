@@ -1,8 +1,10 @@
 import type { GitHubClient } from "./client.ts"
-import { codeBlock, linkOrNull, type PreviewStatus, type RepoRef, repoPath, truncate } from "./types.ts"
+import { codeBlock, linkOrNull, type PreviewStatus, type RepoRef, repoPath, truncateBytes } from "./types.ts"
 
-/** GitHub refuses an `output.summary` over 65535 characters; this leaves room for the title, links and fence. */
-export const MAX_DETAIL_CHARS = 60_000
+/** GitHub refuses an `output.summary` over 65535; counted in bytes, the stricter reading. */
+export const MAX_SUMMARY_BYTES = 65_535
+/** `codeBlock` adds at most two 9-backtick fences, "text" and two newlines; the summary joins it with "\n\n". */
+const DETAIL_OVERHEAD_BYTES = 9 + 4 + 1 + 1 + 9 + 2
 
 type CheckConclusion = "success" | "failure" | "neutral" | "cancelled"
 
@@ -50,14 +52,16 @@ export async function upsertCheckRun(client: GitHubClient, input: CheckRunInput)
   const state = CHECK_STATES[input.status]
   const previewUrl = linkOrNull(input.previewUrl)
   const logUrl = linkOrNull(input.logUrl)
-  const summary = [
+  const head = [
     `**${state.title}**`,
     previewUrl ? `Preview: <${previewUrl}>` : null,
     logUrl ? `Logs: <${logUrl}>` : null,
-    input.detail ? codeBlock(truncate(input.detail, MAX_DETAIL_CHARS)) : null,
   ]
     .filter((line) => line !== null)
     .join("\n\n")
+  const room = MAX_SUMMARY_BYTES - Buffer.byteLength(head) - DETAIL_OVERHEAD_BYTES
+  const detail = input.detail && room > 0 ? truncateBytes(input.detail, room) : ""
+  const summary = truncateBytes(detail ? `${head}\n\n${codeBlock(detail)}` : head, MAX_SUMMARY_BYTES)
   const body = {
     name: checkRunName(input.app),
     status: state.conclusion ? "completed" : state.inProgress ? "in_progress" : "queued",

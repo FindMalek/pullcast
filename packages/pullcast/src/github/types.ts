@@ -20,9 +20,13 @@ export function environmentName(app: string): string {
 /**
  * Untrusted text as a fenced code block, the only markdown context where GitHub renders no mentions, issue links,
  * autolinks, headings or math. The fence outgrows any backtick run inside; control and bidi characters are dropped.
+ * Runs over 8 backticks are cut to 8: GitHub ends a fence at a line of 255+ backticks whatever the fence's length.
  */
 export function codeBlock(text: string): string {
-  const clean = text.replace(/\r\n?/g, "\n").replace(/[^\P{Cc}\n\t]|\p{Cf}/gu, "")
+  const clean = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/[^\P{Cc}\n\t]|\p{Cf}/gu, "")
+    .replace(/`{9,}/g, "````````")
   const longest = Math.max(0, ...Array.from(clean.matchAll(/`+/g), (match) => match[0].length))
   const fence = "`".repeat(Math.max(3, longest + 1))
   return `${fence}text\n${clean}\n${fence}`
@@ -35,6 +39,13 @@ export function linkOrNull(value: string | undefined): string | null {
   url.username = ""
   url.password = ""
   return url.protocol === "https:" || url.protocol === "http:" ? url.href : null
+}
+
+/** Cuts to at most `max` UTF-8 bytes without splitting a character. */
+export function truncateBytes(text: string, max: number): string {
+  if (Buffer.byteLength(text) <= max) return text
+  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(Math.max(0, max)))
+  return text.slice(0, read)
 }
 
 /** Cuts to at most `max` UTF-16 units without leaving half a surrogate pair. */

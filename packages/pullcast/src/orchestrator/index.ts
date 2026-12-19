@@ -4,6 +4,7 @@ import {
   createDeployment,
   type GitHubClient,
   GitHubNotFoundError,
+  GitHubRateLimitError,
   type IssueComment,
   type PreviewStatus,
   type RepoRef,
@@ -128,7 +129,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     // GitHub lists at most 3000 files; an incomplete list can't prove every change is in the skipped paths.
     const { items: files, complete } = await client.paginate<{ filename: string }>(
       `/repos/${encodeURIComponent(pr.repo.owner)}/${encodeURIComponent(pr.repo.name)}/pulls/${pr.number}/files`,
-      { maxPages: 30 },
+      { maxPages: 30, maxItems: 3000 },
     )
     return (
       complete && files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
@@ -601,7 +602,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (signal.aborted) throw error
       // Retried on its own timer: runner retries give up after a few attempts and would strand the outbox.
       log.warn("github write failed; retrying", { repo: repoId, pr: number, error: String(error) })
-      schedule(`sync:${repoId}:${number}`, SYNC_JOB, { repoId, pr: number }, now() + SYNC_RETRY_MS)
+      const retryAt = error instanceof GitHubRateLimitError ? error.retryAt : 0
+      schedule(`sync:${repoId}:${number}`, SYNC_JOB, { repoId, pr: number }, Math.max(now() + SYNC_RETRY_MS, retryAt))
     }
   }
 
@@ -637,7 +639,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       findSticky: (comments) => findStickyComment(comments, client.appId),
       knownId: pr.comment_id,
     })
-    if (comment.id !== pr.comment_id) store.saveCommentId(repoId, number, comment.id)
+    if (!comment)
+      log.warn("sticky comment not in the first comment pages; not posting another", { repo: repoId, pr: number })
+    else if (comment.id !== pr.comment_id) store.saveCommentId(repoId, number, comment.id)
   }
 
   async function send(client: GitHubClient, repo: RepoRef, entry: OutboxRow): Promise<void> {
