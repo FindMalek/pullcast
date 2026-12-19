@@ -47,6 +47,69 @@ const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (scope, name)
   );
   `,
+  `
+  DROP TABLE previews;
+  CREATE TABLE pull_requests (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    installation_id INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    open INTEGER NOT NULL,
+    fork INTEGER NOT NULL,
+    approved_sha TEXT,
+    seen TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number)
+  );
+  CREATE TABLE preview_apps (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    connection TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    status TEXT NOT NULL,
+    skip_reason TEXT,
+    sha TEXT,
+    target_sha TEXT,
+    teardown INTEGER NOT NULL DEFAULT 0,
+    queued_at INTEGER,
+    gen INTEGER NOT NULL DEFAULT 0,
+    flight TEXT,
+    app_ref TEXT,
+    resubmitted INTEGER NOT NULL DEFAULT 0,
+    url TEXT,
+    flagged TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number, app)
+  );
+  CREATE INDEX preview_apps_connection ON preview_apps (connection, status);
+  CREATE TABLE github_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    status TEXT NOT NULL,
+    url TEXT,
+    detail TEXT
+  );
+  CREATE TABLE github_objects (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    check_run_id INTEGER,
+    deployment_id INTEGER,
+    PRIMARY KEY (repo_id, pr_number, app, sha)
+  );
+  CREATE TABLE timers (
+    key TEXT PRIMARY KEY,
+    job_id INTEGER NOT NULL
+  );
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

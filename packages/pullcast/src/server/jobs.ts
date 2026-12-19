@@ -95,12 +95,19 @@ export function createJobStore(db: DatabaseSync, options: JobStoreOptions = {}) 
      WHERE id = ? AND status = 'failed'`,
   )
   const byId = db.prepare("SELECT * FROM jobs WHERE id = ?")
+  const advance = db.prepare(
+    "UPDATE jobs SET run_after = min(run_after, ?), updated_at = ? WHERE id = ? AND status = 'queued'",
+  )
 
   return {
-    enqueue(kind: string, payload: unknown): number {
+    enqueue(kind: string, payload: unknown, runAfter?: number): number {
       const t = now()
-      const row = insert.get(kind, JSON.stringify(payload), maxAttempts, t, t, t) as { id: number }
+      const row = insert.get(kind, JSON.stringify(payload), maxAttempts, runAfter ?? t, t, t) as { id: number }
       return row.id
+    },
+    /** Moves a still-queued job's start no later than `runAfter`; false when it is no longer queued. */
+    runNoLaterThan(id: number, runAfter: number): boolean {
+      return Number(advance.run(runAfter, now(), id).changes) > 0
     },
     claim(owner: string, leaseMs: number): Job | undefined {
       const t = now()

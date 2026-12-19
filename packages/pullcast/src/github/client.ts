@@ -31,7 +31,8 @@ export interface GitHubClient {
 export interface GitHubApp {
   jwt(): string
   installationToken(installationId: number): Promise<string>
-  installation(installationId: number): GitHubClient
+  /** Every request of the returned client, token exchange aside, is aborted with `signal`. */
+  installation(installationId: number, signal?: AbortSignal): GitHubClient
 }
 
 const JWT_BACKDATE_S = 60
@@ -85,13 +86,20 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
     return null
   }
 
-  async function send(method: string, url: string, auth: string, body: unknown): Promise<Response> {
+  async function send(
+    method: string,
+    url: string,
+    auth: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const path = url.startsWith(baseUrl) ? url.slice(baseUrl.length) : url
     if (new URL(url).origin !== origin) throw new Error(`refusing to send GitHub credentials to ${new URL(url).origin}`)
     for (let attempt = 0; ; attempt++) {
       const res = await doFetch(url, {
         method,
         redirect: "manual",
+        ...(signal ? { signal } : {}),
         headers: {
           accept: "application/vnd.github+json",
           authorization: auth,
@@ -117,7 +125,9 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       if (retryAt !== null) {
         const wait = retryAt - now()
         if (attempt > 0 || wait > maxWait) throw new GitHubRateLimitError(res.status, method, path, message, retryAt)
+        signal?.throwIfAborted()
         await sleep(wait)
+        signal?.throwIfAborted()
         continue
       }
       const error =
@@ -176,15 +186,16 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
     return inflight
   }
 
-  function installation(installationId: number): GitHubClient {
+  function installation(installationId: number, signal?: AbortSignal): GitHubClient {
     async function call(method: string, url: string, body?: unknown): Promise<Response> {
+      signal?.throwIfAborted()
       const token = await installationToken(installationId)
       try {
-        return await send(method, url, `token ${token}`, body)
+        return await send(method, url, `token ${token}`, body, signal)
       } catch (error) {
         if (!(error instanceof GitHubError) || error.status !== 401) throw error
         if (tokens.get(installationId)?.token === token) tokens.delete(installationId)
-        return send(method, url, `token ${await installationToken(installationId)}`, body)
+        return send(method, url, `token ${await installationToken(installationId)}`, body, signal)
       }
     }
 

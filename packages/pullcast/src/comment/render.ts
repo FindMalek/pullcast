@@ -14,6 +14,7 @@ const SKIP_LABELS = {
   bot: "bot",
   paths: "paths",
   dependency: "failed dependency",
+  cap: "preview limit reached",
 } as const
 
 function statusLabel(app: CommentApp): string {
