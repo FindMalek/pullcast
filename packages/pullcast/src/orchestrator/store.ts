@@ -21,6 +21,8 @@ export interface PrRow {
 export interface StoredSpec {
   config: AppConfig
   host: string
+  /** The connection the config asks for; differs from the row's while the app moves off its old provider. */
+  connection?: string
 }
 
 /**

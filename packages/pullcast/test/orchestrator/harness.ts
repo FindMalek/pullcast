@@ -140,6 +140,7 @@ export function setup(
   const lines: string[] = []
   const log = createLogger((line) => lines.push(line))
   const fake = new FakeProvider()
+  const other = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
   const { app } = fakeGitHub([gh.route])
@@ -172,7 +173,9 @@ export function setup(
             domain: "preview.test",
             ...(options.maxLiveApps ? { maxLiveApps: options.maxLiveApps } : {}),
           }
-        : undefined,
+        : name === "other"
+          ? { adapter: other, domain: "other.test" }
+          : undefined,
     probe: async (probe: ProbeHealthOptions): Promise<ProbeResult> => {
       probes.push(probe.url)
       return options.unhealthy?.has(probe.allowedHost)
@@ -194,6 +197,7 @@ export function setup(
   return {
     db,
     fake,
+    other,
     gh,
     lines,
     clock,

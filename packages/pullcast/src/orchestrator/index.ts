@@ -208,7 +208,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
           if (!holds && live >= max) reason = "cap"
           else live++
         }
-        target(pr, config.provider, name, config.apps[name]!, connection.domain, row, reason)
+        const old = target(pr, config.provider, name, config.apps[name]!, connection.domain, row, reason)
+        if (old) stale.push(old)
       }
       return [...new Set([...stale, config.provider])]
     })
@@ -219,7 +220,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   function markForTeardown(rows: AppRow[]): string[] {
     const connections: string[] = []
     for (const row of rows) {
-      if (row.status === "torn-down" || row.teardown === 1) continue
+      if (row.status === "torn-down" || (row.teardown === 1 && row.target_sha === null)) continue
       const waiting = unsubmitted(row)
       if (waiting) report(row, waiting, "superseded")
       store.update(row, { teardown: 1, target_sha: null })
@@ -236,8 +237,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     domain: string,
     found: AppRow | undefined,
     skip: SkipReason | null,
-  ): void {
-    const spec = { config, host: previewHost(name, pr.repo.name, pr.number, domain) }
+  ): string | undefined {
+    const spec = { config, host: previewHost(name, pr.repo.name, pr.number, domain), connection }
     if (!found) {
       store.insertApp({ repo_id: pr.repo.id, pr_number: pr.number, app: name, connection, spec, status: "queued" })
     }
@@ -250,7 +251,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       report(row, pr.headSha, "skipped", `skipped: ${skip}`)
       return
     }
-    if (found && row.target_sha === pr.headSha && row.teardown === 0) return
+    if (found && row.target_sha === pr.headSha && row.teardown === 0 && row.connection === connection) return
+    if (row.connection !== connection && (row.app_ref !== null || row.flight !== null)) {
+      // The app lives on another provider: tear it down there first, then it queues on the new one.
+      store.update(row, { spec, target_sha: pr.headSha, teardown: 1 })
+      report(row, pr.headSha, "queued")
+      return row.connection
+    }
     if (row.flight !== null) {
       // A running or possibly queued build of another commit finishes first; the newest commit goes next.
       store.update(row, { ...base, target_sha: pr.headSha })
@@ -587,10 +594,23 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const name = appName(tag, { repoId: row.repo_id, pr: row.pr_number, app: row.app })
     const ref = row.app_ref ?? (await adapter.list(tag, signal)).find((r) => r.name === name)
     if (ref) await adapter.teardown(ref, signal)
+    const moveTo = row.target_sha !== null ? row.spec.connection : undefined
     transaction(db, () => {
       if (!store.update(row, { status: "torn-down", app_ref: null, url: null, skip_reason: null })) return
       if (ref && row.sha) report(row, row.sha, "torn-down")
+      if (moveTo && moveTo !== row.connection) {
+        const torn = store.app(row.repo_id, row.pr_number, row.app)!
+        store.update(torn, {
+          connection: moveTo,
+          teardown: 0,
+          status: "queued",
+          sha: row.target_sha,
+          queued_at: now(),
+          resubmitted: 0,
+        })
+      }
     })
+    if (moveTo && moveTo !== row.connection) tickSoon(moveTo)
     syncSoon(row.repo_id, row.pr_number)
     log.info("preview torn down", { app: name, existed: ref !== undefined })
   }

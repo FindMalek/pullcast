@@ -80,7 +80,7 @@ export type OrchestratorEvent =
   | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string }
   | { kind: "ignore"; reason: string }
 
-const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review"])
+const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
 
 export function readEvent(event: string, value: unknown): OrchestratorEvent {
   const payload = obj(value, "payload")
