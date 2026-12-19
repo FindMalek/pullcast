@@ -9,11 +9,13 @@ type Theme = (typeof ORDER)[number]
 const ICON = { system: MonitorIcon, light: SunIcon, dark: MoonIcon }
 
 export function ThemeToggle() {
-  const { theme, setTheme } = useTheme()
+  const { theme, resolvedTheme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
   useEffect(() => setMounted(true), [])
   const current: Theme = mounted && (ORDER as readonly string[]).includes(theme ?? "") ? (theme as Theme) : "system"
-  const next = ORDER[(ORDER.indexOf(current) + 1) % ORDER.length]!
+  // From system, flip to the opposite of what is showing, so the first click always changes the page.
+  const next: Theme =
+    current === "system" ? (resolvedTheme === "dark" ? "light" : "dark") : current === "light" ? "dark" : "system"
   const Icon = ICON[current]
   return (
     <button

@@ -1,8 +1,18 @@
 import Link from "next/link"
 import { Callout } from "@/components/docs/mdx"
 
-/** Pages whose own content already says what is released. */
-const SKIP = new Set(["/docs", "/docs/quickstart", "/docs/roadmap", "/docs/contributing"])
+/** Pages that open with their own release or milestone callout, so the notes don't stack, plus pages about the project itself. */
+const SKIP = new Set([
+  "/docs/quickstart",
+  "/docs/hooks",
+  "/docs/fields",
+  "/docs/plugins",
+  "/docs/providers/dokploy",
+  "/docs/providers/coolify",
+  "/docs/self-hosting",
+  "/docs/roadmap",
+  "/docs/contributing",
+])
 
 export function DesignNote({ url }: { url: string }) {
   if (SKIP.has(url)) return null
