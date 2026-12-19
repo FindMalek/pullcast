@@ -3,17 +3,17 @@ name: server image
 on:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - apps/server/**
       - packages/pullcast/**
+      - package.json
       - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.base.json
+      - .dockerignore
       - .github/workflows/server-image.yml
   pull_request:
-    paths:
-      - apps/server/**
-      - packages/pullcast/**
-      - pnpm-lock.yaml
-      - .github/workflows/server-image.yml
+    paths: *paths
   workflow_dispatch:
 
 concurrency:
@@ -25,10 +25,40 @@ permissions:
 
 env:
   IMAGE: ghcr.io/findmalek/pullcast
+  PLATFORMS: linux/amd64,linux/arm64
+  BINFMT_IMAGE: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
-  image:
-    name: build and publish
+  build:
+    name: build (no push)
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: ${{ env.BINFMT_IMAGE }}
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          push: false
+          cache-from: type=gha,scope=server-image
+
+  publish:
+    name: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -38,10 +68,15 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
+          image: ${{ env.BINFMT_IMAGE }}
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -50,8 +85,7 @@ jobs:
           tags: |
             type=raw,value=edge
             type=sha,prefix=sha-
-      - if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -61,26 +95,33 @@ jobs:
         with:
           context: .
           file: apps/server/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          platforms: ${{ env.PLATFORMS }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=server-image
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=server-image,mode=max' || '' }}
-      - if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          cache-to: type=gha,scope=server-image,mode=max
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
-      - name: Pull and run the published image
-        if: github.event_name != 'pull_request'
+      - name: Pull the pushed digest and run it on each platform
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker pull "$IMAGE:edge"
-          docker run -d --name server -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" "$IMAGE:edge"
-          for _ in $(seq 1 30); do
-            test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy && exit 0
-            sleep 1
+          for platform in linux/amd64 linux/arm64; do
+            name="check-${platform#linux/}"
+            docker pull --platform "$platform" "$IMAGE@$DIGEST"
+            docker run -d --name "$name" --platform "$platform" \
+              -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" "$IMAGE@$DIGEST"
+            healthy=
+            for _ in $(seq 1 90); do
+              if [ "$(docker inspect -f '{{.State.Health.Status}}' "$name")" = healthy ]; then healthy=1; break; fi
+              sleep 1
+            done
+            if [ -z "$healthy" ]; then docker logs "$name"; echo "$platform never became healthy" >&2; exit 1; fi
+            arch=$(docker exec "$name" uname -m)
+            case "$platform:$arch" in linux/amd64:x86_64 | linux/arm64:aarch64) ;; *) echo "$platform ran as $arch" >&2; exit 1 ;; esac
+            docker rm -f "$name" >/dev/null
           done
-          docker logs server
-          exit 1

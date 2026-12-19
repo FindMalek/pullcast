@@ -37,16 +37,19 @@ volumes:
   pullcast-data:
 ```
 
-The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Pull the image, or pin a commit with its `sha-<short sha>` tag:
+The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Pull the image:
 
 ```bash
 docker pull ghcr.io/findmalek/pullcast:edge
 ```
 
-Every published image carries a signed build provenance attestation. Check that an image was built by this repo's workflow with:
+`edge` follows `main`. Every publish is also tagged `sha-<short commit>`, which keeps pointing at that build; there are no stability promises before the first release. Until the maintainer makes the package public once, pulls fail with "denied".
+
+Every published image carries a signed build provenance attestation. With the GitHub CLI signed in (`gh auth login`), check that an image was built from `main` by this repo's publish workflow:
 
 ```bash
-gh attestation verify oci://ghcr.io/findmalek/pullcast:edge --repo FindMalek/pullcast
+gh attestation verify oci://ghcr.io/findmalek/pullcast:edge --repo FindMalek/pullcast \
+  --source-ref refs/heads/main --signer-workflow FindMalek/pullcast/.github/workflows/server-image.yml
 ```
 
 To build it yourself instead, from the repo root: `docker build -f apps/server/Dockerfile -t pullcast .`
