@@ -19,6 +19,7 @@ export type SafeFetchOptions = {
   connectTimeoutMs?: number
   timeoutMs?: number
   maxBodyBytes?: number
+  ca?: string | Buffer
 }
 
 export type SafeFetchResponse = {
@@ -34,8 +35,8 @@ export type SafeFetchErrorCode =
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode
   readonly status: number | undefined
-  constructor(code: SafeFetchErrorCode, message: string, status?: number) {
-    super(message)
+  constructor(code: SafeFetchErrorCode, message: string, status?: number, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause })
     this.name = "SafeFetchError"
     this.code = code
     this.status = status
@@ -94,7 +95,8 @@ function ipv4From(hi: number, lo: number): Candidate {
 function candidatesFor(address: string): Candidate[] | "refuse" {
   const family = isIP(address)
   if (family === 4) return [{ address, type: "ipv4" }]
-  if (family !== 6) throw new SafeFetchError("dns_failed", `resolver returned a non-ip address: ${address}`)
+  if (family !== 6) throw new SafeFetchError("dns_failed", "resolver returned a non-ip address")
+  if (address.includes("%")) return "refuse"
   const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1)
   const g = ipv6Groups(canonical) as [number, number, number, number, number, number, number, number]
   const self: Candidate = { address: canonical, type: "ipv6" }
@@ -114,8 +116,8 @@ function buildAllowList(cidrs: string[]): BlockList {
   const list = new BlockList()
   for (const cidr of cidrs) {
     if (typeof cidr !== "string") throw new SafeFetchError("bad_request", `invalid allowed cidr: ${String(cidr)}`)
-    const [network, prefixText, extra] = cidr.split("/")
-    const prefix = Number(prefixText)
+    const [network, prefixText = "", extra] = cidr.split("/")
+    const prefix = /^\d{1,3}$/.test(prefixText) ? Number(prefixText) : Number.NaN
     const type = network ? isIP(network) : 0
     const max = type === 4 ? 32 : 128
     if (!network || type === 0 || extra !== undefined || !Number.isInteger(prefix) || prefix < 0 || prefix > max) {
@@ -174,7 +176,7 @@ export async function safeFetch(options: SafeFetchOptions): Promise<SafeFetchRes
     return await fetchPinned(options)
   } catch (error) {
     if (error instanceof SafeFetchError) throw error
-    throw new SafeFetchError("network", (error as Error)?.message ?? String(error))
+    throw new SafeFetchError("network", "unexpected error", undefined, error)
   }
 }
 
@@ -222,7 +224,7 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
   try {
     resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs)
   } catch (error) {
-    throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}: ${(error as Error)?.message}`)
+    throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}`, undefined, error)
   }
   if (resolved === TIMED_OUT) throw timedOut()
   if (!Array.isArray(resolved) || resolved.length === 0) {
@@ -231,7 +233,7 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
   const addresses = [...new Set(resolved.map((entry) => entry?.address))]
   for (const address of addresses) {
     if (isForbiddenAddress(address, allowedCidrs)) {
-      throw new SafeFetchError("forbidden_address", `${bareHost} resolves to a forbidden address ${address}`)
+      throw new SafeFetchError("forbidden_address", `${bareHost} resolves to a forbidden address`)
     }
   }
 
@@ -251,6 +253,7 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
         timeoutMs: remaining,
         totalTimeoutMs: timeoutMs,
         maxBodyBytes: options.maxBodyBytes ?? 1024 * 1024,
+        ca: options.ca,
       })
     } catch (error) {
       if (!(error instanceof SafeFetchError) || !connectFailures.has(error)) throw error
@@ -271,6 +274,11 @@ type SendInput = {
   timeoutMs: number
   totalTimeoutMs: number
   maxBodyBytes: number
+  ca: string | Buffer | undefined
+}
+
+function networkError(error: NodeJS.ErrnoException): SafeFetchError {
+  return new SafeFetchError("network", `connection failed: ${error.code ?? "error"}`, undefined, error)
 }
 
 function send(input: SendInput): Promise<SafeFetchResponse> {
@@ -285,7 +293,7 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
     }
   }
   return new Promise((resolve, reject) => {
-    const requestOptions: RequestOptions & { servername?: string } = {
+    const requestOptions: RequestOptions & { servername?: string; ca?: string | Buffer } = {
       protocol: input.url.protocol,
       host: input.url.hostname,
       port: input.url.port || undefined,
@@ -296,6 +304,7 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
       agent: false,
     }
     if (input.servername) requestOptions.servername = input.servername
+    if (input.ca !== undefined) requestOptions.ca = input.ca
     const req = (input.url.protocol === "https:" ? httpsRequest : httpRequest)(requestOptions)
 
     let settled = false
@@ -325,7 +334,7 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
         clearTimeout(connectTimer)
       })
     })
-    req.on("error", (error) => fail(new SafeFetchError("network", error.message), true))
+    req.on("error", (error) => fail(networkError(error), true))
     req.on("response", (res) => {
       const chunks: Buffer[] = []
       let size = 0
@@ -340,7 +349,7 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
         }
         chunks.push(chunk)
       })
-      res.on("error", (error) => fail(new SafeFetchError("network", error.message)))
+      res.on("error", (error) => fail(networkError(error)))
       res.on("end", () => {
         if (settled) return
         settled = true
@@ -371,6 +380,7 @@ export type ProbeHealthOptions = {
   isNewContainer?: () => Promise<boolean>
   allowedCidrs?: string[]
   resolve?: Resolver
+  ca?: string | Buffer
   now?: () => number
   sleep?: (ms: number) => Promise<void>
 }
@@ -378,18 +388,21 @@ export type ProbeHealthOptions = {
 const defaultSleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
 const TERMINAL_CODES = new Set<SafeFetchErrorCode>(["host_mismatch", "bad_request", "forbidden_address"])
 
-async function isNew(check: (() => Promise<boolean>) | undefined, ms: number): Promise<boolean> {
+async function checkNew(check: (() => Promise<boolean>) | undefined, ms: number): Promise<boolean | string> {
   if (!check) return true
   try {
-    return (await within(check, ms)) === true
-  } catch {
-    return false
+    const result = await within(check, ms)
+    return result === TIMED_OUT ? "new container check timed out" : result === true
+  } catch (caught) {
+    return `new container check failed: ${(caught as Error)?.message ?? String(caught)}`
   }
 }
 
 export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeResult> {
   const intervalMs = options.intervalMs ?? 3_000
   const timeoutMs = options.timeoutMs ?? 120_000
+  const requestTimeoutMs = options.requestTimeoutMs ?? 10_000
+  const minBudgetMs = Math.min(requestTimeoutMs, 1_000)
   const now = options.now ?? Date.now
   const sleep = options.sleep ?? defaultSleep
   const headers: Record<string, string> = {}
@@ -400,9 +413,16 @@ export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeRes
   const deadline = now() + timeoutMs
   let status: number | undefined
   let error: string | undefined = "new container never appeared"
+  let probed = false
+  const unhealthy = (): ProbeResult =>
+    status === undefined ? { state: "unhealthy", error } : { state: "unhealthy", status }
 
-  while (true) {
-    if (await isNew(options.isNewContainer, deadline - now())) {
+  for (let first = true; ; first = false) {
+    if (!first && deadline - now() < minBudgetMs) return unhealthy()
+    const isNew = await checkNew(options.isNewContainer, Math.min(requestTimeoutMs, deadline - now()))
+    if (typeof isNew === "string") error = isNew
+    const budgetMs = Math.min(requestTimeoutMs, deadline - now())
+    if (isNew === true && budgetMs > 0 && (first || budgetMs >= minBudgetMs)) {
       try {
         const res = await safeFetch({
           url: options.url,
@@ -412,7 +432,8 @@ export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeRes
           headers,
           allowedCidrs: options.allowedCidrs,
           resolve: options.resolve,
-          timeoutMs: Math.max(1, Math.min(options.requestTimeoutMs ?? 10_000, deadline - now())),
+          ca: options.ca,
+          timeoutMs: budgetMs,
           maxBodyBytes: 64 * 1024,
         })
         if (res.status >= 200 && res.status < 400) return { state: "ready", status: res.status }
@@ -424,13 +445,15 @@ export async function probeHealth(options: ProbeHealthOptions): Promise<ProbeRes
         if (caught instanceof SafeFetchError && TERMINAL_CODES.has(caught.code)) {
           return { state: "unhealthy", error: caught.message }
         }
-        status = capped
-        error = (caught as Error).message
+        const clamped = caught instanceof SafeFetchError && caught.code === "timeout" && budgetMs < requestTimeoutMs
+        if (!(clamped && probed)) {
+          status = capped
+          error = (caught as Error).message
+        }
       }
+      probed = true
     }
-    if (now() + intervalMs > deadline) {
-      return status === undefined ? { state: "unhealthy", error } : { state: "unhealthy", status }
-    }
+    if (now() + intervalMs > deadline) return unhealthy()
     await sleep(intervalMs)
   }
 }

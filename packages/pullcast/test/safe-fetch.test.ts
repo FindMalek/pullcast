@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createServer, type IncomingMessage, type Server } from "node:http"
+import { createServer as createTlsServer } from "node:https"
 import type { AddressInfo } from "node:net"
 import { after, before, describe, test } from "node:test"
 import { isForbiddenAddress, probeHealth, type Resolver, SafeFetchError, safeFetch } from "../src/net/safe-fetch.ts"
@@ -7,14 +9,25 @@ import { isForbiddenAddress, probeHealth, type Resolver, SafeFetchError, safeFet
 const HOST = "web-repo-pr1.preview.test"
 const LOOPBACK = ["127.0.0.0/8"]
 const seen: IncomingMessage[] = []
+const TLS_CERT = readFileSync(new URL("./fixtures/tls-cert.pem", import.meta.url))
+const TLS_KEY = readFileSync(new URL("./fixtures/tls-key.pem", import.meta.url))
 let server: Server
+let tlsServer: Server
 let port: number
+let tlsPort: number
 let healthyAfter = 0
+let stallAfterFirst = 0
 
 before(async () => {
   server = createServer((req, res) => {
     seen.push(req)
-    const path = req.url ?? "/"
+    const path = new URL(req.url ?? "/", "http://x").pathname
+    if (path === "/reset") return req.socket.destroy()
+    if (path === "/stall-after-first") {
+      if (stallAfterFirst++ > 0) return
+      res.writeHead(503)
+      return res.end()
+    }
     if (path === "/ok") return res.end("fine")
     if (path === "/echo") {
       const chunks: Buffer[] = []
@@ -47,15 +60,24 @@ before(async () => {
   })
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done))
   port = (server.address() as AddressInfo).port
+  tlsServer = createTlsServer({ cert: TLS_CERT, key: TLS_KEY }, (req, res) => {
+    seen.push(req)
+    res.end("tls")
+  })
+  await new Promise<void>((done) => tlsServer.listen(0, "127.0.0.1", done))
+  tlsPort = (tlsServer.address() as AddressInfo).port
 })
 
 after(() => {
-  server.closeAllConnections()
-  server.close()
+  for (const s of [server, tlsServer]) {
+    s.closeAllConnections()
+    s.close()
+  }
 })
 
 const local: Resolver = async () => [{ address: "127.0.0.1", family: 4 }]
-const url = (path: string) => `http://${HOST}:${port}${path}`
+const url = (path: string, tag?: string) => `http://${HOST}:${port}${path}${tag ? `?t=${tag}` : ""}`
+const hits = (tag: string) => seen.filter((req) => req.url?.endsWith(`?t=${tag}`)).length
 const resolverFor =
   (...addresses: string[]): Resolver =>
   async () =>
@@ -80,9 +102,8 @@ describe("safeFetch", () => {
   })
 
   test("returns 3xx as-is without following the redirect", async () => {
-    const before = seen.length
     const res = await safeFetch({
-      url: url("/redirect"),
+      url: url("/redirect", "redirect"),
       allowedHost: HOST,
       allowedPort: port,
       resolve: local,
@@ -90,7 +111,7 @@ describe("safeFetch", () => {
     })
     assert.equal(res.status, 302)
     assert.equal(res.headers.location, "http://169.254.169.254/latest/meta-data")
-    assert.equal(seen.length, before + 1)
+    assert.equal(hits("redirect"), 1)
   })
 
   test("returns 5xx as a response", async () => {
@@ -149,7 +170,6 @@ describe("safeFetch", () => {
   })
 
   test("refuses a host other than the allowed one before resolving or connecting", async () => {
-    const before = seen.length
     let resolved = 0
     const resolve: Resolver = async () => {
       resolved++
@@ -157,7 +177,7 @@ describe("safeFetch", () => {
     }
     await rejectsWith(
       safeFetch({
-        url: `http://evil.test:${port}/echo`,
+        url: `http://evil.test:${port}/echo?t=evil`,
         allowedHost: HOST,
         allowedPort: port,
         headers: { "x-seed-token": "s3cret" },
@@ -167,7 +187,7 @@ describe("safeFetch", () => {
       "host_mismatch",
     )
     assert.equal(resolved, 0)
-    assert.equal(seen.length, before)
+    assert.equal(hits("evil"), 0)
   })
 
   const forbidden = [
@@ -282,13 +302,12 @@ describe("safeFetch", () => {
   })
 
   test("refuses a port other than the scheme default or allowed port", async () => {
-    const before = seen.length
-    const base = { url: url("/ok"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK }
+    const base = { url: url("/ok", "port"), allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK }
     await rejectsWith(safeFetch(base), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, allowedPort: port + 1 }), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, url: `http://${HOST}/ok`, allowedPort: port }), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, allowedPort: 70_000 }), "bad_request")
-    assert.equal(seen.length, before)
+    assert.equal(hits("port"), 0)
   })
 
   test("counts dns against the total timeout", { timeout: 2_000 }, async () => {
@@ -315,12 +334,17 @@ describe("safeFetch", () => {
   })
 
   test("refuses a body on GET, DELETE and HEAD", async () => {
-    const before = seen.length
-    const base = { url: url("/echo"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
+    const base = {
+      url: url("/echo", "bodyless"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+    }
     for (const method of ["GET", "DELETE", "HEAD"] as const) {
       await rejectsWith(safeFetch({ ...base, method, body: "x" }), "bad_request")
     }
-    assert.equal(seen.length, before)
+    assert.equal(hits("bodyless"), 0)
   })
 
   test("falls back to the next validated address when connect fails", async () => {
@@ -344,13 +368,69 @@ describe("safeFetch", () => {
   })
 
   test("refuses basic auth over plain http", async () => {
-    const before = seen.length
     const auth = `Basic ${Buffer.from("u:p").toString("base64")}`
-    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: local, allowedCidrs: LOOPBACK }
+    const base = {
+      url: url("/ok", "basic-http"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+    }
     await rejectsWith(safeFetch({ ...base, headers: { Authorization: auth } }), "bad_request")
     const result = await probeHealth({ ...base, basicAuth: { username: "u", password: "p" } })
     assert.equal(result.state, "unhealthy")
-    assert.equal(seen.length, before)
+    assert.equal(hits("basic-http"), 0)
+  })
+
+  test("https defaults to port 443 and http to 80", async () => {
+    const base = { allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK, ca: TLS_CERT }
+    await rejectsWith(safeFetch({ ...base, url: `https://${HOST}:${tlsPort}/ok` }), "host_mismatch")
+    await rejectsWith(safeFetch({ ...base, url: `http://${HOST}:443/ok` }), "host_mismatch")
+    await assert.rejects(
+      safeFetch({ ...base, url: `https://${HOST}/ok`, connectTimeoutMs: 500 }),
+      (error: unknown) =>
+        error instanceof SafeFetchError && error.code !== "host_mismatch" && error.code !== "bad_request",
+    )
+  })
+
+  test("never replays a request after the connection was established", async () => {
+    await rejectsWith(
+      safeFetch({
+        url: url("/reset", "replay"),
+        allowedHost: HOST,
+        allowedPort: port,
+        method: "POST",
+        body: "x",
+        resolve: resolverFor("127.0.0.1", "::ffff:127.0.0.1"),
+        allowedCidrs: LOOPBACK,
+      }),
+      "network",
+    )
+    assert.equal(hits("replay"), 1)
+  })
+
+  test("keeps resolved addresses out of error messages", async () => {
+    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port }
+    await assert.rejects(
+      safeFetch({ ...base, resolve: resolverFor("10.9.8.7") }),
+      (error: unknown) => error instanceof SafeFetchError && !error.message.includes("10.9.8.7"),
+    )
+    await assert.rejects(
+      safeFetch({ ...base, resolve: resolverFor("::1"), allowedCidrs: ["::1/128"] }),
+      (error: unknown) => error instanceof SafeFetchError && error.code === "network" && !error.message.includes("::1"),
+    )
+  })
+
+  test("refuses cidr prefixes that are not digits", async () => {
+    const base = { url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: resolverFor("10.0.0.1") }
+    for (const cidr of ["10.0.0.0/", "::/", "10.0.0.0/+8", "10.0.0.0/ 8", "10.0.0.0/0x8"]) {
+      await rejectsWith(safeFetch({ ...base, allowedCidrs: [cidr] }), "bad_request")
+    }
+  })
+
+  test("treats scoped ipv6 addresses as forbidden", () => {
+    assert.equal(isForbiddenAddress("fe80::1%lo0"), true)
+    assert.equal(isForbiddenAddress("2606:4700::1%eth0", ["::/0"]), true)
   })
 
   test("rejects bad methods, crlf in headers and host overrides", async () => {
@@ -400,9 +480,8 @@ describe("probeHealth", () => {
   })
 
   test("unhealthy with the last status after the timeout", async () => {
-    const before = seen.length
     const result = await probeHealth({
-      url: url("/fail"),
+      url: url("/fail", "last"),
       allowedHost: HOST,
       allowedPort: port,
       resolve: local,
@@ -412,14 +491,13 @@ describe("probeHealth", () => {
       ...clock(),
     })
     assert.deepEqual(result, { state: "unhealthy", status: 503 })
-    assert.equal(seen.length - before, 4)
+    assert.equal(hits("last"), 3)
   })
 
   test("does not probe until the container set changed", async () => {
-    const before = seen.length
     let checks = 0
     const result = await probeHealth({
-      url: url("/ok"),
+      url: url("/ok", "isnew"),
       allowedHost: HOST,
       allowedPort: port,
       resolve: local,
@@ -429,7 +507,7 @@ describe("probeHealth", () => {
     })
     assert.deepEqual(result, { state: "ready", status: 200 })
     assert.equal(checks, 3)
-    assert.equal(seen.length - before, 1)
+    assert.equal(hits("isnew"), 1)
   })
 
   test("bounds a hanging new-container check by the deadline", { timeout: 2_000 }, async () => {
@@ -442,7 +520,70 @@ describe("probeHealth", () => {
       isNewContainer: () => new Promise(() => {}),
       timeoutMs: 100,
     })
-    assert.equal(result.state, "unhealthy")
+    assert.deepEqual(result, { state: "unhealthy", error: "new container check timed out" })
+  })
+
+  test("caps each new-container check at the request timeout", { timeout: 2_000 }, async () => {
+    let checks = 0
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      requestTimeoutMs: 50,
+      isNewContainer: () => (++checks === 1 ? new Promise(() => {}) : Promise.resolve(true)),
+      ...clock(),
+    })
+    assert.deepEqual(result, { state: "ready", status: 200 })
+  })
+
+  test("keeps the last new-container error in the result", async () => {
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      isNewContainer: async () => {
+        throw new Error("docker down")
+      },
+      timeoutMs: 6000,
+      ...clock(),
+    })
+    assert.deepEqual(result, { state: "unhealthy", error: "new container check failed: docker down" })
+  })
+
+  test("a deadline-clamped timeout keeps the last real status", { timeout: 5_000 }, async () => {
+    stallAfterFirst = 0
+    const result = await probeHealth({
+      url: url("/stall-after-first", "clamped"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      requestTimeoutMs: 1_500,
+      intervalMs: 3000,
+      timeoutMs: 4000,
+      ...clock(),
+    })
+    assert.deepEqual(result, { state: "unhealthy", status: 503 })
+    assert.equal(hits("clamped"), 2)
+  })
+
+  test("https sends basic auth with a trusted ca", async () => {
+    const result = await probeHealth({
+      url: `https://${HOST}:${tlsPort}/ok?t=tls`,
+      allowedHost: HOST,
+      allowedPort: tlsPort,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      ca: TLS_CERT,
+      basicAuth: { username: "u", password: "p" },
+    })
+    assert.deepEqual(result, { state: "ready", status: 200 })
+    const req = seen.find((r) => r.url?.endsWith("?t=tls"))
+    assert.equal(req?.headers.authorization, `Basic ${Buffer.from("u:p").toString("base64")}`)
   })
 
   test("a throwing new-container check means not new yet", async () => {
@@ -479,9 +620,8 @@ describe("probeHealth", () => {
   })
 
   test("unhealthy when the new container never appears", async () => {
-    const before = seen.length
     const result = await probeHealth({
-      url: url("/ok"),
+      url: url("/ok", "never"),
       allowedHost: HOST,
       allowedPort: port,
       resolve: local,
@@ -491,6 +631,6 @@ describe("probeHealth", () => {
       ...clock(),
     })
     assert.equal(result.state, "unhealthy")
-    assert.equal(seen.length, before)
+    assert.equal(hits("never"), 0)
   })
 })
