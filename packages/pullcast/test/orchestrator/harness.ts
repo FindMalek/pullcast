@@ -1,5 +1,11 @@
+import type { DatabaseSync } from "node:sqlite"
 import type { ProbeHealthOptions, ProbeResult } from "../../src/net/safe-fetch.ts"
-import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../src/orchestrator/index.ts"
+import {
+  type BuildLogs,
+  createOrchestrator,
+  type PreviewConfig,
+  type RepoCoords,
+} from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
 import { createJobStore, createLogger, createRunner, openDatabase } from "../../src/server/index.ts"
@@ -130,6 +136,8 @@ export function setup(
     maxLiveApps?: number
     lostAfterMs?: number
     configs?: (sha: string) => PreviewConfig | null
+    private?: boolean
+    logs?: (db: DatabaseSync, provider: ProviderAdapter, now: () => number) => BuildLogs
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -143,6 +151,7 @@ export function setup(
   const gh = githubState()
   const { app } = fakeGitHub([gh.route])
   const configLoads: string[] = []
+  const logs = options.logs?.(db, provider, now)
   const probes: string[] = []
   const orchestrator = createOrchestrator({
     db,
@@ -150,6 +159,7 @@ export function setup(
     log,
     now,
     instance: "abc123",
+    ...(logs ? { logs } : {}),
     ...(options.lostAfterMs ? { lostAfterMs: options.lostAfterMs } : {}),
     github: (id, signal) => app.installation(id, signal),
     config: {
@@ -201,7 +211,8 @@ export function setup(
     pr(action: string, number: number, head: string, opts: Parameters<typeof pullRequest>[2] = {}) {
       const pr = pullRequest(number, head, { ...opts, ...(action === "closed" ? { state: "closed" } : {}) })
       gh.pulls.set(number, pr)
-      this.deliver("pull_request", { action, number, pull_request: pr, repository, installation: { id: 5 } })
+      const repo = options.private ? { ...repository, private: true } : repository
+      this.deliver("pull_request", { action, number, pull_request: pr, repository: repo, installation: { id: 5 } })
     },
     /** Runs due jobs, moving the clock to the next scheduled one, until nothing is queued or `steps` run out. */
     async run(steps = 40) {

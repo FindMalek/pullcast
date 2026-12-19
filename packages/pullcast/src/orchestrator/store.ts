@@ -14,6 +14,8 @@ export interface PrRow {
   open: number
   fork: number
   approved_sha: string | null
+  /** 1 when GitHub said the repo is private on the last event. */
+  private: number
   seen: string
   updated_at: number
 }
@@ -116,12 +118,12 @@ export function createStore(db: DatabaseSync, now: () => number) {
     savePr(row: Omit<PrRow, "updated_at">): void {
       run(
         `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
-           approved_sha, seen, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           approved_sha, private, seen, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, pr_number) DO UPDATE SET owner = excluded.owner, repo = excluded.repo,
            installation_id = excluded.installation_id, head_sha = excluded.head_sha, branch = excluded.branch,
-           open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, seen = excluded.seen,
-           updated_at = excluded.updated_at`,
+           open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, private = excluded.private,
+           seen = excluded.seen, updated_at = excluded.updated_at`,
         row.repo_id,
         row.pr_number,
         row.owner,
@@ -132,6 +134,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.open,
         row.fork,
         row.approved_sha,
+        row.private,
         row.seen,
         now(),
       )

@@ -45,6 +45,7 @@ volumes:
 | `PULLCAST_DATA_DIR` | `./data` | Where the SQLite database lives. Use `/data` in the image and mount a volume there. |
 | `PULLCAST_SECRET_KEY` | generated | 32 bytes, base64. Encrypts secrets at rest. |
 | `PULLCAST_WEBHOOK_SECRET` | none | Webhook secret used until setup stores the App's own. |
+| `PULLCAST_PUBLIC_URL` | none | Public origin of the server, e.g. `https://pullcast.example.com`. Build log links in comments and check runs need it. |
 
 `PULLCAST_SECRET_KEY` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it with `openssl rand -base64 32`; it must decode to exactly 32 bytes. If it is unset, the server creates a random key in `secret.key` inside the data directory (mode `0600`) and reuses it on later boots, so the volume alone is enough. Either way, keep it: losing the key means re-creating the App and re-entering every secret.
 

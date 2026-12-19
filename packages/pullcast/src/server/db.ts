@@ -111,6 +111,35 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  // v6 (#16); v3 is #78, v4 #77, v5 #80.
+  `
+  ALTER TABLE pull_requests ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE build_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    submitted_at INTEGER NOT NULL,
+    connection TEXT NOT NULL,
+    deploy TEXT NOT NULL,
+    secret_names TEXT NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    lines INTEGER NOT NULL DEFAULT 0,
+    source_lines INTEGER NOT NULL DEFAULT 0,
+    terminal INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE (repo_id, pr_number, app, sha, submitted_at)
+  );
+  CREATE INDEX build_logs_created ON build_logs (created_at);
+  CREATE TABLE build_log_lines (
+    build_id INTEGER NOT NULL REFERENCES build_logs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    line TEXT NOT NULL,
+    PRIMARY KEY (build_id, seq)
+  );
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

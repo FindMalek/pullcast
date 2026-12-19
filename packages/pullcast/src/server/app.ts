@@ -10,6 +10,8 @@ const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/
 const EVENT_NAME = /^[a-z_]{1,64}$/
 
 export interface AppOptions {
+  /** Extra routes, e.g. the log page. */
+  mount?: (app: Hono) => void
   db: DatabaseSync
   jobs: JobStore
   log: Logger
@@ -107,6 +109,8 @@ export function createApp(options: AppOptions): Hono {
     if (outcome === "ping") return c.json({ ok: true, pong: true }, 200)
     return c.body(null, 204)
   })
+
+  options.mount?.(app)
 
   app.notFound((c) => c.json({ error: "not found" }, 404))
   app.onError((error, c) => {

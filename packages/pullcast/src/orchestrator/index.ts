@@ -149,7 +149,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const key = [pr.repo.id, pr.number] as const
     const previous = store.pr(...key)
     const approved = approvedSha ?? (previous?.approved_sha === pr.headSha ? pr.headSha : null)
-    const seen = JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+    const seen = JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha, pr.repo.private === true])
     if (previous?.seen === seen) {
       log.info("pull request event already handled", { repo: pr.repo.id, pr: pr.number, sha: pr.headSha })
       return
@@ -165,6 +165,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       open: pr.open ? 1 : 0,
       fork: pr.fork ? 1 : 0,
       approved_sha: approved,
+      private: pr.repo.private === true ? 1 : 0,
       seen,
     }
 
@@ -439,6 +440,40 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     // Saved even when this job already timed out: the ref is what lets the retry follow the build.
     store.update(mine, { flight: { ...flight, deploy: deployed } })
     log.info("build submitted", { app: ref.name, sha, deployId: deployed.id })
+    logStarted(row, flight, deployed)
+  }
+
+  /** Log keeping never stops a build: its failures are logged and dropped. */
+  function logStarted(row: AppRow, flight: Flight, deploy: DeployRef): void {
+    if (!options.logs) return
+    const secretNames = Object.values(row.spec.config.env ?? {}).flatMap((value) =>
+      typeof value === "string" ? [] : [value.secret],
+    )
+    const key = { repoId: row.repo_id, pr: row.pr_number, app: row.app, sha: flight.sha }
+    try {
+      options.logs.started({ ...key, submittedAt: flight.submittedAt, connection: row.connection, deploy, secretNames })
+    } catch (error) {
+      log.warn("build log not started", { ...key, error })
+    }
+  }
+
+  function logFinished(row: AppRow, flight: Flight): void {
+    const key = { repoId: row.repo_id, pr: row.pr_number, app: row.app, sha: flight.sha }
+    try {
+      options.logs?.finished({ ...key, submittedAt: flight.submittedAt })
+    } catch (error) {
+      log.warn("build log not finished", { ...key, error })
+    }
+  }
+
+  function logLink(repoId: number, pr: number, app: string, sha: string | null): string | undefined {
+    if (!sha || !options.logs) return undefined
+    try {
+      return options.logs.link(repoId, pr, app, sha)
+    } catch (error) {
+      log.warn("log link not signed", { repo: repoId, pr, app, error })
+      return undefined
+    }
   }
 
   function isPermanent(error: unknown): boolean {
@@ -481,6 +516,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     if (status.id && !flight.deploy.id) {
       flight.deploy = { ...flight.deploy, id: status.id }
       if (!store.update(row, { flight })) return
+      logStarted(row, flight, flight.deploy)
     }
     // `lost` may still sit in the provider's queue: only after the bounded wait is it safe to tear down or overwrite.
     const settled = TERMINAL_STATES.has(status.state) && (canTeardown(status.state) || elapsed > lostAfterMs)
@@ -512,6 +548,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     status: DeployStatus,
     signal: AbortSignal,
   ): Promise<void> {
+    logFinished(row, flight)
     const superseded = row.teardown === 1 || row.target_sha !== flight.sha
     // A cancel we asked for only drops the build when the app still wants another commit.
     const dropped = (status.state === "lost" || status.state === "canceled") && (!flight.cancelRequested || !superseded)
@@ -624,6 +661,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (position) app.queuePosition = position
       if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
       if (row.url) app.url = row.url
+      const logs = logLink(repoId, number, row.app, row.flight?.sha ?? row.sha)
+      if (logs) app.logsUrl = logs
       return app
     })
     await upsertComment<IssueComment>(client, {
@@ -638,6 +677,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const { repo_id: repoId, pr_number: number } = entry
     const status = entry.status as PreviewStatus
     const known = store.objects(repoId, number, entry.app, entry.sha)
+    const logUrl = logLink(repoId, number, entry.app, entry.sha)
     const checkRunId = await upsertCheckRun(client, {
       repo,
       sha: entry.sha,
@@ -645,6 +685,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       status,
       ...(known?.check_run_id ? { checkRunId: known.check_run_id } : {}),
       ...(entry.url ? { previewUrl: entry.url } : {}),
+      ...(logUrl ? { logUrl } : {}),
       ...(entry.detail ? { detail: entry.detail } : {}),
     })
     store.saveObjects(repoId, number, entry.app, entry.sha, { check_run_id: checkRunId })
@@ -661,6 +702,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         deploymentId,
         status,
         ...(entry.url ? { environmentUrl: entry.url } : {}),
+        ...(logUrl ? { logUrl } : {}),
         ...(entry.detail ? { description: entry.detail } : {}),
       })
     }

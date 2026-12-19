@@ -35,6 +35,7 @@ function repoCoords(payload: Obj): RepoCoords {
     owner: str(obj(repository.owner, "repository.owner").login, "repository.owner.login", LOGIN),
     name: str(repository.name, "repository.name", REPO_NAME),
     installationId: id(obj(payload.installation, "installation").id, "installation.id"),
+    private: repository.private === true,
   }
 }
 
