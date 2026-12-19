@@ -6,6 +6,12 @@ updates:
       interval: weekly
     commit-message:
       prefix: "chore(deps)"
+  - package-ecosystem: docker
+    directory: /apps/server
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
   - package-ecosystem: npm
     directory: /
     schedule:
