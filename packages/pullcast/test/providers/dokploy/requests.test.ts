@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { parse } from "dotenv"
 import { DokployClient } from "../../../src/providers/dokploy/client.ts"
 import { DokployProvider } from "../../../src/providers/dokploy/index.ts"
 import {
@@ -58,7 +59,11 @@ test("healthCheckSwarm probes the app's port and path in nanoseconds, and can be
   const { healthCheckSwarm } = updateBody("app-1", { memoryMb: 100, port: 3000, health: "/health" }, on)
   assert.equal(healthCheckSwarm?.Test[0], "CMD-SHELL")
   assert.match(healthCheckSwarm?.Test[1] ?? "", /http:\/\/127\.0\.0\.1:3000\/health/)
-  assert.equal(healthCheckSwarm?.StartPeriod, 120e9)
+  assert.deepEqual(
+    { ...healthCheckSwarm, Test: undefined },
+    { Test: undefined, Interval: 5e9, Timeout: 3e9, StartPeriod: 120e9, Retries: 3 },
+  )
+  assert.throws(() => updateBody("a", { memoryMb: 1, port: 0, health: "/h" }, on), ProviderError)
   assert.equal(updateBody("a", { memoryMb: 1, port: 3000, health: undefined }, on).healthCheckSwarm, null)
   assert.equal(
     updateBody("a", { memoryMb: 1, port: 3000, health: "/h" }, { ...on, enabled: false }).healthCheckSwarm,
@@ -109,9 +114,88 @@ test("secrets stay runtime-only unless marked as build args, and values are quot
   assert.equal(body.createEnvFile, false)
   const line = (value: string) => () =>
     environmentBody("a", { build: { kind: "static", dir: "dist" }, env: { X: { value, buildArg: false } } })
-  assert.throws(line("a\nb"), ProviderError)
   assert.throws(line("pa${{ss"), ProviderError)
+  assert.throws(
+    () =>
+      environmentBody("a", { build: { kind: "static", dir: "dist" }, env: { "A-B": { value: "x", buildArg: false } } }),
+    ProviderError,
+  )
   assert.throws(line("'`\""), ProviderError)
+  assert.throws(line("C:\\build\\"), ProviderError)
+  assert.throws(line("a\0b"), ProviderError)
+  assert.throws(line('a\n"b'), ProviderError)
+})
+
+test("a multi-line value such as a PEM key survives dotenv", () => {
+  const pem = "-----BEGIN KEY-----\nabc+/=\n-----END KEY-----\n"
+  const { env } = environmentBody("a", {
+    build: { kind: "static", dir: "dist" },
+    env: { KEY: { value: pem, buildArg: false }, NEXT: { value: "#x", buildArg: false } },
+  })
+  assert.deepEqual(parse(env), { KEY: pem, NEXT: "#x" })
+  assert.equal(env.split("\n").length, 2, "one line per variable")
+})
+
+test("every env Pullcast sends parses back to the same values with Dokploy's dotenv, or is refused", () => {
+  const alphabet = [
+    "'",
+    "`",
+    '"',
+    "\\",
+    "#",
+    " ",
+    "$",
+    "{",
+    "}",
+    "=",
+    "a",
+    "Z",
+    "é",
+    "\t",
+    "\n",
+    "\r",
+    ";",
+    "!",
+    "n",
+    "\x7f",
+  ]
+  let seed = 12345
+  const random = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 2 ** 32
+  }
+  const value = () =>
+    Array.from({ length: Math.floor(random() * 8) }, () => alphabet[Math.floor(random() * alphabet.length)]).join("")
+  let sent = 0
+  for (let i = 0; i < 20_000; i++) {
+    const env: AppSpec["env"] = {}
+    for (let k = 0; k < 1 + Math.floor(random() * 3); k++) env[`K${k}`] = { value: value(), buildArg: random() < 0.5 }
+    let body: ReturnType<typeof environmentBody>
+    try {
+      body = environmentBody("a", { build: { kind: "dockerfile", dockerfile: "Dockerfile" }, env })
+    } catch (error) {
+      assert.ok(error instanceof ProviderError)
+      continue
+    }
+    sent += 1
+    const values = (filter: (v: { buildArg: boolean }) => boolean) =>
+      Object.fromEntries(
+        Object.entries(env)
+          .filter(([, v]) => filter(v))
+          .map(([k, v]) => [k, v.value]),
+      )
+    assert.deepEqual(
+      parse(body.env),
+      values(() => true),
+      body.env,
+    )
+    assert.deepEqual(
+      parse(body.buildArgs),
+      values((v) => v.buildArg),
+      body.buildArgs,
+    )
+  }
+  assert.ok(sent > 15_000, `only ${sent} of 20000 envs were accepted`)
 })
 
 test("the domain matches the spike's domain.create call", () => {
@@ -185,9 +269,61 @@ test("recorded container list: running, and healthy only when the status says so
   })
   const ref = { instance: "ctrct1", repoId: 42, pr: 7, app: "web", id: "app-1", name: "pc-ctrct1-42-pr7-web" }
   assert.deepEqual(await adapter.snapshotContainers(ref), [
-    { id: "c-new", running: true, healthy: true },
-    { id: "c-plain", running: true },
+    { id: "c-new", running: true, health: "healthy" },
+    { id: "c-plain", running: true, health: "none" },
   ])
+})
+
+const answering =
+  (status: number, body: unknown): typeof fetch =>
+  async () =>
+    new Response(JSON.stringify(body), { status })
+
+test("a 400 names the fields Dokploy's validation refused", async () => {
+  const client = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    fetch: answering(400, {
+      message: "Input validation failed",
+      code: "BAD_REQUEST",
+      issues: [{ path: ["dockerfile"], message: "Invalid path" }],
+    }),
+  })
+  await assert.rejects(
+    client.post("application.saveBuildType", {}),
+    /Input validation failed: dockerfile: Invalid path/,
+  )
+})
+
+test("a 401 on a call that names a server says the serverId may be the cause", async () => {
+  const client = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    fetch: answering(401, { message: "x" }),
+  })
+  await assert.rejects(client.get("docker.getContainersByAppNameMatch", { appName: "a", serverId: "s" }), /serverId/)
+  await assert.rejects(client.get("project.all"), (error: Error) => !error.message.includes("serverId"))
+})
+
+test("a 400 without issues falls back to zod's field errors", async () => {
+  const client = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    fetch: answering(400, {
+      message: "Input validation failed",
+      data: { zodError: { fieldErrors: { port: ["Too big"] } } },
+    }),
+  })
+  await assert.rejects(client.post("domain.create", {}), /Input validation failed: port: Too big/)
+})
+
+test("a 401 on a POST that names a server says the serverId may be the cause", async () => {
+  const client = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    fetch: answering(401, { message: "x" }),
+  })
+  await assert.rejects(client.post("application.create", { name: "a", serverId: "s" }), /serverId/)
 })
 
 test("an app's own health check command replaces the derived one, and false sends none", () => {

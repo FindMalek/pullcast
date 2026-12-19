@@ -13,22 +13,22 @@ const FOCUS = "outline-offset-[-2px] focus-visible:outline-2 focus-visible:outli
 const FEATURES: { title: string; body: ReactNode; href: string }[] = [
   {
     title: "One preview per app",
-    body: "Each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init writes your workspace apps into the config (M2, on npm in M3); the server never guesses.",
+    body: "From M1, each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init writes your workspace apps into the config (M2, on npm in M3); the server never guesses.",
     href: "/docs/apps",
   },
   {
     title: "Your server, your bill",
-    body: "Dokploy first (M1), Coolify next (M3). At most one preview build in flight per server, queued by Pullcast, not dumped on your provider.",
+    body: "Dokploy first (M1), Coolify planned (M3). At most one preview build in flight per server, queued by Pullcast, not dumped on your provider.",
     href: "/docs/providers",
   },
   {
     title: "Config is data",
-    body: "pullcast.config.ts is typed, but the server never runs it. Hooks are plain HTTP requests to the preview, secrets stay out of the comment.",
+    body: "pullcast.config.ts is typed, but the server never runs it. Hooks (M2) are plain HTTP requests to the preview, secrets stay out of the comment.",
     href: "/docs/security",
   },
   {
     title: "Gone when the PR closes",
-    body: "Queued builds drop, running ones finish, then every app, domain and deployment is deleted and the comment says Torn down.",
+    body: "From M1: queued builds drop, running ones finish, then every app, domain and deployment is deleted and the comment says Torn down.",
     href: "/docs/how-it-works",
   },
 ]
@@ -38,7 +38,11 @@ const CONFIG = `import { definePreview } from "pullcast"
 export default definePreview({
   provider: "the-keep",
   apps: {
-    api: { build: { dockerfile: "apps/api/Dockerfile" }, port: 3001, health: "/health" },
+    api: {
+      build: { dockerfile: "apps/api/Dockerfile" },
+      port: 3001,
+      health: "/health",
+    },
     web: {
       build: { dockerfile: "apps/web/Dockerfile" },
       port: 3000,
@@ -86,8 +90,8 @@ export default function HomePage() {
               A live preview for every pull request.
             </h1>
             <p className="max-w-lg text-balance text-muted-foreground leading-relaxed">
-              {SITE.pitch} One GitHub App, one config file, and every PR gets a URL per app and a comment that keeps
-              itself up to date.
+              {SITE.pitch} Once M1 ships, one GitHub App and one config file give every PR a URL per app and a comment
+              that keeps itself up to date.
             </p>
             <ComingSoon />
             <div className="flex flex-wrap justify-center gap-3 font-mono text-xs">
@@ -166,9 +170,16 @@ export default function HomePage() {
                 </li>
               ))}
             </ol>
-            <pre className="overflow-x-auto border-t bg-muted p-6 font-mono text-[13px] leading-relaxed md:border-t-0 sm:p-8">
-              <code>{CONFIG}</code>
-            </pre>
+            <section
+              // biome-ignore lint/a11y/noNoninteractiveTabindex: keyboard scroll for the code sample
+              tabIndex={0}
+              aria-label="Example pullcast.config.ts"
+              className="overflow-x-auto border-t bg-muted p-6 outline-offset-[-2px] focus-visible:outline-2 focus-visible:outline-ring md:border-t-0 sm:p-8"
+            >
+              <pre className="font-mono text-[13px] leading-relaxed">
+                <code>{CONFIG}</code>
+              </pre>
+            </section>
           </div>
         </Box>
 
@@ -184,7 +195,7 @@ export default function HomePage() {
             Stop sharing screenshots of localhost.
           </h2>
           <p className="relative max-w-md text-muted-foreground text-sm leading-relaxed">
-            Pullcast is in early development and not on npm yet. Follow the{" "}
+            Pullcast is in early development and not released on npm yet (the name is reserved). Follow the{" "}
             <Link
               href="/docs/roadmap"
               className="underline underline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"

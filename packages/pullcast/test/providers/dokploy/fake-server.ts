@@ -101,6 +101,15 @@ export class FakeDokploy {
   loseNextCreate = false
   /** How far Dokploy's clock is ahead of the test's. */
   clockSkewMs = 0
+  /** Docker's status text for the app's container, as `docker ps` prints it. */
+  containerStatus = "Up 5 seconds (healthy)"
+  containerState = "running"
+  /** Makes `application.delete` drop the row but leave the Swarm service running, as a failed `docker service rm` does. */
+  leaveServiceOnDelete = false
+  /** Swarm services whose app row is gone. */
+  readonly strayServices: string[] = []
+  /** Log socket handshakes: the key and serverId each one carried. */
+  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null }> = []
   url = ""
   private readonly server: Server
   private readonly tails = new Map<string, Set<Socket>>()
@@ -172,6 +181,31 @@ export class FakeDokploy {
     return this.domains.find((d) => d.applicationId === applicationId)
   }
 
+  /** An app outside Pullcast's project that serves `host`; returns its removal. */
+  addForeignApp(host: string, name = "website-staging"): () => void {
+    const applicationId = this.id("foreign")
+    this.apps.set(applicationId, {
+      applicationId,
+      name,
+      appName: "website-staging-abcdef",
+      environmentId: "env-prod",
+      settings: {},
+    })
+    const domain: Domain = {
+      domainId: this.id("dom"),
+      host,
+      port: 3000,
+      https: true,
+      certificateType: "letsencrypt",
+      applicationId,
+    }
+    this.domains.push(domain)
+    return () => {
+      this.apps.delete(applicationId)
+      this.domains.splice(this.domains.indexOf(domain), 1)
+    }
+  }
+
   /** Moves the build queue one step, one build at a time. Returns false when nothing is left to do. */
   advance(): boolean {
     const active = this.queue.find((j) => j.state === "active")
@@ -180,8 +214,8 @@ export class FakeDokploy {
       const row = this.rows.find((r) => r.applicationId === active.data.applicationId && r.status === "running")!
       const failed = new TextDecoder().decode(active.code).includes(FAIL_MARKER)
       row.status = failed ? "error" : "done"
-      row.errorMessage = failed ? "Error: build failed" : null
-      this.appendLog(row.logPath, failed ? "error: build failed\n" : "Docker Deployed: done\n")
+      // Dokploy writes the failure to the log; errorMessage stays null unless writing the log itself fails.
+      this.appendLog(row.logPath, failed ? "\x1b[31merror: build failed\x1b[0m\n" : "Docker Deployed: done\n")
       if (!this.apps.has(active.data.applicationId)) this.orphans.push(active.data.applicationId)
       return true
     }
@@ -240,7 +274,18 @@ export class FakeDokploy {
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     )
     const logPath = url.searchParams.get("logPath") ?? ""
-    if (url.pathname !== "/listen-deployment" || req.headers["x-api-key"] !== this.apiKey || !this.logs.has(logPath)) {
+    const apiKey = req.headers["x-api-key"] as string | undefined
+    const serverId = url.searchParams.get("serverId")
+    this.sockets.push({ apiKey, serverId })
+    // Without the app's serverId Dokploy tails a local file that does not exist, so nothing arrives.
+    const row = this.rows.find((r) => r.logPath === logPath)
+    const appServer = row ? (this.apps.get(row.applicationId)?.serverId ?? null) : null
+    if (
+      url.pathname !== "/listen-deployment" ||
+      apiKey !== this.apiKey ||
+      !this.logs.has(logPath) ||
+      serverId !== appServer
+    ) {
       socket.end(frame(8, Buffer.alloc(0)))
       return
     }
@@ -310,6 +355,9 @@ export class FakeDokploy {
       case "application.create": {
         required(body, ["name", "environmentId"])
         const base = String(body.appName ?? body.name)
+        // Dokploy appends `-` and 6 random characters; Docker refuses service names over 63.
+        if (!/^[a-zA-Z0-9._-]+$/.test(base)) throw new Fail(400, "appName: Invalid")
+        if (`${base}-xxxxxx`.length > 63) throw new Fail(500, "service name must be 63 characters or fewer")
         const app: App = {
           applicationId: this.id("app"),
           name: String(body.name),
@@ -348,6 +396,7 @@ export class FakeDokploy {
       case "application.delete": {
         const app = this.app(body.applicationId)
         this.apps.delete(app.applicationId)
+        if (this.leaveServiceOnDelete) this.strayServices.push(app.appName)
         for (let i = this.domains.length - 1; i >= 0; i--)
           if (this.domains[i]!.applicationId === app.applicationId) this.domains.splice(i, 1)
         for (let i = this.queue.length - 1; i >= 0; i--)
@@ -390,7 +439,10 @@ export class FakeDokploy {
       case "deployment.readLogs": {
         const row = this.rows.find((r) => r.deploymentId === query.deploymentId)
         if (!row) throw new Fail(404, "Deployment not found")
-        return this.logs.get(row.logPath) ?? ""
+        const tail = Number(query.tail ?? 100)
+        const lines = (this.logs.get(row.logPath) ?? "").split("\n")
+        const last = lines.at(-1) === "" ? lines.pop() : undefined
+        return [...lines.slice(-tail), ...(last === undefined ? [] : [""])].join("\n")
       }
       case "domain.byApplicationId":
         this.app(query.applicationId)
@@ -417,19 +469,29 @@ export class FakeDokploy {
         return true
       }
       case "docker.getContainersByAppNameMatch": {
-        const app = [...this.apps.values()].find((a) => a.appName === query.appName)
-        const done = this.rows.filter((r) => r.applicationId === app?.applicationId && r.status === "done").length
-        return app && done > 0
-          ? [
-              {
-                containerId: `ctr-${app.appName}-${done}`,
-                name: `${app.appName}.1.task${done}`,
-                state: "running",
-                status: "Up 5 seconds (healthy)",
-              },
-            ]
-          : []
+        // Dokploy matches container names by substring. Without the app's serverId it asks the local Docker, which
+        // has none of a remote app's containers.
+        const wanted = query.appName ?? ""
+        const found: unknown[] = []
+        for (const app of this.apps.values()) {
+          if (!app.appName.includes(wanted) || (app.serverId ?? undefined) !== (query.serverId ?? undefined)) continue
+          const done = this.rows.filter((r) => r.applicationId === app.applicationId && r.status === "done").length
+          if (done > 0)
+            found.push({
+              containerId: `ctr-${app.appName}-${done}`,
+              name: `${app.appName}.1.task${done}`,
+              state: this.containerState,
+              status: this.containerStatus,
+            })
+        }
+        for (const stray of this.strayServices)
+          if (stray.includes(wanted))
+            found.push({ containerId: `ctr-${stray}`, name: `${stray}.1.stray`, state: "running", status: "Up 1 hour" })
+        return found
       }
+      case "settings.cleanUnusedImages":
+      case "settings.cleanDockerBuilder":
+        return true
       default:
         throw new Fail(404, `No procedure ${procedure}`)
     }

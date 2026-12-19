@@ -51,6 +51,10 @@ export interface SourceRef {
   archive: Uint8Array
 }
 
+/**
+ * Single-use: once `status` reports a terminal state the ref is dead. Never resubmit its sha or keep polling it, since a
+ * stale ref read after later builds of the same app may describe one of those builds instead.
+ */
 export interface DeployRef {
   app: AppRef
   sha: string
@@ -71,6 +75,7 @@ export interface DeployStatus {
   sha?: string
   /** At least this many builds are ahead in the provider's queue, when it exposes one (it may hide some). */
   ahead?: number
+  /** May quote the build log, so it is masked like the log before it is shown anywhere. */
   error?: string
 }
 
@@ -92,31 +97,35 @@ export interface ProviderCapabilities {
   compose: boolean
 }
 
+/** Every call takes the caller's job signal, so a timed-out job stops touching the provider. */
 export interface ProviderAdapter {
   readonly name: string
   readonly capabilities: ProviderCapabilities
-  ensureApp(spec: AppSpec): Promise<AppRef>
-  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef>
-  status(ref: DeployRef): Promise<DeployStatus>
+  ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef>
+  /** May throw `BusyError` while the app already has a build queued or running. */
+  deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef>
+  status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus>
   /** Present when either cancel capability is; throws for a state the capabilities exclude. */
-  cancel?(ref: DeployRef): Promise<void>
+  cancel?(ref: DeployRef, signal?: AbortSignal): Promise<void>
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
-  list(owner: InstanceTag): Promise<AppRef[]>
+  list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]>
   /** Waits until no build of the app is running, deletes it, verifies it is gone. A gone app is not an error. */
-  teardown(ref: AppRef): Promise<void>
+  teardown(ref: AppRef, signal?: AbortSignal): Promise<void>
   /**
    * The app's containers. The orchestrator snapshots them before deploy; the new build is serving once a container
-   * not in the snapshot is running and not unhealthy, and only then does the HTTP probe count.
+   * not in the snapshot is running with health `healthy` or `none`, and only then does the HTTP probe count.
    */
-  snapshotContainers?(ref: AppRef): Promise<ContainerInfo[]>
+  snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]>
 }
 
 export interface ContainerInfo {
   id: string
   running: boolean
-  /** From the container's health check; undefined when it has none. */
-  healthy?: boolean
+  /** From the container's health check; `none` when it has none. `starting` is not serving yet. */
+  health: "healthy" | "unhealthy" | "starting" | "none"
 }
+
+export { ArchiveRejectedError, BusyError } from "./errors.ts"
 
 export const MAX_APP_NAME_LENGTH = 63
 
