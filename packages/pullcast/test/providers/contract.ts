@@ -83,7 +83,8 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
 
   test(`${name}: cancel is offered exactly when the capability says so`, async () => {
     const h = await make()
-    assert.equal(typeof h.adapter.cancel === "function", h.adapter.capabilities.cancel)
+    const { cancelQueued, cancelRunning } = h.adapter.capabilities
+    assert.equal(typeof h.adapter.cancel === "function", cancelQueued || cancelRunning)
   })
 
   contract("ensureApp is idempotent by name and applies spec updates", async (h, track) => {

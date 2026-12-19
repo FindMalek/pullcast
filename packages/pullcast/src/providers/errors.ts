@@ -29,6 +29,9 @@ export class ArchiveTooLargeError extends ProviderError {
   }
 }
 
+/** The provider cannot take the build yet (busy queue, build of the app in progress); nothing was submitted. */
+export class BusyError extends ProviderError {}
+
 /** Another app on the provider already serves the host; Traefik would split traffic between them. */
 export class HostConflictError extends ProviderError {
   readonly host: string

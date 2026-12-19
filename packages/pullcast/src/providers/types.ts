@@ -9,7 +9,11 @@ export interface AppKey {
   app: string
 }
 
-export type BuildSpec = { kind: "dockerfile"; dockerfile: string; context?: string } | { kind: "static"; dir: string }
+export type BuildSpec =
+  | { kind: "dockerfile"; dockerfile: string; context?: string }
+  | { kind: "static"; dir: string }
+  /** `package` scopes a pnpm workspace build and start to one package and its dependencies. */
+  | { kind: "railpack"; package?: string }
 
 export interface EnvVar {
   value: string
@@ -27,6 +31,11 @@ export interface AppSpec extends InstanceTag, AppKey {
   health?: string
   /** Basic auth in front of the preview host; the probe sends the same credentials. */
   protect?: { username: string; password: string }
+  /**
+   * Where a provider that builds from git (Coolify) clones from: `owner/name` and a branch that exists in it, such as
+   * the PR's base branch. The commit is fetched by SHA, so a fork's head works too. Archive-upload providers ignore it.
+   */
+  git?: { repository: string; branch: string }
 }
 
 export interface AppRef extends InstanceTag, AppKey {
@@ -48,6 +57,8 @@ export interface DeployRef {
   /** Provider deployment id once known; providers that return none on submit fill it in from `status`. */
   id?: string
   submittedAt: number
+  /** Provider-defined state needed to find this deploy again (e.g. ids that existed before it); persist it with the ref. */
+  cursor?: string
 }
 
 export type DeployState = "pending" | "queued" | "building" | "ready" | "failed" | "canceled" | "lost"
@@ -58,6 +69,8 @@ export interface DeployStatus {
   id?: string
   /** The commit the provider built, when it can tell; differs from the submitted sha if a later upload overwrote a queued job. */
   sha?: string
+  /** At least this many builds are ahead in the provider's queue, when it exposes one (it may hide some). */
+  ahead?: number
   error?: string
 }
 
@@ -71,24 +84,40 @@ export function canTeardown(state: DeployState): boolean {
 
 export interface ProviderCapabilities {
   pinCommit: boolean
-  cancel: boolean
+  /** A build still waiting in the provider's queue can be dropped. */
+  cancelQueued: boolean
+  /** A build that already started can be stopped. */
+  cancelRunning: boolean
   logStream: "stream" | "poll"
   compose: boolean
 }
 
+/** Every call takes the caller's job signal, so a timed-out job stops touching the provider. */
 export interface ProviderAdapter {
   readonly name: string
   readonly capabilities: ProviderCapabilities
-  ensureApp(spec: AppSpec): Promise<AppRef>
-  deploy(ref: AppRef, source: SourceRef): Promise<DeployRef>
-  status(ref: DeployRef): Promise<DeployStatus>
-  cancel?(ref: DeployRef): Promise<void>
+  ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef>
+  /** Throws `BusyError` when the provider cannot take the build yet and nothing was submitted. */
+  deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef>
+  status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus>
+  /** Present when either cancel capability is; throws for a state the capabilities exclude. */
+  cancel?(ref: DeployRef, signal?: AbortSignal): Promise<void>
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
-  list(owner: InstanceTag): Promise<AppRef[]>
+  list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]>
   /** Waits until no build of the app is running, deletes it, verifies it is gone. A gone app is not an error. */
-  teardown(ref: AppRef): Promise<void>
-  /** Ids of the app's running containers; the orchestrator snapshots them before deploy and probes only once they change. */
-  snapshotContainers?(ref: AppRef): Promise<string[]>
+  teardown(ref: AppRef, signal?: AbortSignal): Promise<void>
+  /**
+   * The app's containers. The orchestrator snapshots them before deploy; the new build is serving once a container
+   * not in the snapshot is running and not unhealthy, and only then does the HTTP probe count.
+   */
+  snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]>
+}
+
+export interface ContainerInfo {
+  id: string
+  running: boolean
+  /** From the container's health check; `none` when it has none. `starting` is not serving yet. */
+  health?: "healthy" | "unhealthy" | "starting" | "none"
 }
 
 export const MAX_APP_NAME_LENGTH = 63
