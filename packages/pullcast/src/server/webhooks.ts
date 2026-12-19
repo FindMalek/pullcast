@@ -30,3 +30,35 @@ export function classifyEvent(event: string, payload: Payload): EventDecision {
   if (event === "installation" || event.startsWith("installation_")) return "enqueue"
   return "ignore"
 }
+
+export interface EventRepo {
+  owner: string
+  name: string
+}
+
+const splitFullName = (value: unknown): EventRepo | undefined => {
+  if (typeof value !== "string") return undefined
+  const [owner, name, ...rest] = value.split("/")
+  return owner && name && rest.length === 0 ? { owner, name } : undefined
+}
+
+/**
+ * The repos an event would make Pullcast act on: a PR's or comment's repo, or the repos an installation adds.
+ * Undefined for events that only remove access, which always go through so cleanup still runs.
+ */
+export function eventRepos(event: string, payload: Payload): EventRepo[] | undefined {
+  if (event === "pull_request" || event === "issue_comment") {
+    const repo = asObject(payload.repository)
+    const owner = asObject(repo?.owner)?.login
+    return typeof owner === "string" && typeof repo?.name === "string" ? [{ owner, name: repo.name }] : []
+  }
+  const list =
+    event === "installation" && payload.action === "created"
+      ? payload.repositories
+      : event === "installation_repositories" && payload.action === "added"
+        ? payload.repositories_added
+        : undefined
+  if (list === undefined) return undefined
+  if (!Array.isArray(list)) return []
+  return list.flatMap((r) => splitFullName(asObject(r)?.full_name) ?? [])
+}
