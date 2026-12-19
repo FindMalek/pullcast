@@ -1,0 +1,57 @@
+---
+title: Apps
+description: Build, port, health check, memory and dependencies for each app.
+---
+
+Each key in `apps` is one preview: one provider app, one URL, one check run and one deployment per PR.
+
+```ts
+apps: {
+  api: {
+    build: { dockerfile: "apps/api/Dockerfile" },
+    port: 3001,
+    health: "/health",
+    memory: "512m",
+  },
+  web: {
+    build: { dockerfile: "apps/web/Dockerfile" },
+    port: 3000,
+    health: "/",
+    dependsOn: ["api"],
+  },
+}
+```
+
+The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it short and lowercase.
+
+## Options
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `build.dockerfile` | `string` | required | Path to the Dockerfile. The build context is always the repo root. |
+| `port` | `number` | required | The port the container listens on. |
+| `health` | `string` | none | Path probed after deploy. Strongly recommended, see below. |
+| `memory` | `string` | `"512m"` | Memory limit for the preview container. |
+| `dependsOn` | `string[]` | `[]` | Apps that must be `Ready` before this one deploys. |
+| `env` | `Record<string, Value>` | `{}` | Runtime env and build args. See [Env and secrets](/docs/env-and-secrets). |
+| `hooks` | `Hooks` | none | HTTP requests after deploy and before teardown (M2). See [Hooks](/docs/hooks). |
+| `fields` | `Field[]` | `[]` | Extra rows in the comment. See [Fields](/docs/fields). |
+| `plugins` | `Plugin[]` | `[]` | See [Plugins](/docs/plugins). |
+| `protect` | `boolean` | `false` | Put the preview behind basic auth; credentials show on the log page (M2). |
+
+## Builds
+
+The build context is the repo root, so a monorepo Dockerfile can copy the lockfile and shared packages. Dockerfile builds are supported in M1. Static builds come with the Dokploy adapter too; railpack and nixpacks builds only after the Dokploy spike shows how to map a monorepo build command.
+
+<Callout title="Tip">
+  Make your Dockerfile build from the repo root with `docker build -f apps/web/Dockerfile .` locally first. If that
+  works, Pullcast's build will too.
+</Callout>
+
+## Health checks
+
+An app is `Ready` only when the provider finished and `GET <health>` on the new container answers 2xx (or an unfollowed 3xx) within 120 seconds. Without a `health` path Pullcast can't tell your app's 404 from the proxy's "no route" 404, so APIs should always name one.
+
+## dependsOn
+
+Apps deploy in dependency order. A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. Use `{{apps.api.url}}` in `env` to point one app at another's preview.

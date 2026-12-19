@@ -1,0 +1,77 @@
+---
+title: Configuration
+description: pullcast.config.ts, definePreview, and how the server reads it without running it.
+---
+
+Every repo that wants previews has a `pullcast.config.ts` at its root. A repo without one gets nothing.
+
+```ts title="pullcast.config.ts"
+import { definePreview } from "pullcast"
+import { qr } from "pullcast/plugins"
+
+export default definePreview({
+  provider: "the-keep",
+  skip: { drafts: true, bots: true, paths: ["docs/**", "*.md"] },
+  apps: {
+    api: {
+      build: { dockerfile: "apps/api/Dockerfile" },
+      port: 3001,
+      health: "/health",
+      memory: "512m",
+      env: { DATABASE_URL: { secret: "PREVIEW_DATABASE_URL" } },
+    },
+    web: {
+      build: { dockerfile: "apps/web/Dockerfile" },
+      port: 3000,
+      dependsOn: ["api"],
+      env: { NEXT_PUBLIC_API_URL: "{{apps.api.url}}" },
+      plugins: [qr()],
+    },
+  },
+})
+```
+
+## The config is data
+
+The server never executes this file. It strips the types and evaluates the default export as data: objects, arrays, strings, numbers, template literals and calls to known plugin factories such as `qr()`. Anything else (imports of your own modules, `process.env`, spreads, computed keys, getters) fails validation with a message pointing at the line.
+
+Functions are valid TypeScript, for example a function [field](/docs/fields), but the server keeps them as opaque values and never calls them. They run only in the optional GitHub Action on your own runner (M3).
+
+## Which version is read
+
+- Same-repo PRs read the config from the PR head, so a PR that adds or changes the config previews itself.
+- Fork PRs read it from the base branch, so a fork can't change what runs with your secrets. See [Security](/docs/security#fork-pull-requests).
+
+## Top-level options
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `provider` | `string` | required | Name of a provider connection on your server that allows this repo. |
+| `apps` | `Record<string, App>` | required | The apps to preview. See [Apps](/docs/apps). |
+| `skip.drafts` | `boolean` | `true` | Skip draft PRs until they are marked ready. |
+| `skip.bots` | `boolean` | `true` | Skip PRs opened by bots (Dependabot, Renovate). |
+| `skip.paths` | `string[]` | `[]` | Skip when every changed file matches one of these globs. |
+
+<Callout title="Coming in M2">
+  The `skip` policy ships in M2 ([#15](https://github.com/FindMalek/pullcast/issues/15)). Until then every non-fork PR
+  of a configured repo deploys.
+</Callout>
+
+## Templates
+
+String values can use `{{...}}` templates, filled in per PR:
+
+| Template | Value |
+| --- | --- |
+| `{{url}}` | This app's preview URL, `https://web-shop-pr42.preview.example.com` |
+| `{{pr}}` | The PR number |
+| `{{sha}}` / `{{shortSha}}` | The commit being deployed, full or 7 characters |
+| `{{branch}}` | The head branch name |
+| `{{apps.<name>.url}}` | Another app's preview URL for the same PR |
+| `{{hooks.<hook>.<key>}}` | A key from a hook's JSON response (M2) |
+
+Unknown keys fail validation, so a typo is caught when the config is read, not at deploy time.
+
+## No implicit discovery
+
+The server never guesses which folders are apps. `pullcast init` (M2) finds them in your workspace and writes them out explicitly, so what deploys is exactly what the file says.
