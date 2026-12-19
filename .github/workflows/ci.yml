@@ -108,9 +108,9 @@ jobs:
         run: .github/scripts/server-image-smoke.sh pullcast-server
       - name: Compose up with the hardened settings
         run: |
-          docker tag pullcast-server ghcr.io/findmalek/pullcast:latest
+          docker tag pullcast-server ghcr.io/findmalek/pullcast:edge
           export PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" PULLCAST_PUBLIC_URL=http://127.0.0.1:3000
-          docker compose -f apps/server/compose.yaml up -d --wait --wait-timeout 60
+          docker compose -f apps/server/compose.yaml up -d --pull never --wait --wait-timeout 60
           curl -fsS http://127.0.0.1:3000/healthz
           docker compose -f apps/server/compose.yaml stop
           test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose -f apps/server/compose.yaml ps -aq)")" = 0
