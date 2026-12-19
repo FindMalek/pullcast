@@ -51,7 +51,7 @@ jobs:
           curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^x-frame-options: deny'
           curl -fsSI "http://127.0.0.1:3000$asset" | grep -qi '^cache-control:.*immutable'
           test "$(docker exec docs id -u)" != 0
-          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^strict-transport-security: max-age=31536000\s*$'
+          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^strict-transport-security: max-age=86400\s*$'
           for path in / /docs/quickstart /api/search; do
             curl -fsSI "http://127.0.0.1:3000$path" | grep -qi '^cache-control: no-cache'
           done

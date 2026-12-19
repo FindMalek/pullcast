@@ -3,18 +3,14 @@ title: Introduction
 description: Vercel-style pull request previews on your own Dokploy server. Coolify is planned for M3.
 ---
 
-<Callout type="warn" title="Pre-release">
-  Pullcast is in early development and is not released on npm yet (the name is reserved). These pages describe the design in
-  [SPEC.md](https://github.com/FindMalek/pullcast/blob/main/SPEC.md). Anything not built yet is marked with the
-  milestone it ships in (M1, M2, M3). See the [roadmap](/docs/roadmap).
-</Callout>
+Pullcast is in early development and not released on npm yet (the name is reserved). The full design is in [SPEC.md](https://github.com/FindMalek/pullcast/blob/main/SPEC.md).
 
-Pullcast gives every pull request a live preview on a server you already run. You install one GitHub App, add a `pullcast.config.ts`, and every PR gets:
+Once M1 ships, Pullcast gives every pull request a live preview on a server you already run. You install one GitHub App, add a `pullcast.config.ts`, and every PR gets:
 
-- a live URL per app in your workspace
-- one sticky comment, edited in place, with a status row per app, log links (live log page in M2) and custom fields (M2)
-- a check run (`pullcast / web`) and a GitHub deployment per app
-- a clean teardown when the PR closes: apps, domains and deployments deleted, comment marked `Torn down`
+- a live URL per app in your config (M1)
+- one sticky comment (M1), edited in place, with a status row per app, log links (live log page in M2) and custom fields (M2)
+- a check run (`pullcast / web`) and a GitHub deployment per app (M1)
+- a clean teardown when the PR closes: apps, domains and deployments deleted, comment marked `Torn down` (M1)
 
 ## Who it is for
 
@@ -22,7 +18,7 @@ Teams and solo developers who host on [Dokploy](https://dokploy.com) (or, from M
 
 ## How it fits together
 
-Pullcast is one container you run next to your provider. It registers its own GitHub App, listens for pull request webhooks, uploads the exact commit to your provider and keeps the comment up to date. It never runs code from your repo: the config file is read as data.
+Pullcast is one container you run next to your provider. From M1 it registers its own GitHub App, listens for pull request webhooks, uploads the exact commit to your provider and keeps the comment up to date. It never runs code from your repo: the config file is read as data (the evaluator is already on main).
 
 <Cards>
   <Card title="Quickstart" href="/docs/quickstart" description="From nothing to a first preview." />
