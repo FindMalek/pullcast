@@ -4,7 +4,7 @@ import { transaction } from "./db.ts"
 import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
 import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
-import { asObject, classifyEvent, verifySignature } from "./webhooks.ts"
+import { asObject, classifyEvent, eventRepos, verifySignature } from "./webhooks.ts"
 
 export const WEBHOOK_PATH = "/webhooks/github"
 const PRIVATE_PATH = /^\/(setup|admin|auth)(\/|$)/
@@ -22,6 +22,8 @@ export interface AppOptions {
   onEnqueue?: () => void
   /** The server's own origin for the cross-site check; defaults to the request's. */
   publicOrigin?: (request: Request) => string
+  /** The repo allowlist; events for repos outside it are dropped before they become jobs. */
+  isRepoAllowed?: (owner: string, name: string) => boolean
   /** Extra routes (setup, admin), mounted behind the cross-site check and before the 404 handler. */
   routes?: (app: Hono) => void
 }
@@ -93,7 +95,18 @@ export function createApp(options: AppOptions): Hono {
     } catch {}
     if (!payload) return c.json({ error: "invalid json" }, 400)
 
-    const decision = classifyEvent(event, payload)
+    let decision: ReturnType<typeof classifyEvent> | "not_allowed" = classifyEvent(event, payload)
+    const repos = decision === "enqueue" && options.isRepoAllowed ? eventRepos(event, payload) : undefined
+    if (repos) {
+      const refused = repos.filter((r) => !options.isRepoAllowed!(r.owner, r.name))
+      if (refused.length > 0) {
+        log.warn("repos outside the allowlist ignored", {
+          event,
+          repos: refused.slice(0, 20).map((r) => `${r.owner}/${r.name}`.slice(0, 200)),
+        })
+      }
+      if (refused.length === repos.length) decision = "not_allowed"
+    }
     const action = typeof payload.action === "string" ? payload.action.slice(0, 64) : null
 
     const outcome = transaction(db, () => {

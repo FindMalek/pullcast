@@ -46,7 +46,7 @@ The first boot prints a one-time setup token to the container log (`docker logs 
 
 ## Add a provider connection
 
-In the admin page, add a connection: a name (say `the-keep`), the Dokploy URL, an API key, an optional `serverId`, the wildcard domain, and which installations or repos may use it.
+In the admin page, set the Dokploy URL and API key, then the wildcard preview domain and an optional `serverId`. List the accounts or repos allowed to build previews: the list starts empty, which allows nothing. Add any repo secrets your config references with `{ secret }`.
 
 </Step>
 <Step>

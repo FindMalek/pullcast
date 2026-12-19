@@ -8,7 +8,14 @@ import { createLogger } from "../../src/server/log.ts"
 
 const SECRET = "webhook-secret"
 
-function setup(options: { maxBodyBytes?: number; secret?: string; maxAttempts?: number } = {}) {
+function setup(
+  options: {
+    maxBodyBytes?: number
+    secret?: string
+    maxAttempts?: number
+    isRepoAllowed?: (owner: string, name: string) => boolean
+  } = {},
+) {
   const db = openDatabase(":memory:")
   const jobs = createJobStore(db, { maxAttempts: options.maxAttempts })
   const lines: string[] = []
@@ -19,6 +26,7 @@ function setup(options: { maxBodyBytes?: number; secret?: string; maxAttempts?: 
     log: createLogger((line) => lines.push(line)),
     webhookSecret: () => secret,
     maxBodyBytes: options.maxBodyBytes,
+    ...(options.isRepoAllowed ? { isRepoAllowed: options.isRepoAllowed } : {}),
   })
   const jobCount = () => (db.prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }).n
   return { app, db, jobs, lines, jobCount }
@@ -193,4 +201,44 @@ test("healthz answers and no route sends CORS headers", async () => {
   for (const r of [res, preflight]) {
     assert.equal([...r.headers.keys()].filter((k) => k.startsWith("access-control-")).length, 0)
   }
+})
+
+test("events for repos outside the allowlist never become jobs", async () => {
+  const allowed = (owner: string, name: string) => `${owner}/${name}` === "acme/shop"
+  const { app, jobCount, lines } = setup({ isRepoAllowed: allowed })
+  const pr = (owner: string, delivery: string) =>
+    deliver(
+      app,
+      "pull_request",
+      { ...opened, repository: { id: 1, name: "shop", owner: { login: owner } } },
+      { "x-github-delivery": delivery },
+    )
+  assert.equal((await pr("evil", "d-1")).status, 204)
+  assert.equal((await deliver(app, "pull_request", opened, { "x-github-delivery": "d-2" })).status, 204, "no repo")
+  assert.equal(jobCount(), 0)
+  assert.ok(lines.some((l) => l.includes("outside the allowlist") && l.includes("evil/shop")))
+  assert.equal((await pr("acme", "d-3")).status, 202)
+  assert.equal(jobCount(), 1)
+})
+
+test("an installation adding only repos outside the allowlist is ignored; removals always go through", async () => {
+  const allowed = (owner: string, name: string) => `${owner}/${name}` === "acme/shop"
+  const { app, jobCount, lines } = setup({ isRepoAllowed: allowed })
+  const added = (names: string[], delivery: string) =>
+    deliver(
+      app,
+      "installation_repositories",
+      { action: "added", repositories_added: names.map((full_name) => ({ full_name })) },
+      { "x-github-delivery": delivery },
+    )
+  assert.equal((await added(["evil/one", "evil/two"], "i-1")).status, 204)
+  assert.equal(jobCount(), 0)
+  assert.ok(lines.some((l) => l.includes("evil/one") && l.includes("evil/two")))
+  const created = { action: "created", repositories: [{ full_name: "evil/one" }] }
+  assert.equal((await deliver(app, "installation", created, { "x-github-delivery": "i-2" })).status, 204)
+  assert.equal(jobCount(), 0)
+
+  assert.equal((await added(["evil/one", "acme/shop"], "i-3")).status, 202, "an allowed repo among them")
+  assert.equal((await deliver(app, "installation", { action: "deleted" }, { "x-github-delivery": "i-4" })).status, 202)
+  assert.equal(jobCount(), 2)
 })

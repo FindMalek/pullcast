@@ -11,6 +11,7 @@ import { createJobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
+import { isRepoAllowed, readSettings } from "./settings.ts"
 import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
@@ -20,6 +21,7 @@ export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
+export { type Allowlist, isRepoAllowed, readSettings, repoScope, repoSecret, type Settings } from "./settings.ts"
 
 export interface ServeOptions {
   dataDir: string
@@ -99,6 +101,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       log,
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
+      isRepoAllowed: (owner, name) => isRepoAllowed(readSettings(secrets).allow, owner, name),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {

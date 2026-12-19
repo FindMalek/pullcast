@@ -26,7 +26,9 @@ Fork PRs (M1) are `Skipped` and use the base branch's config. A user with write 
 
 ## Connection allowlist
 
-A provider connection (M1) lists which installations and repos may use it. Installing the App on a repo doesn't give that repo your server.
+The admin page lists the accounts (`owner`) and repos (`owner/repo`) that may build previews. Installing the App on a repo doesn't give that repo your server: webhooks for any other repo are dropped before they become jobs, and so is an installation that only adds repos outside the list. The list starts empty, which allows nothing. Removals always go through, so cleanup still runs.
+
+Repo secrets are set per repo on the admin page, encrypted at rest, and never shown again: the page only says which names are set.
 
 ## Hooks
 
