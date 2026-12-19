@@ -1,5 +1,6 @@
+import { isRefusedHeader } from "../net/headers.ts"
+import { type ConfigValue, FunctionMarker, PluginCall } from "./markers.ts"
 import { checkTemplate, type TemplateRules, type TemplateScope } from "./template.ts"
-import { type ConfigValue, FunctionMarker, PluginCall } from "./walk.ts"
 
 /**
  * Validates what `evaluateConfig` read from `pullcast.config.ts` into a `PreviewConfig`. Every problem is reported
@@ -35,6 +36,8 @@ export interface PluginConfig {
 }
 
 export interface AppConfig {
+  /** The app's key in `apps`. */
+  name: string
   build: BuildConfig
   port: number
   /** Path probed before Ready; `false` means Ready as soon as the provider is done. */
@@ -64,13 +67,25 @@ export interface SchemaIssue {
 export class ConfigSchemaError extends Error {
   readonly issues: SchemaIssue[]
 
+  /** Paths and messages can echo attacker-chosen keys, so each is clipped and the message stays under ~4 KB. */
   constructor(issues: SchemaIssue[]) {
-    const shown = issues.slice(0, 10).map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
-    super(
-      `invalid pullcast config:\n${shown.join("\n")}${issues.length > 10 ? `\n...and ${issues.length - 10} more` : ""}`,
-    )
-    this.issues = issues
+    const clipped = issues.map((i) => ({ path: clip(i.path), message: clip(i.message) }))
+    const lines: string[] = []
+    let size = 0
+    for (const i of clipped.slice(0, 10)) {
+      const line = i.path ? `${i.path}: ${i.message}` : i.message
+      if (size + line.length > 3500) break
+      lines.push(line)
+      size += line.length + 1
+    }
+    const more = clipped.length - lines.length
+    super(`invalid pullcast config:\n${lines.join("\n")}${more > 0 ? `\n...and ${more} more` : ""}`)
+    this.issues = clipped
   }
+}
+
+function clip(text: string): string {
+  return text.length > 500 ? `${text.slice(0, 500)}...` : text
 }
 
 export const SCHEMA_LIMITS = {
@@ -82,7 +97,7 @@ export const SCHEMA_LIMITS = {
   skipPaths: 100,
   text: 4096,
   label: 60,
-  fieldValue: 500,
+  fieldValue: 200,
 }
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$/
@@ -90,11 +105,14 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._@+/-]{1,256}$/
-const HEALTH_PATH = /^\/[A-Za-z0-9._~/-]{0,255}$/
+/** Same-authority paths: one leading `/`, never `//` or `/\\`, which `new URL(path, base)` reads as another host. */
+const HEALTH_PATH = /^\/(?![/\\])[A-Za-z0-9._~/-]{0,255}$/
 const PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const MEMORY = /^(\d{1,6})([mg])$/i
-const REQUEST = /^(GET|POST|PUT|PATCH|DELETE) (\/\S{0,1023})$/
-const KNOWN_PLUGINS = new Set(["qr", "screenshot", "lighthouse", "bundleSize"])
+const REQUEST =
+  /^(GET|POST|PUT|PATCH|DELETE) (\/(?![/\\])[A-Za-z0-9._~%{}/-]{0,1023}(?:\?[A-Za-z0-9._~%{}/=&+,-]{0,1023})?)$/
+const KNOWN_PLUGINS = new Set(["qr", "screenshot"])
+const PLANNED_PLUGINS = new Set(["lighthouse", "bundleSize"])
 
 type Obj = { [key: string]: ConfigValue }
 
@@ -142,9 +160,9 @@ class Checker {
     return isObject(v) ? v : this.fail(path, `must be an object, got ${describe(v)}`)
   }
 
-  string(v: ConfigValue | undefined, path: string, max = SCHEMA_LIMITS.text): string | undefined {
+  string(v: ConfigValue | undefined, path: string, max = SCHEMA_LIMITS.text, allowEmpty = false): string | undefined {
     if (typeof v !== "string") return this.fail(path, `must be a string, got ${describe(v)}`)
-    if (v.length === 0) return this.fail(path, "must not be empty")
+    if (v.length === 0 && !allowEmpty) return this.fail(path, "must not be empty")
     if (v.length > max) return this.fail(path, `must be at most ${max} characters`)
     if (/[\0\r\n]/.test(v)) return this.fail(path, "must be one line")
     return v
@@ -178,11 +196,24 @@ class Checker {
     return v
   }
 
-  template(v: ConfigValue | undefined, path: string, rules: TemplateRules, max = SCHEMA_LIMITS.text) {
-    const s = this.string(v, path, max)
+  template(
+    v: ConfigValue | undefined,
+    path: string,
+    rules: TemplateRules,
+    max = SCHEMA_LIMITS.text,
+    allowEmpty = false,
+  ) {
+    const s = this.string(v, path, max, allowEmpty)
     if (s === undefined) return undefined
     const problem = checkTemplate(s, rules)
     return problem ? this.fail(path, problem) : s
+  }
+
+  /** A string run as-is by the provider, where `{{...}}` would stay literal and `${{...}}` is Dokploy's syntax. */
+  command(v: ConfigValue | undefined, path: string): string | undefined {
+    const s = this.string(v, path, 1024)
+    if (s === undefined) return undefined
+    return s.includes("{{") ? this.fail(path, "takes no {{...}} templates") : s
   }
 }
 
@@ -214,7 +245,7 @@ export function validateConfig(value: ConfigValue): PreviewConfig {
       c.fail(path, "app names are lowercase letters, digits and dashes, at most 24 characters")
       continue
     }
-    const app = appConfig(c, appsObj![name], path, known)
+    const app = appConfig(c, appsObj![name], name, known)
     if (app) apps[name] = app
   }
   checkCycles(c, apps)
@@ -223,7 +254,8 @@ export function validateConfig(value: ConfigValue): PreviewConfig {
   return { provider, skip, apps }
 }
 
-function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: ReadonlySet<string>) {
+function appConfig(c: Checker, v: ConfigValue | undefined, name: string, apps: ReadonlySet<string>) {
+  const path = at("apps", name)
   const o = c.object(v, path, [
     "build",
     "port",
@@ -255,7 +287,7 @@ function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: R
   if (o.healthCheck === false) healthCheck = false
   else if (o.healthCheck !== undefined) {
     const hc = c.object(o.healthCheck, at(path, "healthCheck"), ["command"])
-    if (hc) healthCheck = c.string(hc.command, at(path, "healthCheck.command"), 1024)
+    if (hc) healthCheck = c.command(hc.command, at(path, "healthCheck.command"))
   }
 
   let memoryMb = 512
@@ -268,22 +300,22 @@ function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: R
     }
   }
 
-  const self = path.slice("apps.".length)
   const dependsOn: string[] = []
   c.array(o.dependsOn, at(path, "dependsOn"), SCHEMA_LIMITS.apps).forEach((d, i) => {
     const p = at(at(path, "dependsOn"), i)
     const dep = c.string(d, p, 64)
     if (dep === undefined) return
-    if (dep === self) c.fail(p, "an app cannot depend on itself")
+    if (dep === name) c.fail(p, "an app cannot depend on itself")
     else if (!apps.has(dep)) c.fail(p, `${JSON.stringify(dep)} is not an app in this config`)
     else if (dependsOn.includes(dep)) c.fail(p, `${JSON.stringify(dep)} is listed twice`)
     else dependsOn.push(dep)
   })
 
-  const hooks = hooksConfig(c, o.hooks, at(path, "hooks"), apps)
+  const deps = new Set(dependsOn)
+  const hooks = hooksConfig(c, o.hooks, at(path, "hooks"), deps)
   const rules = (scope: TemplateScope): TemplateRules => ({
     scope,
-    apps,
+    apps: deps,
     hooks: new Set(hooks.afterDeploy ? ["afterDeploy"] : []),
   })
 
@@ -300,8 +332,12 @@ function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: R
       }
       const value = envObj[key]
       if (typeof value === "string") {
-        const t = c.template(value, p, rules("env"))
+        const t = c.template(value, p, rules("env"), SCHEMA_LIMITS.text, true)
         if (t !== undefined) env[key] = { kind: "plain", template: t }
+        continue
+      }
+      if (!isObject(value)) {
+        c.fail(p, `must be a string or { secret }, got ${describe(value)}`)
         continue
       }
       const ref = c.object(value, p, ["secret", "buildArg"])
@@ -333,6 +369,10 @@ function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: R
       c.fail(p, `must be a plugin call such as qr(), got ${describe(pl)}`)
       return
     }
+    if (PLANNED_PLUGINS.has(pl.name)) {
+      c.fail(p, `${pl.name}() is planned, not available yet`)
+      return
+    }
     if (!KNOWN_PLUGINS.has(pl.name)) {
       c.fail(p, `${pl.name}() is not a known plugin`)
       return
@@ -350,7 +390,7 @@ function appConfig(c: Checker, v: ConfigValue | undefined, path: string, apps: R
 
   const protect = c.boolean(o.protect, at(path, "protect"), false)
   if (!build || port === undefined) return undefined
-  return { build, port, health, healthCheck, memoryMb, dependsOn, env, hooks, fields, plugins, protect }
+  return { name, build, port, health, healthCheck, memoryMb, dependsOn, env, hooks, fields, plugins, protect }
 }
 
 function buildConfig(c: Checker, v: ConfigValue | undefined, path: string): BuildConfig | undefined {
@@ -383,7 +423,7 @@ function buildConfig(c: Checker, v: ConfigValue | undefined, path: string): Buil
   }
   for (const key of ["buildCmd", "startCmd"] as const) {
     if (r[key] === undefined) continue
-    const cmd = c.string(r[key], at(path, `railpack.${key}`), 1024)
+    const cmd = c.command(r[key], at(path, `railpack.${key}`))
     if (cmd === undefined) return undefined
     out[key] = cmd
   }
@@ -407,15 +447,19 @@ function hooksConfig(c: Checker, v: ConfigValue | undefined, path: string, apps:
       const problem = checkTemplate(parsed[2]!, rules)
       if (problem) c.fail(at(p, "request"), problem)
     }
-    const headers: Record<string, HeaderValue> = {}
+    const headers: Record<string, HeaderValue> = Object.create(null)
     const ho = h.headers === undefined ? {} : c.record(h.headers, at(p, "headers"))
     if (ho) {
       const keys = Object.keys(ho)
       if (keys.length > SCHEMA_LIMITS.headers) c.fail(at(p, "headers"), `must have at most ${SCHEMA_LIMITS.headers}`)
       for (const key of keys.slice(0, SCHEMA_LIMITS.headers)) {
         const hp = at(at(p, "headers"), key)
-        if (!HEADER_NAME.test(key) || /^(host|content-length|transfer-encoding|connection)$/i.test(key)) {
+        if (!HEADER_NAME.test(key) || isRefusedHeader(key)) {
           c.fail(hp, "is not a header name a hook may set")
+          continue
+        }
+        if (Object.hasOwn(headers, key.toLowerCase())) {
+          c.fail(hp, `${key.toLowerCase()} is set twice`)
           continue
         }
         const value = ho[key]

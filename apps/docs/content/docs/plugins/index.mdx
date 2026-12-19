@@ -28,8 +28,8 @@ Plugins that need Chromium or your code run in the optional `pullcast` GitHub Ac
 
 ## After launch
 
-Lighthouse and bundle-size plugins are planned after the first release.
+Lighthouse and bundle-size plugins are planned after the first release. Until then `lighthouse()` and `bundleSize()` fail validation.
 
 ## Writing a plugin
 
-A plugin is `definePlugin({ name, afterDeploy })` exported from `pullcast/plugins`. Heavy dependencies are optional peer dependencies. See [Contributing](/docs/contributing#adding-a-plugin).
+Third-party plugins are planned: a plugin will be `definePlugin({ name, afterDeploy })` exported from `pullcast/plugins`. Heavy dependencies are optional peer dependencies. See [Contributing](/docs/contributing#adding-a-plugin).

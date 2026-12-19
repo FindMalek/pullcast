@@ -11,7 +11,7 @@ export interface AppSpecInput {
   pr: number
   sha: string
   branch: string
-  /** Preview host of every app in the config, this one included. */
+  /** Preview hosts by app name: this app and its dependencies at least. */
   hosts: Record<string, string>
   /** Reads a secret from the repo's store. */
   secret: (name: string) => string | undefined
@@ -36,13 +36,19 @@ function build(config: AppConfig["build"]): BuildSpec {
   }
 }
 
+function hostOf(input: AppSpecInput, app: string, path: string): string {
+  const host = Object.hasOwn(input.hosts, app) ? input.hosts[app] : undefined
+  if (!host) throw new ConfigSchemaError([{ path, message: `no preview host for app ${app}` }])
+  return host
+}
+
 /** The provider's view of one validated app: templates filled, secrets resolved. */
 export function toAppSpec(input: AppSpecInput): AppSpec {
   const app = input.config
-  const host = input.hosts[input.app]
-  if (!host) throw new Error(`no preview host for app ${input.app}`)
+  if (app.name !== input.app) throw new Error(`apps.${app.name} is not the config of app ${input.app}`)
+  const host = hostOf(input, input.app, `apps.${input.app}`)
   const apps: Record<string, string> = {}
-  for (const [name, h] of Object.entries(input.hosts)) apps[name] = `https://${h}`
+  for (const dep of app.dependsOn) apps[dep] = `https://${hostOf(input, dep, `apps.${input.app}.dependsOn`)}`
   const ctx: TemplateContext = { url: `https://${host}`, pr: input.pr, sha: input.sha, branch: input.branch, apps }
 
   const env: Record<string, EnvVar> = {}

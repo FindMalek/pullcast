@@ -10,18 +10,21 @@ description: Extra rows in the PR comment, from templates, hooks or your own Git
 Fields add rows under an app in the comment: an admin link, a seeded login, a bundle size.
 
 ```ts
-fields: [
-  { label: "Admin", value: "{{url}}/admin" },
-  { label: "Login", value: "{{hooks.afterDeploy.email}}" },
-  { label: "Password", value: "{{hooks.afterDeploy.password}}", secret: true },
-  async (ctx) => [{ label: "Bundle", value: await bundleSize(ctx) }],
-]
+web: {
+  hooks: { afterDeploy: { request: "POST /api/dev/seed" } },
+  fields: [
+    { label: "Admin", value: "{{url}}/admin" },
+    { label: "Login", value: "{{hooks.afterDeploy.email}}" },
+    { label: "Password", value: "{{hooks.afterDeploy.password}}", secret: true },
+    async (ctx) => [{ label: "Bundle", value: await bundleSize(ctx) }],
+  ],
+}
 ```
 
 ## Kinds
 
 - **Static**: `label` and `value`, with [templates](/docs/configuration#templates). Filled in by the server.
-- **From hooks**: `{{hooks.<hook>.<key>}}` reads a key from a hook's JSON response.
+- **From hooks**: `{{hooks.afterDeploy.<key>}}` reads a key from the `afterDeploy` hook's JSON response. The app must define that hook. `beforeTeardown` responses aren't readable, since the preview is gone by then.
 - **Functions**: `async (ctx) => Field[]`. The server never calls them. The optional `pullcast` GitHub Action runs them on your runner after the preview is `Ready` and posts the results, authenticated with the run's GitHub OIDC token.
 
 ## Secret fields
@@ -34,4 +37,4 @@ A field value can come from a hook response or a PR's own code, so it is treated
 
 - markdown is escaped and `@` mentions are neutralised
 - links render only for `https` URLs on the preview's own host
-- 200 characters per value, 20 fields per app
+- 200 characters per value (checked when the config is read for static values), 60 per label, 20 fields per app

@@ -3,7 +3,9 @@
  * validation instead of a deploy, and filled in later with values that only ever land in values, never in keys.
  */
 
-const PLACEHOLDER = /\{\{\s*([^{}\s]*)\s*\}\}/g
+const PLACEHOLDER = /\{\{([^{}]*)\}\}/g
+/** Stands in for each placeholder while checking what is left, so `{{{pr}}}` can't pass as `{}`. */
+const SENTINEL = "\0"
 
 export type TemplateScope = "env" | "field" | "hook"
 
@@ -25,7 +27,7 @@ const HOOK_KEY = /^hooks\.(afterDeploy)\.([A-Za-z0-9_]{1,64})$/
 
 export interface TemplateRules {
   scope: TemplateScope
-  /** Every app in the config, for `{{apps.<name>.url}}`. */
+  /** This app's dependencies, for `{{apps.<name>.url}}`. */
   apps: ReadonlySet<string>
   /** Hooks this app defines, for `{{hooks.<hook>.<key>}}` in fields. */
   hooks: ReadonlySet<string>
@@ -33,14 +35,15 @@ export interface TemplateRules {
 
 /** Returns the problem with a template string, or undefined when it is valid in `rules.scope`. */
 export function checkTemplate(text: string, rules: TemplateRules): string | undefined {
-  const outside = text.replace(PLACEHOLDER, "")
-  if (outside.includes("{{") || outside.includes("}}")) return "has an unclosed or malformed {{...}}"
-  for (const [, key] of text.matchAll(PLACEHOLDER)) {
+  const outside = text.replace(PLACEHOLDER, SENTINEL)
+  if (/\{\{|\}\}|\{\0|\0\}/.test(outside)) return "has an unclosed or malformed {{...}}"
+  for (const [, raw] of text.matchAll(PLACEHOLDER)) {
+    const key = raw!.trim()
     if (!key) return "has an empty {{}}"
     if (BASE_KEYS.has(key)) continue
     const app = APP_URL.exec(key)?.[1]
     if (app !== undefined) {
-      if (!rules.apps.has(app)) return `{{${key}}} names an app that is not in the config`
+      if (!rules.apps.has(app)) return `{{${key}}} names an app that is not in this app's dependsOn`
       continue
     }
     const hook = HOOK_KEY.exec(key)?.[1]
@@ -54,32 +57,40 @@ export function checkTemplate(text: string, rules: TemplateRules): string | unde
   return undefined
 }
 
-/** Fills a template that `checkTemplate` accepted. A hook key that the response lacks becomes an empty string. */
+/**
+ * Fills a template that `checkTemplate` accepted. A hook key that the response lacks becomes an empty string.
+ * Throws when the result would hold a line break or NUL, since values land in env lines and headers.
+ */
 export function renderTemplate(text: string, ctx: TemplateContext): string {
-  return text.replace(PLACEHOLDER, (_match, key: string) => {
-    switch (key) {
-      case "url":
-        return ctx.url
-      case "pr":
-        return String(ctx.pr)
-      case "sha":
-        return ctx.sha
-      case "shortSha":
-        return ctx.sha.slice(0, 7)
-      case "branch":
-        return ctx.branch
-    }
-    const app = APP_URL.exec(key)?.[1]
-    if (app !== undefined) {
-      const url = ctx.apps[app]
-      if (url === undefined) throw new Error(`no preview URL for app ${app}`)
-      return url
-    }
-    const hook = HOOK_KEY.exec(key)
-    if (hook) {
-      const value = ctx.hooks?.[hook[1]!]?.[hook[2]!]
-      return value === undefined || value === null ? "" : typeof value === "string" ? value : JSON.stringify(value)
-    }
-    throw new Error(`{{${key}}} is not a known template`)
-  })
+  const out = text.replace(PLACEHOLDER, (_match, raw: string) => fill(raw.trim(), ctx))
+  if (/[\0\r\n]/.test(out)) throw new Error("a filled template has a line break or NUL")
+  return out
+}
+
+function fill(key: string, ctx: TemplateContext): string {
+  switch (key) {
+    case "url":
+      return ctx.url
+    case "pr":
+      return String(ctx.pr)
+    case "sha":
+      return ctx.sha
+    case "shortSha":
+      return ctx.sha.slice(0, 7)
+    case "branch":
+      return ctx.branch
+  }
+  const app = APP_URL.exec(key)?.[1]
+  if (app !== undefined) {
+    const url = Object.hasOwn(ctx.apps, app) ? ctx.apps[app] : undefined
+    if (url === undefined) throw new Error(`no preview URL for app ${app}`)
+    return url
+  }
+  const hook = HOOK_KEY.exec(key)
+  if (hook) {
+    const response = ctx.hooks && Object.hasOwn(ctx.hooks, hook[1]!) ? ctx.hooks[hook[1]!] : undefined
+    const value = response && Object.hasOwn(response, hook[2]!) ? response[hook[2]!] : undefined
+    return value === undefined || value === null ? "" : typeof value === "string" ? value : JSON.stringify(value)
+  }
+  throw new Error(`{{${key}}} is not a known template`)
 }

@@ -1,3 +1,5 @@
+import type { PluginCall } from "./markers.ts"
+
 /** The shape authors write in `pullcast.config.ts`; the server reads it as data and validates it with `validateConfig`. */
 
 export type SecretRef = { secret: string }
@@ -9,9 +11,11 @@ export type BuildInput =
   | { static: string }
   | { railpack: true | { package?: string; buildCmd?: string; startCmd?: string } }
 
+export type PathInput = `/${string}`
+
 export interface HookInput {
   /** `"<METHOD> /path"`, sent to the app's own preview host. */
-  request: string
+  request: `${"GET" | "POST" | "PUT" | "PATCH" | "DELETE"} ${PathInput}`
   headers?: Record<string, string | SecretRef>
 }
 
@@ -32,17 +36,12 @@ export interface FieldContext {
 export type FieldFunction = (ctx: FieldContext) => FieldInput[] | Promise<FieldInput[]>
 
 /** What a `pullcast/plugins` factory such as `qr()` returns. */
-export interface PluginInput {
-  readonly plugin: string
-}
+export type PluginInput = PluginCall
 
-export interface AppInput {
-  build: BuildInput
-  /** Required unless the build is static, which serves on 80. */
-  port?: number
-  health?: string | false
+interface AppOptions {
+  health?: PathInput | false
   healthCheck?: { command: string } | false
-  memory?: `${number}m` | `${number}g`
+  memory?: `${bigint}${"m" | "g" | "M" | "G"}`
   dependsOn?: string[]
   env?: Record<string, EnvInput>
   hooks?: { afterDeploy?: HookInput; beforeTeardown?: HookInput }
@@ -50,6 +49,10 @@ export interface AppInput {
   plugins?: PluginInput[]
   protect?: boolean
 }
+
+/** `port` is required unless the build is static, which serves on 80. */
+export type AppInput = AppOptions &
+  ({ build: { static: string }; port?: number } | { build: Exclude<BuildInput, { static: string }>; port: number })
 
 export interface PreviewInput {
   provider: string

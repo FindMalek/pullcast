@@ -5,10 +5,12 @@ import { test } from "node:test"
 import { toAppSpec } from "../../src/config/app-spec.ts"
 import { definePreview } from "../../src/config/define.ts"
 import { type ConfigValue, evaluateConfig, FunctionMarker, PluginCall } from "../../src/config/evaluate.ts"
-import { createConfigLoader } from "../../src/config/loader.ts"
+import { ConfigFetchError, createConfigLoader } from "../../src/config/loader.ts"
 import { ConfigSchemaError, type PreviewConfig, validateConfig } from "../../src/config/schema.ts"
+import { renderTemplate } from "../../src/config/template.ts"
 import { GitHubNotFoundError } from "../../src/github/errors.ts"
 import { definePreview as fromPackage } from "../../src/index.ts"
+import { qr, screenshot } from "../../src/plugins/index.ts"
 
 const DOCS = join(import.meta.dirname, "../../../../apps/docs/content/docs")
 const CONFIG_DOCS = ["apps", "configuration", "env-and-secrets", "fields", "hooks", "quickstart", "plugins/index"]
@@ -32,9 +34,24 @@ function codeBlocks(file: string): string[] {
   return [...text.matchAll(/```ts[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]!)
 }
 
-const APP_KEYS = new Set(["build", "port", "env", "fields", "hooks", "plugins", "health", "memory", "dependsOn"])
+const APP_KEYS = new Set([
+  "build",
+  "port",
+  "health",
+  "healthCheck",
+  "memory",
+  "dependsOn",
+  "env",
+  "hooks",
+  "fields",
+  "plugins",
+  "protect",
+])
 
-/** Docs show fragments (`apps: {...}`, `env: {...}`, `web: {...}`); each is read as data and placed in a full config. */
+/**
+ * Docs show fragments (`apps: {...}`, `web: {...}`, `plugins: [...]`); each is read as data and placed in a full
+ * config next to an `api` app, with a Dockerfile build and port filled in for an app that shows neither.
+ */
 async function docsConfig(block: string): Promise<ConfigValue> {
   if (block.includes("definePreview(")) return evaluateConfig(block)
   const lines = block.split("\n")
@@ -43,35 +60,30 @@ async function docsConfig(block: string): Promise<ConfigValue> {
   const fragment = (await evaluateConfig(`${imports.join("\n")}\nexport default { ${body} }`)) as Obj
   if (fragment.apps) return config(fragment.apps as Obj)
   const keys = Object.keys(fragment)
-  // A fragment that reads hook output but shows no hooks (fields.mdx) stands for an app that defines them.
-  const withHooks = (o: Obj): Obj =>
-    app({
-      ...(JSON.stringify(o).includes("{{hooks.") ? { hooks: { afterDeploy: { request: "POST /seed" } } } : {}),
-      ...o,
-    })
   const apps: Obj = keys.every((k) => APP_KEYS.has(k))
-    ? { web: withHooks(fragment) }
-    : Object.fromEntries(keys.map((k) => [k, withHooks(fragment[k] as Obj)]))
+    ? { web: app(fragment) }
+    : Object.fromEntries(keys.map((k) => [k, app(fragment[k] as Obj)]))
   return config({ api: app(), ...apps })
 }
 
 test("every config example in the docs validates", async () => {
-  let checked = 0
-  for (const file of CONFIG_DOCS) {
-    for (const block of codeBlocks(file)) {
-      const value = await docsConfig(block)
-      assert.doesNotThrow(() => validateConfig(value), `${file}.mdx:\n${block}`)
-      checked += 1
-    }
+  const blocks = CONFIG_DOCS.flatMap((file) => codeBlocks(file).map((block) => ({ file, block })))
+  for (const { file, block } of blocks) {
+    const value = await docsConfig(block)
+    assert.doesNotThrow(() => validateConfig(value), `${file}.mdx:\n${block}`)
   }
   const spec = readFileSync(join(DOCS, "../../../../SPEC.md"), "utf8")
-  for (const [, block] of spec.matchAll(/```ts\n([\s\S]*?)```/g)) {
-    if (!block!.includes("definePreview(")) continue
+  const specBlocks = [...spec.matchAll(/```ts\n([\s\S]*?)```/g)].filter(([, b]) => b!.includes("definePreview("))
+  for (const [, block] of specBlocks) {
     const value = await evaluateConfig(block!)
     assert.doesNotThrow(() => validateConfig(value), `SPEC.md:\n${block}`)
-    checked += 1
   }
-  assert.ok(checked >= 8, `only ${checked} examples found`)
+  const ts = CONFIG_DOCS.map((f) => readFileSync(join(DOCS, `${f}.mdx`), "utf8").split("```ts").length - 1)
+  assert.equal(
+    blocks.length,
+    ts.reduce((a, b) => a + b, 0),
+  )
+  assert.equal(specBlocks.length, 1)
 })
 
 test("the configuration page example reads into the documented shape", async () => {
@@ -92,7 +104,7 @@ test("errors name the exact path", () => {
     [config({ web: app({ port: 70000 }) }), "apps.web.port", /port number/],
     [config({ web: app({ build: { dockerfile: "../Dockerfile" } }) }), "apps.web.build.dockerfile", /inside the repo/],
     [config({ web: app({ build: { dockerfile: "D", static: "dist" } }) }), "apps.web.build", /exactly one/],
-    [config({ web: app({ env: { API: "{{apps.nope.url}}" } }) }), "apps.web.env.API", /not in the config/],
+    [config({ web: app({ env: { API: "{{apps.nope.url}}" } }) }), "apps.web.env.API", /dependsOn/],
     [config({ web: app({ env: { API: "{{pr" } }) }), "apps.web.env.API", /malformed/],
     [config({ web: app({ env: { API: "{{hooks.afterDeploy.x}}" } }) }), "apps.web.env.API", /only available in fields/],
     [config({ web: app({ env: { K: { secret: "S", buildArgs: true } } }) }), "apps.web.env.K.buildArgs", /unknown key/],
@@ -164,6 +176,7 @@ test("toAppSpec fills templates, resolves secrets and maps the build", () => {
     config({
       api: app({ build: { railpack: { package: "api", startCmd: "node dist/main.js" } }, health: false }),
       web: app({
+        dependsOn: ["api"],
         env: { API: "{{apps.api.url}}/v1", TOKEN: { secret: "T" }, KEY: { secret: "K", buildArg: true } },
         health: "/health",
         healthCheck: { command: "true" },
@@ -250,4 +263,179 @@ test("the loader reads the config at a sha, and a repo without one gets null", a
 test("docs pages listed for the example check exist", () => {
   const files = readdirSync(DOCS, { recursive: true }).map(String)
   for (const f of CONFIG_DOCS) assert.ok(files.includes(`${f}.mdx`), f)
+})
+
+test("a config full of unclosed placeholders validates in linear time", () => {
+  const s = `{{${" ".repeat(4090)}`
+  const env = Object.fromEntries(Array.from({ length: 85 }, (_, i) => [`E${i}`, s]))
+  const apps = Object.fromEntries(Array.from({ length: 3 }, (_, a) => [`a${a}`, app({ env })]))
+  const start = performance.now()
+  const found = issues(config(apps))
+  assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`)
+  assert.equal(found.length, 255)
+})
+
+test("hook, health and screenshot paths stay on the app's own host", () => {
+  const hook = (request: string) => app({ hooks: { afterDeploy: { request } } })
+  for (const request of [
+    "POST //evil.com/x",
+    "GET /\\evil.com",
+    "GET //web-r-pr1.p.test:3000/api/x",
+    "GET /\u0001x",
+    "GET /a\\b",
+    "GET /a@b:2375",
+  ]) {
+    assert.ok(
+      issues(config({ web: hook(request) })).some(([p]) => p === "apps.web.hooks.afterDeploy.request"),
+      request,
+    )
+  }
+  for (const request of ["POST /api/dev/seed", "GET /", "POST /seed/{{pr}}?sha={{sha}}&x=1", "DELETE /a%20b"]) {
+    assert.deepEqual(issues(config({ web: hook(request) })), [], request)
+  }
+  for (const health of ["//evil.com", "/\\evil", "/health?x=1"])
+    assert.ok(
+      issues(config({ web: app({ health }) })).some(([p]) => p === "apps.web.health"),
+      health,
+    )
+  const shot = new PluginCall("screenshot", { paths: ["/", "//evil.com"] })
+  assert.ok(
+    issues(config({ web: app({ plugins: [shot] }) })).some(([p]) => p === "apps.web.plugins[0].options.paths[1]"),
+  )
+})
+
+test("schema errors stay short when keys are huge", () => {
+  const huge = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`${i}${"k".repeat(24_000)}`, 1]))
+  try {
+    validateConfig(config({ web: app(huge) }))
+    assert.fail("expected an error")
+  } catch (error) {
+    assert.ok(error instanceof ConfigSchemaError)
+    assert.ok(error.message.length <= 4200, `message is ${error.message.length} characters`)
+    for (const issue of error.issues) assert.ok(issue.path.length <= 503 && issue.message.length <= 503)
+  }
+})
+
+test("stray braces around a placeholder are rejected", () => {
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: Dokploy's literal ${{...}} syntax
+  for (const value of ["{{{pr}}}", "${{{branch}}}", "{{pr}}}", "{{{pr}}"])
+    assert.ok(issues(config({ web: app({ env: { A: value } }) })).length > 0, value)
+  for (const value of ['{"a":"{{pr}}"}', "{ {{pr}} }", "{{ pr }}"])
+    assert.deepEqual(issues(config({ web: app({ env: { A: value } }) })), [], value)
+})
+
+test("hook headers keep odd names, refuse duplicates and proxy headers", () => {
+  const hooks = (headers: Obj) => ({ hooks: { afterDeploy: { request: "POST /seed", headers } } })
+  const parsed = validateConfig(config({ web: app(hooks({ __PROTO__: { secret: "S" }, Authorization: "x" })) }))
+  const headers = parsed.apps.web!.hooks.afterDeploy!.headers
+  assert.deepEqual(Object.keys(headers), ["__proto__", "authorization"])
+  assert.equal(Object.getPrototypeOf(headers), null)
+  assert.ok(issues(config({ web: app(hooks({ "X-A": "1", "x-a": "2" })) })).some(([, m]) => /twice/.test(m)))
+  for (const name of ["Upgrade", "Cookie", "X-Forwarded-For", "Forwarded", "Proxy-Authorization", "TE", "Expect"])
+    assert.ok(issues(config({ web: app(hooks({ [name]: "1" })) })).length > 0, name)
+})
+
+test("commands take no templates", () => {
+  const cases: Array<[Obj, string]> = [
+    [{ healthCheck: { command: "curl {{url}}" } }, "apps.web.healthCheck.command"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: Dokploy's literal ${{...}} syntax
+    [{ build: { railpack: { buildCmd: "echo ${{project.X}}" } } }, "apps.web.build.railpack.buildCmd"],
+    [{ build: { railpack: { startCmd: "node {{pr}}" } } }, "apps.web.build.railpack.startCmd"],
+  ]
+  for (const [extra, path] of cases)
+    assert.ok(
+      issues(config({ web: app(extra) })).some(([p]) => p === path),
+      path,
+    )
+})
+
+test("renderTemplate reads only own hook keys and refuses line breaks", () => {
+  const ctx = {
+    url: "https://w",
+    pr: 1,
+    sha: "a".repeat(40),
+    branch: "main",
+    apps: {},
+    hooks: { afterDeploy: { email: "e@x" } },
+  }
+  assert.equal(renderTemplate("{{hooks.afterDeploy.constructor}}", ctx), "")
+  assert.equal(renderTemplate("{{hooks.afterDeploy.email}}", ctx), "e@x")
+  assert.throws(() => renderTemplate("{{branch}}", { ...ctx, branch: "a\nb" }), /line break/)
+  assert.throws(() => renderTemplate("{{hooks.afterDeploy.x}}", { ...ctx, hooks: { afterDeploy: { x: "a\0" } } }))
+})
+
+test("the loader throws when GitHub can't find the commit", async () => {
+  const loader = createConfigLoader({
+    github: () => ({
+      appId: 1,
+      request: async () => {
+        throw new GitHubNotFoundError(404, "GET", "/x", "No commit found for the ref cccc")
+      },
+      paginate: async () => [],
+    }),
+  })
+  await assert.rejects(
+    loader.load({ owner: "o", name: "r", installationId: 1 }, "c".repeat(40), new AbortController().signal),
+    ConfigFetchError,
+  )
+})
+
+test("app urls in templates must be dependencies", () => {
+  const found = issues(config({ api: app(), web: app({ env: { API: "{{apps.api.url}}" } }) }))
+  assert.ok(found.some(([p, m]) => p === "apps.web.env.API" && /dependsOn/.test(m)))
+})
+
+test("field values are capped at 200 characters", () => {
+  const field = (value: string) => config({ web: app({ fields: [{ label: "L", value }] }) })
+  assert.deepEqual(issues(field("v".repeat(200))), [])
+  assert.ok(issues(field("v".repeat(201))).some(([p]) => p === "apps.web.fields[0].value"))
+})
+
+test("plugins: factories return plugin calls, planned ones are rejected", () => {
+  assert.deepEqual(qr(), new PluginCall("qr", null))
+  assert.deepEqual(screenshot({ paths: ["/"] }), new PluginCall("screenshot", { paths: ["/"] }))
+  for (const name of ["lighthouse", "bundleSize"])
+    assert.ok(
+      issues(config({ web: app({ plugins: [new PluginCall(name, null)] }) })).some(([, m]) => /planned/.test(m)),
+    )
+})
+
+test("env takes empty strings and explains wrong types", () => {
+  assert.deepEqual(validateConfig(config({ web: app({ env: { FOO: "" } }) })).apps.web!.env.FOO, {
+    kind: "plain",
+    template: "",
+  })
+  assert.ok(issues(config({ web: app({ env: { FOO: 1 } }) })).some(([, m]) => /string or \{ secret \}/.test(m)))
+})
+
+test("definePreview rejects shapes the schema refuses", () => {
+  const base = { build: { dockerfile: "D" }, port: 1 }
+  // @ts-expect-error memory needs a whole number
+  definePreview({ provider: "p", apps: { web: { ...base, memory: "1.5g" } } })
+  // @ts-expect-error health is a path
+  definePreview({ provider: "p", apps: { web: { ...base, health: "health" } } })
+  // @ts-expect-error a request is "<METHOD> /path"
+  definePreview({ provider: "p", apps: { web: { ...base, hooks: { afterDeploy: { request: "seed" } } } } })
+  // @ts-expect-error port is required unless the build is static
+  definePreview({ provider: "p", apps: { web: { build: { dockerfile: "D" } } } })
+  definePreview({ provider: "p", apps: { web: { build: { static: "out" } } } })
+})
+
+test("toAppSpec checks the config is the app's and that hosts exist", () => {
+  const parsed = validateConfig(config({ api: app(), web: app({ dependsOn: ["api"] }) }))
+  const base = {
+    instance: "abc123",
+    repoId: 1,
+    pr: 2,
+    sha: "b".repeat(40),
+    branch: "main",
+    hosts: { web: "web.preview.test", api: "api.preview.test" },
+    secret: () => undefined,
+  }
+  assert.throws(() => toAppSpec({ ...base, app: "web", config: parsed.apps.api! }), /not the config of app web/)
+  assert.throws(() => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: {} }), ConfigSchemaError)
+  assert.throws(
+    () => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: { web: "web.preview.test" } }),
+    ConfigSchemaError,
+  )
 })

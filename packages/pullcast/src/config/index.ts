@@ -8,6 +8,13 @@ export {
   FunctionMarker,
   PluginCall,
 } from "./evaluate.ts"
-export { CONFIG_FILE, type ConfigLoader, type ConfigRepo, createConfigLoader } from "./loader.ts"
+export {
+  CONFIG_FILE,
+  ConfigFetchError,
+  type ConfigLoadError,
+  type ConfigLoader,
+  type ConfigRepo,
+  createConfigLoader,
+} from "./loader.ts"
 export * from "./schema.ts"
 export { checkTemplate, renderTemplate, type TemplateContext } from "./template.ts"

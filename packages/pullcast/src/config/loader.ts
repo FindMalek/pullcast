@@ -1,7 +1,7 @@
 import type { GitHubClient } from "../github/client.ts"
-import { GitHubNotFoundError } from "../github/errors.ts"
+import { type GitHubError, GitHubNotFoundError } from "../github/errors.ts"
 import { ConfigError, type EvaluateOptions, evaluateConfig, LIMITS } from "./evaluate.ts"
-import { type PreviewConfig, validateConfig } from "./schema.ts"
+import { type ConfigSchemaError, type PreviewConfig, validateConfig } from "./schema.ts"
 
 export const CONFIG_FILE = "pullcast.config.ts"
 
@@ -10,6 +10,20 @@ export interface ConfigRepo {
   name: string
   installationId: number
 }
+
+/**
+ * GitHub answered 404 or 410 for something other than a missing config file, such as "No commit found for the ref"
+ * on a sha it hasn't indexed yet. Unlike a missing file this is no reason to drop a preview; retry later.
+ */
+export class ConfigFetchError extends Error {
+  constructor(cause: GitHubNotFoundError) {
+    super(`could not read ${CONFIG_FILE}: ${cause.message}`, { cause })
+    this.name = "ConfigFetchError"
+  }
+}
+
+/** Everything `ConfigLoader.load` throws on purpose. */
+export type ConfigLoadError = ConfigError | ConfigSchemaError | ConfigFetchError | GitHubError
 
 /** Reads, evaluates and validates the config at `sha`; null when the repo has none, so the PR gets no preview. */
 export interface ConfigLoader {
@@ -35,8 +49,9 @@ export function createConfigLoader(options: {
       try {
         file = await options.github(repo.installationId, signal).request<ContentsFile | ContentsFile[]>("GET", path)
       } catch (error) {
-        if (error instanceof GitHubNotFoundError) return null
-        throw error
+        if (!(error instanceof GitHubNotFoundError)) throw error
+        if (error.status === 404 && error.message.endsWith(": Not Found")) return null
+        throw new ConfigFetchError(error)
       }
       if (Array.isArray(file) || file.type !== "file") throw new ConfigError(`${CONFIG_FILE} is not a file`, "", 1)
       if ((file.size ?? 0) > LIMITS.sourceBytes) throw new ConfigError("config is larger than 256 KB", "", 1)
