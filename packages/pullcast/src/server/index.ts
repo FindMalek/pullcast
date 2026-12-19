@@ -1,6 +1,8 @@
-import { mkdirSync } from "node:fs"
+import { existsSync, mkdirSync } from "node:fs"
+import type { Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
+import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
 import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
@@ -8,7 +10,7 @@ import { openDatabase } from "./db.ts"
 import { createJobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
-import { createSecretStore, hasEncryptedData, loadSecretKey } from "./secrets.ts"
+import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
@@ -27,6 +29,24 @@ export interface ServeOptions {
   log?: Logger
   handler?: JobHandler
   fetch?: typeof fetch
+  /** How long close() lets in-flight requests finish before dropping their connections. */
+  closeTimeoutMs?: number
+}
+
+const CLOSE_TIMEOUT_MS = 8_000
+
+function openDataDir(dataDir: string): DatabaseSync {
+  try {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+    return openDatabase(join(dataDir, "pullcast.db"))
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== "EACCES" && code !== "EPERM" && code !== "EROFS") throw error
+    const uid = process.getuid?.()
+    throw new Error(
+      `cannot write to the data directory ${dataDir} (${code}). The server runs as uid ${uid ?? "?"}; make the directory writable by it (the image runs as uid 1000: chown 1000:1000 on a bind mount, or use a named volume).`,
+    )
+  }
 }
 
 export interface RunningServer {
@@ -39,15 +59,24 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
   const log = options.log ?? createLogger()
   const envPublicUrl = parsePublicUrl(env.PULLCAST_PUBLIC_URL)
   const doFetch = options.fetch ?? fetch
-  mkdirSync(options.dataDir, { recursive: true, mode: 0o700 })
-
-  const db = openDatabase(join(options.dataDir, "pullcast.db"))
+  const db = openDataDir(options.dataDir)
   let server: ServerType | undefined
   let runner: Runner | undefined
   try {
     const { key, source } = loadSecretKey(env, options.dataDir, !hasEncryptedData(db))
     if (source === "generated") log.warn("generated a new secret key file; back it up", { dataDir: options.dataDir })
-    const secrets = createSecretStore(db, key)
+    let secrets: SecretStore
+    try {
+      secrets = createSecretStore(db, key)
+    } catch (error) {
+      const keyFile = join(options.dataDir, "secret.key")
+      if (source === "env" && existsSync(keyFile)) {
+        throw new Error(
+          `PULLCAST_SECRET_KEY does not match the key this database was encrypted with, and ${keyFile} exists: the data was probably encrypted with that file's key. Unset PULLCAST_SECRET_KEY or set it to the file's contents.`,
+        )
+      }
+      throw error
+    }
     const jobs = createJobStore(db)
     runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
 
@@ -119,9 +148,20 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     return {
       address,
       async close() {
-        await started?.stop()
-        await new Promise<void>((resolve) => server?.close(() => resolve()) ?? resolve())
-        db.close()
+        const http = server as Server | undefined
+        const closed = new Promise<void>((resolve) => (http ? http.close(() => resolve()) : resolve()))
+        http?.closeIdleConnections()
+        const hardClose = setTimeout(() => {
+          log.warn("closing connections still open after the shutdown grace period")
+          http?.closeAllConnections()
+        }, options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)
+        try {
+          await started?.stop()
+          await closed
+        } finally {
+          clearTimeout(hardClose)
+          db.close()
+        }
       },
     }
   } catch (error) {
