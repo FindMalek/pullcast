@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
+import { createLogger } from "../../src/server/log.ts"
+import { createPruner } from "../../src/server/prune.ts"
 import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
@@ -328,4 +330,57 @@ test("a config that moves to another provider tears the app down there, then dep
     [sha(2)],
   )
   assert.match(h.comment(), /\| web \| Ready \| \[web-shop-pr12\.other\.test\]/)
+})
+
+const DAY = 24 * 60 * 60_000
+
+async function closeAndForget(h: ReturnType<typeof setup>, number: number, head: string, fork = false) {
+  h.pr("closed", number, head, { fork })
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.clock.now += 91 * DAY
+  const pruner = createPruner({ db: h.db, jobs: h.jobs, log: createLogger(() => {}), now: () => h.clock.now })
+  assert.equal((await pruner.prune()).pull_requests, 1)
+}
+
+test("a pr reopened after its rows were pruned deploys again under the same comment", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  await closeAndForget(h, 12, sha(1))
+
+  h.pr("reopened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 2)
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.equal(h.gh.comments.length, 1)
+})
+
+test("a fork pr reopened after its rows were pruned needs a new /pullcast deploy", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: { body: "/pullcast deploy", user: { login: "maintainer" } },
+    repository,
+    installation: { id: 5 },
+  })
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 1)
+  await closeAndForget(h, 12, sha(1), true)
+
+  h.pr("reopened", 12, sha(1), { fork: true })
+  await h.run()
+  assert.equal(h.fake.deploys.length, 1)
+  assert.match(h.comment(), /\| web \| Skipped \(fork\) \|/)
 })

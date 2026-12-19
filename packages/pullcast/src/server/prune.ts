@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite"
+import { transaction } from "./db.ts"
 import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
 import type { JobHandler } from "./runner.ts"
@@ -27,13 +28,24 @@ export interface PruneOptions {
   deliveriesMs?: number
   /** Defaults to `deliveriesMs`, so a job this old has lost its delivery and the batch does not wade through linked ones. */
   jobsMs?: number
-  /** A PR reopened after this loses its GitHub deployment id, so its head commit gets a second deployment. */
+  /** A closed PR this old loses its stored check run and deployment ids; a reopen finds both again on GitHub. */
   closedPrMs?: number
+  /**
+   * A PR closed and torn down this long loses its rows: a reopen starts fresh, and a fork needs a new `/pullcast deploy`.
+   * The sticky comment is found again on GitHub.
+   */
+  forgetPrMs?: number
   batchSize?: number
   maxRowsPerTable?: number
 }
 
-export type PruneCounts = Record<"deliveries" | "jobs" | "timers" | "github_objects", number>
+export type PruneCounts = Record<
+  "deliveries" | "jobs" | "timers" | "github_objects" | "pull_requests" | "preview_apps",
+  number
+>
+
+/** Every table keyed by PR, emptied for a forgotten one. The outbox is already empty for it. */
+export const FORGET_TABLES = ["github_objects", "github_outbox", "preview_apps", "pull_requests"] as const
 
 export interface Pruner {
   /** Queues the next prune unless one is already queued. */
@@ -52,6 +64,7 @@ export function createPruner(options: PruneOptions): Pruner {
   const deliveriesMs = options.deliveriesMs ?? 7 * DAY
   const jobsMs = options.jobsMs ?? deliveriesMs
   const closedPrMs = options.closedPrMs ?? 7 * DAY
+  const forgetPrMs = options.forgetPrMs ?? 90 * DAY
 
   const queued = db.prepare("SELECT 1 AS found FROM jobs WHERE kind = ? AND status = 'queued' LIMIT 1")
   const batches = {
@@ -85,7 +98,21 @@ export function createPruner(options: PruneOptions): Pruner {
          LIMIT ?)
        RETURNING rowid`,
     ),
+    // Every app torn down (or never created) and quiet as long as the PR itself, with nothing left to tell GitHub.
+    pull_requests: db.prepare(
+      `SELECT p.rowid, p.repo_id, p.pr_number FROM pull_requests p
+       WHERE p.open = 0 AND p.updated_at < ?
+         AND NOT EXISTS (SELECT 1 FROM preview_apps a WHERE a.repo_id = p.repo_id AND a.pr_number = p.pr_number
+           AND (a.status != 'torn-down' OR a.updated_at >= ?))
+         AND NOT EXISTS (SELECT 1 FROM github_outbox x WHERE x.repo_id = p.repo_id AND x.pr_number = p.pr_number)
+         AND p.rowid > ?
+       ORDER BY p.rowid
+       LIMIT ?`,
+    ),
   }
+  const forget = FORGET_TABLES.map(
+    (table) => [table, db.prepare(`DELETE FROM ${table} WHERE repo_id = ? AND pr_number = ?`)] as const,
+  )
 
   const counts = TABLES.map((table) => [table, db.prepare(`SELECT count(*) AS n FROM ${table}`)] as const)
   const bytes = db.prepare("SELECT page_count * page_size AS n FROM pragma_page_count(), pragma_page_size()")
@@ -111,6 +138,28 @@ export function createPruner(options: PruneOptions): Pruner {
       for (const { rowid } of rows) after = Math.max(after, rowid)
       return rows.length
     }
+  }
+
+  /**
+   * Counts forgotten PRs for batching and adds the rows of their other tables to `rows`. The WHERE alone keeps the PRs
+   * it skips; resuming after the last one only saves rescanning them.
+   */
+  function pullRequests(before: number, rows: Record<string, number>): (limit: number) => number {
+    let after = 0
+    return (limit) =>
+      transaction(db, () => {
+        const prs = batches.pull_requests.all(before, before, after, limit) as {
+          rowid: number
+          repo_id: number
+          pr_number: number
+        }[]
+        for (const pr of prs) {
+          for (const [table, statement] of forget)
+            rows[table] = (rows[table] ?? 0) + Number(statement.run(pr.repo_id, pr.pr_number).changes)
+          after = Math.max(after, pr.rowid)
+        }
+        return prs.length
+      })
   }
 
   async function vacuum(signal?: AbortSignal): Promise<boolean> {
@@ -157,12 +206,17 @@ export function createPruner(options: PruneOptions): Pruner {
     },
     async prune(signal) {
       const t = now()
+      const forgotten: Record<string, number> = {}
       const deleted: PruneCounts = {
         deliveries: await drain((n) => Number(batches.deliveries.run(t - deliveriesMs, n).changes), signal),
         jobs: await drain((n) => Number(batches.jobs.run(t - jobsMs, n).changes), signal),
         timers: await drain((n) => Number(batches.timers.run(n).changes), signal),
         github_objects: await drain(githubObjects(t - closedPrMs), signal),
+        pull_requests: await drain(pullRequests(t - forgetPrMs, forgotten), signal),
+        preview_apps: 0,
       }
+      deleted.github_objects += forgotten.github_objects ?? 0
+      deleted.preview_apps = forgotten.preview_apps ?? 0
       // While another reader pins the WAL, vacuuming would only grow it.
       if (!signal?.aborted && checkpoint() && (await vacuum(signal)) && !signal?.aborted) checkpoint()
       log.info("database pruned", { deleted, rows: await sizes() })
