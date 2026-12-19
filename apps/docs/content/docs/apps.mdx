@@ -28,9 +28,10 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it s
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `build.dockerfile` | `string` | required | Path to the Dockerfile. The build context is always the repo root. |
-| `port` | `number` | required | The port the container listens on. |
-| `health` | `string` | none | Path probed after deploy. Strongly recommended, see below. |
+| `build` | `Build` | required | Exactly one of `dockerfile`, `static` or `railpack`, see below. |
+| `port` | `number` | required | The port the container listens on. Static builds default to `80`. |
+| `health` | `string \| false` | none | Path probed after deploy. Strongly recommended, see below. `false` marks the app `Ready` once the provider is done. |
+| `healthCheck` | `{ command } \| false` | derived | Command the provider runs inside the container as its health check. By default it is derived from `health` and needs `wget`, `curl` or `node` in the image; set a command for other images, or `false` for none. |
 | `memory` | `string` | `"512m"` | Memory limit for the preview container. |
 | `dependsOn` | `string[]` | `[]` | Apps that must be `Ready` before this one deploys. |
 | `env` | `Record<string, Value>` | `{}` | Runtime env and build args. See [Env and secrets](/docs/env-and-secrets). |
@@ -41,7 +42,11 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`), so keep it s
 
 ## Builds
 
-The build context is the repo root, so a monorepo Dockerfile can copy the lockfile and shared packages. Dockerfile builds are supported in M1. Static builds come with the Dokploy adapter too; railpack and nixpacks builds only after the Dokploy spike shows how to map a monorepo build command.
+- `{ dockerfile: "apps/web/Dockerfile", context?: "." }`: the context defaults to the repo root, so a monorepo Dockerfile can copy the lockfile and shared packages.
+- `{ static: "apps/docs/out" }`: serves a directory of files built into the repo.
+- `{ railpack: { package: "web" } }`: railpack builds and starts one pnpm workspace package and its dependencies. `buildCmd` and `startCmd` replace the commands it would pick; `railpack: true` lets it pick both.
+
+Paths are relative to the repo root and can't leave it. Nixpacks builds come later.
 
 <Callout title="Tip">
   Make your Dockerfile build from the repo root with `docker build -f apps/web/Dockerfile .` locally first. If that
