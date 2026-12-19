@@ -17,4 +17,4 @@ export {
   createConfigLoader,
 } from "./loader.ts"
 export * from "./schema.ts"
-export { checkTemplate, renderTemplate, type TemplateContext } from "./template.ts"
+export { checkTemplate, renderHookUrl, renderTemplate, type TemplateContext } from "./template.ts"

@@ -94,3 +94,17 @@ function fill(key: string, ctx: TemplateContext): string {
   }
   throw new Error(`{{${key}}} is not a known template`)
 }
+
+/**
+ * Builds a hook's URL from its `request` path on this app's preview host (`ctx.url`). Each filled value is encoded as
+ * one URI component, so a branch like `a/%2e%2e/b#x` stays inside its segment and can't add segments, a query or a
+ * fragment. Throws when the URL would leave the preview host or the parser would rewrite the path (a `..` segment).
+ */
+export function renderHookUrl(path: string, ctx: TemplateContext): URL {
+  const rendered = path.replace(PLACEHOLDER, (_match, raw: string) => encodeURIComponent(fill(raw.trim(), ctx)))
+  const base = new URL(ctx.url)
+  const url = new URL(rendered, base)
+  if (url.origin !== base.origin) throw new Error("a hook request must stay on the preview host")
+  if (url.pathname !== rendered.split("?")[0] || url.hash) throw new Error("a filled hook path has a dot segment")
+  return url
+}
