@@ -2,8 +2,10 @@ import { ArrowUpRightIcon } from "lucide-react"
 import type { Metadata } from "next"
 import Link from "next/link"
 import { notFound } from "next/navigation"
+import { DesignNote } from "@/components/docs/design-note"
 import { MobileToc, Toc } from "@/components/docs/toc"
 import { getNavNeighbours, type NavItem } from "@/lib/docs-nav"
+import { ogImagePath } from "@/lib/og"
 import { SITE } from "@/lib/site"
 import { source } from "@/lib/source"
 import { getMDXComponents } from "@/mdx-components"
@@ -68,6 +70,7 @@ export default async function Page(props: Props) {
         </header>
         {toc.length > 0 ? <MobileToc items={toc} /> : null}
         <article className="docs-prose px-6 py-10 sm:px-8">
+          <DesignNote url={page.url} />
           <MDX components={getMDXComponents()} />
         </article>
         <div className="flex items-center border-t px-6 py-3 font-mono text-muted-foreground text-xs sm:px-8">
@@ -104,5 +107,18 @@ export async function generateMetadata(props: Props): Promise<Metadata> {
     title: page.data.title,
     description: page.data.description,
     alternates: { canonical: page.url },
+    openGraph: {
+      siteName: SITE.name,
+      type: "article",
+      title: page.data.title,
+      description: page.data.description,
+      images: [{ url: ogImagePath(page.url), width: 1200, height: 630, alt: page.data.title }],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: page.data.title,
+      description: page.data.description,
+      images: [ogImagePath(page.url)],
+    },
   }
 }
