@@ -307,11 +307,25 @@ test("a hostile pattern set over a deep tree stops at the work budget", { timeou
     .fill(`**/*${"a".repeat(60)}b`)
     .join("/")}`
   const yaml = (n: number) => ["packages:", '  - "p/**"', ...Array(n).fill(`  - "${hostile}"`)].join("\n")
-  const slow = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(20) }))
+  const slow = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(99) }))
   assert.ok(slow.warnings.some((w) => w.startsWith("workspace patterns took too long to match")))
-  const capped = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(21) }))
-  assert.deepEqual(capped.apps, [])
-  assert.ok(capped.warnings.some((w) => w.startsWith("only 20 negated workspace patterns are read, 1 ignored")))
+})
+
+test("negations are not capped below the pattern cap, which the warning names", async () => {
+  const web = {
+    "apps/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+  }
+  const yaml = (lines: string[]) => ({
+    ...web,
+    "pnpm-workspace.yaml": `packages:\n${lines.map((l) => `  - "${l}"\n`).join("")}`,
+  })
+  const negations = Array.from({ length: 30 }, (_, i) => `!apps/n${i}`)
+  assert.deepEqual(
+    (await discoverApps(memoryFs(yaml(["apps/*", ...negations])))).apps.map((a) => a.dir),
+    ["apps/web"],
+  )
+  const over = await discoverApps(memoryFs(yaml(["apps/*", ...Array.from({ length: 100 }, (_, i) => `p${i}/*`)])))
+  assert.deepEqual(over.warnings, ["workspace patterns are capped at 100, 1 more ignored"])
 })
 
 test("warns on glob syntax it does not support and decodes YAML escapes", async () => {
@@ -325,7 +339,10 @@ test("warns on glob syntax it does not support and decodes YAML escapes", async 
     result.apps.map((a) => a.dir),
     ["apps/web"],
   )
-  assert.match(result.warnings[0] ?? "", /\{x,y\}\/\* uses glob syntax this reader does not support/)
+  assert.match(
+    result.warnings[0] ?? "",
+    /\{x,y\}\/\* uses \( \) \{ \} \[ \], .* not even as literal characters; use \* instead/,
+  )
   const bad = await discoverApps(memoryFs({ "pnpm-workspace.yaml": 'packages:\n  - "\\q"\n' }))
   assert.match(bad.warnings[0] ?? "", /unsupported escape/)
 })
@@ -392,7 +409,99 @@ test("scoped directories match, and an unreadable negation lists nothing rather 
     memoryFs({ ...files, "pnpm-workspace.yaml": "packages:\n  - packages/@acme/*\n  - '!**/{old,legacy}'\n" }),
   )
   assert.deepEqual(refused.apps, [])
-  assert.match(refused.warnings.at(-1) ?? "", /negated workspace pattern could not be read, so no packages are listed/)
+  assert.match(
+    refused.warnings.at(-1) ?? "",
+    /could not be read, so the patterns it may narrow are skipped: packages\/@acme\/\*$/,
+  )
+})
+
+test("an unreadable negation drops only the patterns it can reach, and one outside the repo drops none", async () => {
+  const next = (name: string) => pkg({ name, scripts: { dev: "next dev" }, dependencies: { next: "15" } })
+  const files = {
+    "apps/web/package.json": next("web"),
+    "apps/old/package.json": next("old"),
+    "sites/docs/package.json": next("docs"),
+  }
+  const run = async (negation: string) =>
+    discoverApps(
+      memoryFs({ ...files, "pnpm-workspace.yaml": `packages:\n  - apps/*\n  - sites/*\n  - '${negation}'\n` }),
+    )
+  const braces = await run("!apps/{old,legacy}")
+  assert.deepEqual(
+    braces.apps.map((a) => a.dir),
+    ["sites/docs"],
+  )
+  assert.match(braces.warnings.at(-1) ?? "", /may narrow are skipped: apps\/\*$/)
+  for (const outside of ["!../shared/**", "!/etc/**"]) {
+    const result = await run(outside)
+    assert.deepEqual(
+      result.apps.map((a) => a.dir),
+      ["apps/old", "apps/web", "sites/docs"],
+      outside,
+    )
+    assert.deepEqual(result.warnings, [`workspace pattern ${outside} points outside the repo, ignored`])
+  }
+  const tidy = await run("!apps/../apps/old")
+  assert.deepEqual(
+    tidy.apps.map((a) => a.dir),
+    ["apps/web", "sites/docs"],
+  )
+})
+
+test("symlinks that don't resolve count toward the symlink cap and warn at most 10 times", async () => {
+  const fs = (n: number) =>
+    memoryFs(
+      { "pnpm-workspace.yaml": "packages: [apps/*]\n" },
+      Object.fromEntries(Array.from({ length: n }, (_, i) => [`apps/l${i}`, `missing${i}`])),
+    )
+  const few = await discoverApps(fs(15))
+  assert.equal(few.warnings.length, 11)
+  assert.equal(few.warnings.at(-1), "5 more symlinks do not resolve inside the repo, ignored")
+  const base = fs(5010)
+  let resolved = 0
+  const counting = {
+    ...base,
+    realpath: (path: string) => {
+      if (path !== "apps") resolved += 1
+      return base.realpath(path)
+    },
+  }
+  const many = await discoverApps(counting)
+  assert.ok(many.warnings.includes("stopped after 5000 symlinks"))
+  assert.ok(resolved <= 5000, `${resolved} realpath calls`)
+})
+
+test("a Next app gets a page it really renders as health", async () => {
+  const next = (name: string) => pkg({ name, scripts: { build: "next build" }, dependencies: { next: "15" } })
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      "apps/dash/package.json": next("dash"),
+      "apps/dash/app/dashboard/settings/page.tsx": "",
+      "apps/dash/app/dashboard/page.tsx": "",
+      "apps/dash/app/_lib/page.tsx": "",
+      "apps/home/package.json": next("home"),
+      "apps/home/src/app/(marketing)/page.tsx": "",
+      "apps/home/src/app/about/page.tsx": "",
+      "apps/blog/package.json": next("blog"),
+      "apps/blog/pages/_app.tsx": "",
+      "apps/blog/pages/404.tsx": "",
+      "apps/blog/pages/[slug].tsx": "",
+      "apps/blog/pages/posts/index.tsx": "",
+      "apps/shop/package.json": next("shop"),
+      "apps/shop/app/[shop]/page.tsx": "",
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => [a.name, a.health]),
+    [
+      ["blog", "/posts"],
+      ["dash", "/dashboard"],
+      ["home", "/"],
+      ["shop", null],
+    ],
+  )
+  assert.match(result.apps[3]?.healthReason ?? "", /only dynamic pages/)
 })
 
 test("many symlinks to one big directory stay cheap", { timeout: 10_000 }, async (t) => {

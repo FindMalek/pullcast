@@ -5,10 +5,13 @@ import {
   type GlobBudget,
   GlobBudgetError,
   isGlob,
+  literalPrefix,
   matches,
+  OUTSIDE_REPO,
   type Pattern,
   parsePattern,
   parsePnpmWorkspace,
+  reachesInto,
 } from "./globs.ts"
 import { appKey, slugify } from "./slug.ts"
 
@@ -47,6 +50,8 @@ export const DISCOVERY_LIMITS = {
   globSteps: 2_000_000,
   healthFiles: 200,
   healthDirs: 500,
+  /** Ignored-symlink warnings kept in full; the rest are counted in one line. */
+  symlinkWarnings: 10,
 }
 
 interface PackageJson {
@@ -154,40 +159,44 @@ function detectManager(rootNames: Set<string>, pkg: PackageJson | undefined): Di
 }
 
 async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]): Promise<string[]> {
-  const positives: Pattern[] = []
+  const positives: { raw: string; pattern: Pattern }[] = []
   const negatives: Pattern[] = []
-  if (rawPatterns.length > GLOB_LIMITS.patterns) {
-    warnings.push(`only the first ${GLOB_LIMITS.patterns} of ${rawPatterns.length} workspace patterns are read`)
-  }
   const isNegation = (raw: string) => raw.trim().startsWith("!")
-  let dropped = rawPatterns.slice(GLOB_LIMITS.patterns).filter(isNegation).length
-  let refusedNegation = false
+  const extra = rawPatterns.length - GLOB_LIMITS.patterns
+  if (extra > 0) {
+    warnings.push(`workspace patterns are capped at ${GLOB_LIMITS.patterns}, ${extra} more ignored`)
+  }
+  /** Where each negation that wasn't read could reach. */
+  const unread = rawPatterns.slice(GLOB_LIMITS.patterns).filter(isNegation).map(literalPrefix)
   for (const raw of rawPatterns.slice(0, GLOB_LIMITS.patterns)) {
     const pattern = parsePattern(raw)
     if (typeof pattern === "string") {
       warnings.push(`workspace pattern ${clean(raw)} ${pattern}, ignored`)
-      refusedNegation ||= isNegation(raw)
-    } else if (!pattern.negated) positives.push(pattern)
-    else if (negatives.length < GLOB_LIMITS.negations) negatives.push(pattern)
-    else dropped += 1
+      // A negation outside the repo can't exclude anything in it.
+      if (isNegation(raw) && pattern !== OUTSIDE_REPO) unread.push(literalPrefix(raw))
+    } else if (pattern.negated) negatives.push(pattern)
+    else positives.push({ raw, pattern })
   }
-  if (dropped > 0) {
-    warnings.push(`only ${GLOB_LIMITS.negations} negated workspace patterns are read, ${dropped} ignored`)
+  // Skipping a negation would list packages the repo excludes, so the patterns it could reach are dropped.
+  const reached = positives.filter((p) => unread.some((prefix) => reachesInto(p.pattern.segments, prefix)))
+  if (reached.length > 0) {
+    const list = reached.map((p) => clean(p.raw.trim())).join(", ")
+    warnings.push(`a negated workspace pattern could not be read, so the patterns it may narrow are skipped: ${list}`)
   }
-  // Skipping a negation would list packages the repo excludes, so fail closed instead.
-  if (dropped > 0 || refusedNegation) {
-    warnings.push("a negated workspace pattern could not be read, so no packages are listed; fix the patterns")
-    return []
-  }
+  const kept = positives.filter((p) => !reached.includes(p)).map((p) => p.pattern)
+  if (kept.length === 0) return []
 
   const found = new Set<string>()
   const budget: GlobBudget = { steps: DISCOVERY_LIMITS.globSteps }
+  const links = { seen: 0, ignored: 0 }
   try {
-    await walkPatterns(fs, positives, negatives, found, budget, warnings)
+    await walkPatterns(fs, kept, negatives, found, budget, warnings, links)
   } catch (error) {
     if (!(error instanceof GlobBudgetError)) throw error
     warnings.push("workspace patterns took too long to match, the app list may be incomplete; simplify them")
   }
+  const more = links.ignored - DISCOVERY_LIMITS.symlinkWarnings
+  if (more > 0) warnings.push(`${more} more symlinks do not resolve inside the repo, ignored`)
   return [...found].sort()
 }
 
@@ -198,9 +207,9 @@ async function walkPatterns(
   found: Set<string>,
   budget: GlobBudget,
   warnings: string[],
+  links: { seen: number; ignored: number },
 ): Promise<void> {
   const visited = new Set<string>()
-  let resolved = 0
   for (const pattern of positives) {
     const prefixLength = pattern.segments.findIndex((s) => isGlob(s))
     const prefix = prefixLength === -1 ? pattern.segments : pattern.segments.slice(0, prefixLength)
@@ -235,16 +244,17 @@ async function walkPatterns(
         const childLogical = [...logical, entry.name]
         let childReal = posix.join(real, entry.name)
         if (entry.type === "symlink") {
+          if (++links.seen > DISCOVERY_LIMITS.dirs) {
+            warnings.push(`stopped after ${DISCOVERY_LIMITS.dirs} symlinks`)
+            return
+          }
           const target = await fs.realpath(childReal)
           if (target === undefined) {
-            warnings.push(
-              `${clean(childLogical.join("/"))} is a symlink that does not resolve inside the repo, ignored`,
-            )
+            if (++links.ignored <= DISCOVERY_LIMITS.symlinkWarnings)
+              warnings.push(
+                `${clean(childLogical.join("/"))} is a symlink that does not resolve inside the repo, ignored`,
+              )
             continue
-          }
-          if (++resolved > DISCOVERY_LIMITS.dirs) {
-            warnings.push(`stopped after resolving ${DISCOVERY_LIMITS.dirs} symlinks`)
-            return
           }
           childReal = target
         }
@@ -279,9 +289,9 @@ async function classify(
   const healthcheck = healthcheckPath(dockerText, port)
   if (healthcheck) return { ...app, health: healthcheck }
 
-  const pages = framework === "next" ? await nextPages(fs, dir) : "yes"
-  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework) && pages === "yes")
-  if (isWeb) return app
+  const pages = framework === "next" ? await nextPages(fs, dir) : "/"
+  const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework))
+  if (isWeb && pages.startsWith("/")) return { ...app, health: pages }
 
   const route = await findHealthRoute(fs, dir)
   if (route) return { ...app, health: route }
@@ -290,9 +300,11 @@ async function classify(
       ? "this Next app is too big to tell whether it renders pages"
       : pages === "no"
         ? "this Next app has route handlers but no pages, and no /health or /healthz route"
-        : framework
-          ? `no /health or /healthz route found in this ${framework} API`
-          : "could not tell if this is a web app or an API"
+        : pages === "dynamic"
+          ? "this Next app has only dynamic pages, and no /health or /healthz route"
+          : framework
+            ? `no /health or /healthz route found in this ${framework} API`
+            : "could not tell if this is a web app or an API"
   return { ...app, health: null, healthReason: `${why}; set health to a route that returns 2xx` }
 }
 
@@ -331,38 +343,61 @@ async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
   return ["js", "mjs", "cjs", "ts", "mts"].some((ext) => names.has(`next.config.${ext}`))
 }
 
-/** Whether a Next app renders pages; `pages/api` alone does not count, "unknown" when the tree is too big. */
-async function nextPages(fs: WorkspaceFs, dir: string): Promise<"yes" | "no" | "unknown"> {
+/**
+ * A static page the Next app renders, `/` when it has one, else the shortest; "dynamic" when every page takes a
+ * parameter, "no" when it has only route handlers or `pages/api`, "unknown" when the tree is too big to tell.
+ * Without an app or pages directory the app is taken to serve `/`.
+ */
+async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
+  const routes: string[][] = []
   let sawRouter = false
-  for (const base of ["pages", "src/pages"]) {
-    const entries = await fs.list(posix.join(dir, base))
-    if (entries === undefined) continue
-    sawRouter = true
-    if (entries.some((e) => e.name !== "api")) return "yes"
-  }
+  let sawDynamic = false
   let dirs = DISCOVERY_LIMITS.healthDirs
   let exhausted = false
-  const walk = async (path: string, depth: number): Promise<boolean> => {
+  const walk = async (path: string, route: string[], router: "app" | "pages", depth: number): Promise<void> => {
     if (dirs-- <= 0) {
       exhausted = true
-      return false
+      return
     }
     for (const entry of (await fs.list(path)) ?? []) {
-      if (entry.type === "file" && /^page\.(?:[jt]sx?|mdx?)$/.test(entry.name)) return true
-      if (entry.type === "dir" && depth < 8 && !SKIP_DIRS.has(entry.name)) {
-        if (await walk(posix.join(path, entry.name), depth + 1)) return true
+      if (entry.type === "file") {
+        const base = entry.name.replace(/\.(?:[cm]?[jt]sx?|mdx?)$/, "")
+        if (base === entry.name) continue
+        if (router === "app") {
+          if (base === "page") routes.push(route)
+        } else if (base.includes("[")) sawDynamic = true
+        else if (!base.startsWith("_") && base !== "404" && base !== "500")
+          routes.push(base === "index" ? route : [...route, base])
+        continue
       }
+      if (entry.type !== "dir" || depth >= 8 || SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue
+      const name = entry.name
+      if (router === "pages" && depth === 0 && name === "api") continue
+      if (router === "app" && (name.startsWith("_") || /^\(\.+\)/.test(name))) continue
+      if (name.includes("[")) {
+        sawDynamic = true
+        continue
+      }
+      const next = (router === "app" && /^\(.*\)$/.test(name)) || name.startsWith("@") ? route : [...route, name]
+      await walk(posix.join(path, name), next, router, depth + 1)
     }
-    return false
   }
-  for (const base of ["app", "src/app"]) {
-    const appDir = posix.join(dir, base)
-    if ((await fs.list(appDir)) === undefined) continue
+  for (const [base, router] of [
+    ["pages", "pages"],
+    ["src/pages", "pages"],
+    ["app", "app"],
+    ["src/app", "app"],
+  ] as const) {
+    const root = posix.join(dir, base)
+    if ((await fs.list(root)) === undefined) continue
     sawRouter = true
-    if (await walk(appDir, 0)) return "yes"
+    await walk(root, [], router, 0)
   }
+  if (!sawRouter) return "/"
+  const best = routes.sort((a, b) => a.length - b.length || a.join("/").localeCompare(b.join("/")))[0]
+  if (best) return `/${best.join("/")}`
   if (exhausted) return "unknown"
-  return sawRouter ? "no" : "yes"
+  return sawDynamic ? "dynamic" : "no"
 }
 
 async function findDockerfile(fs: WorkspaceFs, dir: string, names: string[]): Promise<string | undefined> {
