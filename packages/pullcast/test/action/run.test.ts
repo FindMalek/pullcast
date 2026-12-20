@@ -32,12 +32,18 @@ export default definePreview({
 })
 `
 
-function workspace(t: { after: (fn: () => void) => void }) {
+function workspace(t: { after: (fn: () => void) => void }, config = CONFIG, headRepo = "octo/site") {
   const dir = mkdtempSync(join(tmpdir(), "pullcast-action-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  writeFileSync(join(dir, "pullcast.config.ts"), CONFIG)
+  writeFileSync(join(dir, "pullcast.config.ts"), config)
   const event = join(dir, "event.json")
-  writeFileSync(event, JSON.stringify({ number: 7, pull_request: { number: 7, head: { sha: SHA, ref: "feature/x" } } }))
+  writeFileSync(
+    event,
+    JSON.stringify({
+      number: 7,
+      pull_request: { number: 7, head: { sha: SHA, ref: "feature/x", repo: { full_name: headRepo } } },
+    }),
+  )
   return {
     GITHUB_WORKSPACE: dir,
     GITHUB_EVENT_PATH: event,
@@ -121,4 +127,102 @@ test("a newer push drops the run's results instead of failing it", async (t) => 
 test("a run without the inputs says which one is missing", async (t) => {
   const env = { ...workspace(t), PULLCAST_INSTANCE_ID: "" }
   await assert.rejects(runAction(env, { ...fakeServer(), log: quiet }), /instance-id/)
+})
+
+/** A config whose one app has exactly these function fields. */
+const withFields = (fields: string) => `import { definePreview } from "pullcast"
+
+export default definePreview({
+  provider: "keep",
+  apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, fields: [${fields}] } },
+})
+`
+
+async function postedFields(t: { after: (fn: () => void) => void }, fields: string, deps: object = {}) {
+  const server = fakeServer()
+  const outcome = await runAction(workspace(t, withFields(fields)), {
+    ...server,
+    sleep: async () => {},
+    log: quiet,
+    ...deps,
+  })
+  assert.equal(outcome, "posted")
+  return server.posted[0]!.apps.web!.fields
+}
+
+test("a bad field is normalized so it never sinks the good one next to it", async (t) => {
+  const fields = await postedFields(
+    t,
+    `() => [{ label: "Good", value: "fine" }],
+    () => [{ label: "Lines", value: "a\\nb\\r\\nc\\td" }],
+    () => [{ label: "Empty", value: "" }],
+    () => [{ label: "Sneaky", value: "<!<!----x\\u202eevil\\ud800ok" }],
+    () => { throw new Error("") },
+    () => { throw new Error("first\\nsecond") },
+    () => [{ label: "", value: "no label" }]`,
+  )
+  assert.deepEqual(fields, [
+    { label: "Good", value: "fine" },
+    { label: "Lines", value: "a b c d" },
+    { label: "Empty", value: "(empty)" },
+    { label: "Sneaky", value: "xevilok" },
+    { label: "Field error", value: "the field function threw" },
+    { label: "Field error", value: "first second" },
+    { label: "(no label)", value: "no label" },
+  ])
+})
+
+test("fields are clipped by UTF-16 length without splitting a surrogate pair", async (t) => {
+  const fields = await postedFields(
+    t,
+    `() => [
+      { label: "x".repeat(70), value: "😀".repeat(150) },
+      { label: "odd", value: "a" + "😀".repeat(150) },
+    ]`,
+  )
+  assert.equal(fields[0]!.label, "x".repeat(60))
+  assert.equal(fields[0]!.value, "😀".repeat(100))
+  assert.equal(fields[1]!.value, `a${"😀".repeat(99)}`)
+})
+
+test("a field function that never settles times out as a field error", async (t) => {
+  const fields = await postedFields(t, `() => new Promise(() => {}), () => [{ label: "After", value: "still runs" }]`, {
+    fieldTimeoutMs: 20,
+  })
+  assert.deepEqual(fields, [
+    { label: "Field error", value: "the field function did not finish in 20 ms" },
+    { label: "After", value: "still runs" },
+  ])
+})
+
+test("capping at 20 fields keeps the field errors", async (t) => {
+  const fields = await postedFields(
+    t,
+    `() => Array.from({ length: 22 }, (_, i) => ({ label: "n" + i, value: "v" })), () => { throw new Error("late") }`,
+  )
+  assert.equal(fields.length, 20)
+  assert.deepEqual(fields.at(-1), { label: "Field error", value: "late" })
+  assert.equal(fields[18]!.label, "n18")
+})
+
+test("only pull_request events run", async (t) => {
+  const env = { ...workspace(t), GITHUB_EVENT_NAME: "pull_request_target" }
+  await assert.rejects(runAction(env, { ...fakeServer(), log: quiet }), /pull_request/)
+})
+
+test("a fork pr, or a job without id-token: write, is skipped with a notice before any request", async (t) => {
+  const notices: string[] = []
+  const log = { info: (m: string) => notices.push(m), warn: (m: string) => notices.push(m) }
+  const calls: string[] = []
+  const fetch = async (input: string | URL | Request) => {
+    calls.push(String(input))
+    return new Response("{}")
+  }
+  const fork = await runAction(workspace(t, CONFIG, "evil/site"), { ...fakeServer(), fetch, log })
+  assert.equal(fork, "skipped")
+  const noOidc = await runAction(workspace(t), { fetch, log })
+  assert.equal(noOidc, "skipped")
+  assert.deepEqual(calls, [])
+  assert.match(notices.join("\n"), /fork/)
+  assert.match(notices.join("\n"), /id-token: write/)
 })

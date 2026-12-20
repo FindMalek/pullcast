@@ -18,9 +18,13 @@ export interface RunDeps {
   idToken?: (audience: string) => Promise<string>
   sleep?: (ms: number) => Promise<void>
   log?: { info: (message: string) => void; warn: (message: string) => void }
+  /** How long one function field may run; the default is 30 s. */
+  fieldTimeoutMs?: number
 }
 
-export type RunOutcome = "posted" | "stale" | "nothing"
+export type RunOutcome = "posted" | "stale" | "nothing" | "skipped"
+
+const FIELD_TIMEOUT_MS = 30_000
 
 const PLUGIN_NOT_YET = { label: "Not yet", text: "the action does not run browser plugins yet" }
 
@@ -37,11 +41,32 @@ function resolveOwnModules(): void {
   hooked = true
   registerHooks({
     resolve: (specifier, context, next) =>
-      specifier in OWN_MODULES ? { url: OWN_MODULES[specifier]!, shortCircuit: true } : next(specifier, context),
+      Object.hasOwn(OWN_MODULES, specifier)
+        ? { url: OWN_MODULES[specifier]!, shortCircuit: true }
+        : next(specifier, context),
   })
 }
 
-const clip = (text: string, max: number): string => ([...text].length > max ? [...text].slice(0, max).join("") : text)
+const LINE_BREAKS = /\r\n|[\r\n\t\v\f\u0085\u2028\u2029]/g
+// What the contract's free-text check refuses: control and bidi characters, and lone surrogates.
+const UNSAFE =
+  /[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/gu
+
+/**
+ * Makes field text pass the contract check instead of failing the whole post: line breaks become spaces, control and
+ * bidi characters, lone surrogates and `<!--` go, and the text is cut to `max` UTF-16 units, the validator's measure,
+ * without splitting a pair. Empty text gets `fallback`.
+ */
+function safeText(input: string, max: number, fallback: string): string {
+  let out = input.replace(LINE_BREAKS, " ").replace(UNSAFE, "")
+  while (out.includes("<!--")) out = out.replaceAll("<!--", "")
+  out = out.trim()
+  if (out.length > max) {
+    out = out.slice(0, max)
+    if (/[\ud800-\udbff]$/.test(out)) out = out.slice(0, -1)
+  }
+  return out || fallback
+}
 
 function required(env: Record<string, string | undefined>, name: string, input: string): string {
   const value = env[name]
@@ -49,28 +74,54 @@ function required(env: Record<string, string | undefined>, name: string, input: 
   return value
 }
 
-/** Runs one app's function fields; a field that throws shows its error instead of failing the run. */
-async function runFields(fns: unknown[], ctx: FieldContext): Promise<ActionField[]> {
+const FIELD_ERROR = "Field error"
+
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the field function did not finish in ${ms} ms`)), ms)
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Keeps the first fields up to the cap, but never drops an error to make room. */
+function cap(fields: ActionField[]): ActionField[] {
+  if (fields.length <= LIMITS.fieldsPerApp) return fields
+  const errors = fields.filter((f) => f.label === FIELD_ERROR).slice(0, LIMITS.fieldsPerApp)
+  let room = LIMITS.fieldsPerApp - errors.length
+  return fields.filter((f) => (f.label === FIELD_ERROR ? errors.includes(f) : room-- > 0))
+}
+
+/** Runs one app's function fields; a field that throws or hangs shows its error instead of failing the run. */
+async function runFields(fns: unknown[], ctx: FieldContext, timeoutMs: number): Promise<ActionField[]> {
   const fields: ActionField[] = []
   for (const fn of fns) {
     try {
-      const out = (await (fn as (ctx: FieldContext) => unknown)(ctx)) as FieldInput[]
+      const out = (await withTimeout(
+        Promise.resolve().then(() => (fn as (ctx: FieldContext) => unknown)(ctx)),
+        timeoutMs,
+      )) as FieldInput[]
       if (!Array.isArray(out)) throw new Error("a field function must return an array of fields")
       for (const field of out) {
         if (typeof field?.label !== "string" || typeof field.value !== "string") {
           throw new Error("each field needs a string label and value")
         }
         fields.push({
-          label: clip(field.label, LIMITS.fieldLabel),
-          value: clip(field.value, LIMITS.fieldValue),
+          label: safeText(field.label, LIMITS.fieldLabel, "(no label)"),
+          value: safeText(field.value, LIMITS.fieldValue, "(empty)"),
           ...(field.secret === true ? { secret: true } : {}),
         })
       }
     } catch (error) {
-      fields.push({ label: "Field error", value: clip(error instanceof Error ? error.message : String(error), 200) })
+      const message = error instanceof Error ? error.message : String(error)
+      fields.push({ label: FIELD_ERROR, value: safeText(message, LIMITS.fieldValue, "the field function threw") })
     }
   }
-  return fields.slice(0, LIMITS.fieldsPerApp)
+  return cap(fields)
 }
 
 /**
@@ -81,11 +132,22 @@ export async function runAction(env: Record<string, string | undefined>, deps: R
   const log = deps.log ?? { info: console.info, warn: console.warn }
   const serverUrl = required(env, "PULLCAST_SERVER_URL", "server-url")
   const instanceId = required(env, "PULLCAST_INSTANCE_ID", "instance-id")
+  if (env.GITHUB_EVENT_NAME !== "pull_request")
+    throw new Error(`run the action on pull_request, not ${env.GITHUB_EVENT_NAME ?? "an unknown event"}`)
   const event = JSON.parse(readFileSync(required(env, "GITHUB_EVENT_PATH", "the event file"), "utf8")) as {
-    pull_request?: { number?: number; head?: { sha?: string; ref?: string } }
+    pull_request?: { number?: number; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null } }
   }
   const pr = event.pull_request
   if (!pr?.number || !pr.head?.sha || !pr.head.ref) throw new Error("run the action on a pull_request event")
+  // A fork's pull_request run gets no OIDC token, and its code shouldn't hold one anyway.
+  if (pr.head.repo?.full_name !== env.GITHUB_REPOSITORY) {
+    log.info("::notice::pullcast: skipped, this pull request comes from a fork")
+    return "skipped"
+  }
+  if (!deps.idToken && !(env.ACTIONS_ID_TOKEN_REQUEST_URL && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN)) {
+    log.info("::notice::pullcast: skipped, the job has no OIDC token; give it permissions: id-token: write")
+    return "skipped"
+  }
   const target = {
     repo: {
       id: Number(required(env, "GITHUB_REPOSITORY_ID", "GITHUB_REPOSITORY_ID")),
@@ -127,7 +189,11 @@ export async function runAction(env: Record<string, string | undefined>, deps: R
     const fns = (loaded.default?.apps?.[name]?.fields ?? []).filter((f) => typeof f === "function")
     if (fns.length !== wanted) throw new Error(`${CONFIG_FILE} changed while it was read (${name} fields)`)
     apps[name] = {
-      fields: await runFields(fns, { url: live.url, pr: target.pr, sha: target.sha, branch: pr.head.ref }),
+      fields: await runFields(
+        fns,
+        { url: live.url, pr: target.pr, sha: target.sha, branch: pr.head.ref },
+        deps.fieldTimeoutMs ?? FIELD_TIMEOUT_MS,
+      ),
       plugins: app.plugins.map((plugin) => ({ plugin: plugin.name, items: [PLUGIN_NOT_YET] })),
     }
   }
