@@ -224,8 +224,12 @@ export function readIdChanges(db: DatabaseSync): Set<string> {
   return new Set(row ? (JSON.parse(String(row.value)) as string[]) : [])
 }
 
-export function clearIdChanges(db: DatabaseSync): void {
-  db.prepare("DELETE FROM meta WHERE key = ?").run(ID_CHANGED_KEY)
+/** Drops the flags of entries no longer saved; a kept entry keeps its id, so its flag still holds. */
+export function clearIdChanges(db: DatabaseSync, kept: Allowlist): void {
+  const keys = new Set(kept.entries.map((e) => `${e.kind}:${e.id}`))
+  const changed = readIdChanges(db)
+  const left = [...changed].filter((k) => keys.has(k))
+  if (left.length !== changed.size) writeMeta(db, ID_CHANGED_KEY, left)
 }
 
 function recordIdChange(db: DatabaseSync, allow: Allowlist, repo: RepoRef): void {

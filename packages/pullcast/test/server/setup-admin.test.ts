@@ -749,7 +749,8 @@ test("allowlist entries are pinned to GitHub ids when saved, and a renamed one i
   const squatter = await signedPush(env, "rn-2", { id: 91, name: "shop", owner: { login: "friend", id: 3003 } })
   assert.equal(squatter.status, 204, "a new repo on the old name gets nothing")
   html = await (await env.get("/admin", session)).text()
-  assert.match(html, /renamed to <code>friend\/store<\/code>/)
+  assert.match(html, /renamed to <code>friend\/store<\/code>; another repo now has this name<\/td>/)
+  assert.doesNotMatch(html, /remove and re-add/, "re-adding the name would pin the other repo")
 })
 
 test("a list saved before ids allows nothing and asks to be saved again", async (t) => {
@@ -832,6 +833,36 @@ test("a GitHub failure during a lookup says try again, keeps what was typed, and
   )
 })
 
+test("a lookup GitHub can't answer is a try again, and only a 404 reads as not found", async (t) => {
+  let installations: () => Response = () => json({ message: "down" }, 500)
+  const env = await boot(t, {}, [
+    (url) => {
+      if (url.pathname === "/app/installations") return installations()
+      if (/^\/repos\/acme\/(gone|broken)\/installation$/.test(url.pathname)) return json({ id: 5 })
+      if (url.pathname === "/repos/acme/gone") return json({ message: "Not Found" }, 404)
+      if (url.pathname === "/repos/acme/broken") return json({ message: "Server Error" }, 503)
+      if (url.pathname === "/repos/acme/garbled/installation")
+        return new Response("<html>", { status: 200, headers: { "content-type": "application/json" } })
+      return undefined
+    },
+    githubRepo,
+  ])
+  const { csrf, sameOrigin } = await adminSession(env)
+  const save = async (allow: string) => (await env.post("/admin/allowlist", { csrf, allow }, sameOrigin)).text()
+  assert.match(await save("acme/gone"), /Could not find <code>acme\/gone<\/code>/)
+  assert.match(await save("acme/broken"), /GitHub didn't answer, try again/)
+  assert.match(await save("acme/garbled"), /GitHub didn't answer, try again/)
+  assert.match(await save("acme"), /GitHub didn't answer, try again/, "the account list failed")
+
+  installations = () =>
+    new Response(JSON.stringify([{ id: 5, account: { login: "acme", id: 1001, type: "Organization" } }]), {
+      status: 200,
+      headers: { "content-type": "application/json", link: '<https://evil.test/next>; rel="next"' },
+    })
+  assert.match(await save("later"), /GitHub didn't answer, try again/, "maybe on a page we could not read")
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)).status, 303)
+})
+
 test("a listed name that now has another id says to remove and re-add it", async (t) => {
   const env = await boot(t)
   const { csrf, session, sameOrigin } = await adminSession(env)
@@ -847,6 +878,17 @@ test("a listed name that now has another id says to remove and re-add it", async
     /<code>friend\/shop<\/code><\/td><td>repo<\/td><td>90<\/td><td>id changed, remove and re-add<\/td>/,
   )
   assert.match(html, /<code>acme<\/code><\/td><td>account<\/td><td>1001<\/td><td>id changed, remove and re-add<\/td>/)
+
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "friend/shop\nacme" }, sameOrigin)).status, 303)
+  assert.equal(
+    (await (await env.get("/admin", session)).text()).match(/id changed, remove and re-add/g)?.length,
+    2,
+    "an identical save keeps both flags",
+  )
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)).status, 303)
+  const after = await (await env.get("/admin", session)).text()
+  assert.match(after, /<code>acme<\/code><\/td><td>account<\/td><td>1001<\/td><td>id changed, remove and re-add<\/td>/)
+  assert.equal(after.match(/id changed/g)?.length, 1, "only the removed entry's flag is gone")
 })
 
 test("at most 20 new entries per save, and entries already saved don't count", async (t) => {

@@ -528,7 +528,9 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     })
     if (res.status === 404) throw new LookupError("missing")
     if (res.status !== 200) throw new LookupError("unavailable")
-    const installation = (await res.json().catch(() => undefined)) as { id?: unknown } | undefined
+    const installation = (await res.json().catch(() => {
+      throw new LookupError("unavailable")
+    })) as { id?: unknown } | null
     if (typeof installation?.id !== "number") throw new LookupError("missing")
     const timed: typeof fetch = (input, init) =>
       options.fetch(input, { ...init, signal: AbortSignal.timeout(TEST_TIMEOUT_MS) })
@@ -561,7 +563,12 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
         const now = seen[key]
         const note = [
           now && now !== e.name ? `renamed to <code>${escapeHtml(now)}</code>` : "",
-          changed.has(key) ? "id changed, remove and re-add" : "",
+          // Renamed, the old name now points elsewhere: re-adding it would pin that other one.
+          changed.has(key)
+            ? now && now !== e.name
+              ? `another ${e.kind} now has this name`
+              : "id changed, remove and re-add"
+            : "",
         ]
           .filter(Boolean)
           .join("; ")
@@ -578,7 +585,7 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
   }
 
   /** Account ids by lowercase login, from the App's installations: the App can only build where it is installed. */
-  async function installedAccounts(config: AppConfig): Promise<Map<string, number>> {
+  async function installedAccounts(config: AppConfig): Promise<{ ids: Map<string, number>; complete: boolean }> {
     const list = await listInstallations(config).catch(() => {
       throw new LookupError("unavailable")
     })
@@ -587,7 +594,7 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
       if (typeof i.account?.login === "string" && typeof i.account.id === "number")
         ids.set(i.account.login.toLowerCase(), i.account.id)
     }
-    return ids
+    return { ids, complete: list.complete }
   }
 
   /** Pins each name to its GitHub id; names already pinned keep their id, so a save never re-points them. */
@@ -608,14 +615,16 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
         message: `Add at most ${MAX_NEW_ENTRIES} new entries at a time; each is looked up on GitHub.`,
       }
     }
-    let accounts: Promise<Map<string, number>> | undefined
+    let accounts: ReturnType<typeof installedAccounts> | undefined
     const resolved = await Promise.all(
       fresh.map(async (w): Promise<AllowEntry | { name: string; kind: LookupError["kind"] }> => {
         try {
           if (w.kind === "account") {
             accounts ??= installedAccounts(config)
-            const id = (await accounts).get(w.name)
-            if (id === undefined) throw new LookupError("missing")
+            const { ids, complete } = await accounts
+            const id = ids.get(w.name)
+            // Not on the pages read is not proof it isn't installed.
+            if (id === undefined) throw new LookupError(complete ? "missing" : "unavailable")
             return { ...w, id }
           }
           const [owner, repo] = w.name.split("/") as [string, string]
@@ -726,7 +735,7 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     if (!pinned.ok) return dashboard(config, checked.session, `<p class="err">${pinned.message}</p>`, typed)
     saveSettings(secrets, { allow: pinned.allow })
     clearRefused(db)
-    clearIdChanges(db)
+    clearIdChanges(db, pinned.allow)
     log.info("allowed repos saved", { login: checked.session.login, entries: pinned.allow.entries.length })
     return redirect("/admin?saved=allowlist")
   })
