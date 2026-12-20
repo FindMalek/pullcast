@@ -1,6 +1,7 @@
 export { type AppSpecInput, appUrls, toAppSpec } from "./app-spec.ts"
 export * from "./define.ts"
 export {
+  ConfigBusyError,
   ConfigError,
   type ConfigValue,
   type EvaluateOptions,
