@@ -78,13 +78,14 @@ test("symlink copies share one compression and never hold the event loop", async
     gap = Math.max(gap, now - last)
     last = now
   }, 5)
-  let files: Awaited<ReturnType<typeof zipOf>>["files"]
+  let out: Awaited<ReturnType<typeof tarballToZip>>
   try {
-    files = (await zipOf(gz, { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } })).files
+    out = await tarballToZip(chunks(gz), { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } })
     await new Promise((resolve) => setTimeout(resolve, 20))
   } finally {
     clearInterval(timer)
   }
+  const files = unzip(out.archive)
   assert.equal(files.size, 8)
   assert.ok(files.get("copy6")?.data.equals(big))
   assert.ok(gap < 500, `event loop blocked for ${Math.round(gap)} ms`)
