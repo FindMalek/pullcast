@@ -139,6 +139,7 @@ const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (repo_id, pr_number, app)
   );
   `,
+  "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
   `
   ALTER TABLE preview_apps ADD COLUMN fields TEXT;
   `,
