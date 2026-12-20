@@ -101,23 +101,16 @@ jobs:
           if docker compose -f apps/server/compose.yaml config -q 2>/dev/null; then exit 1; fi
           if PULLCAST_SECRET_KEY=x docker compose -f apps/server/compose.yaml config -q 2>/dev/null; then exit 1; fi
           PULLCAST_SECRET_KEY=x PULLCAST_PUBLIC_URL=https://x.test docker compose -f apps/server/compose.yaml config -q
+          awk '/^```yaml title="compose.yaml"$/{f=1;next} f&&/^```$/{exit} f' apps/docs/content/docs/self-hosting/index.mdx \
+            | diff - apps/server/compose.yaml
       - run: docker build -f apps/server/Dockerfile -t pullcast-server .
       - name: Run and probe
+        run: .github/scripts/server-image-smoke.sh pullcast-server
+      - name: Compose up with the hardened settings
         run: |
-          docker run -d --name server -p 3000:3000 \
-            -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
-            -e PULLCAST_WEBHOOK_SECRET=dummy -e PULLCAST_PUBLIC_URL=http://127.0.0.1:3000 \
-            pullcast-server
-          for i in $(seq 1 30); do
-            test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy && break
-            sleep 1
-          done
-          test "$(docker inspect -f '{{.State.Health.Status}}' server)" = healthy
-          test "$(docker exec server id -u)" != 0
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/healthz)" = 200
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'x-github-event: ping' -H 'x-github-delivery: ci-1' -d '{}' http://127.0.0.1:3000/webhooks/github)" = 401
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/setup)" = 403
-          token=$(docker exec server cat /data/setup-token)
-          curl -fsS "http://127.0.0.1:3000/setup?token=$token" | grep -q 'name="manifest"'
-      - if: failure()
-        run: docker logs server
+          docker tag pullcast-server ghcr.io/findmalek/pullcast:edge
+          export PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" PULLCAST_PUBLIC_URL=http://127.0.0.1:3000
+          docker compose -f apps/server/compose.yaml up -d --pull never --wait --wait-timeout 60
+          curl -fsS http://127.0.0.1:3000/healthz
+          docker compose -f apps/server/compose.yaml stop
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose -f apps/server/compose.yaml ps -aq)")" = 0

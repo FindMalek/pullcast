@@ -15,7 +15,7 @@ export interface TemplateContext {
   pr: number
   sha: string
   branch: string
-  /** Preview URLs of the PR's apps by name. */
+  /** Preview URLs of the PR's apps by name: at least every app a template names. */
   apps: Record<string, string>
   /** JSON responses of this app's hooks, by hook name. */
   hooks?: Record<string, Record<string, unknown>>
@@ -27,7 +27,7 @@ const HOOK_KEY = /^hooks\.(afterDeploy)\.([A-Za-z0-9_]{1,64})$/
 
 export interface TemplateRules {
   scope: TemplateScope
-  /** This app's dependencies, for `{{apps.<name>.url}}`. */
+  /** Apps in the config, for `{{apps.<name>.url}}`. */
   apps: ReadonlySet<string>
   /** Hooks this app defines, for `{{hooks.<hook>.<key>}}` in fields. */
   hooks: ReadonlySet<string>
@@ -36,14 +36,16 @@ export interface TemplateRules {
 /** Returns the problem with a template string, or undefined when it is valid in `rules.scope`. */
 export function checkTemplate(text: string, rules: TemplateRules): string | undefined {
   const outside = text.replace(PLACEHOLDER, SENTINEL)
-  if (/\{\{|\}\}|\{\0|\0\}/.test(outside)) return "has an unclosed or malformed {{...}}"
+  if (/\{\{|\}\}/.test(outside)) return "has an unclosed or malformed {{...}}"
+  if (/\{\0|\0\}/.test(outside))
+    return 'has a { or } right next to a {{...}}, as in {"a":{{pr}}}; add a space: {"a": {{pr}} }'
   for (const [, raw] of text.matchAll(PLACEHOLDER)) {
     const key = raw!.trim()
     if (!key) return "has an empty {{}}"
     if (BASE_KEYS.has(key)) continue
     const app = APP_URL.exec(key)?.[1]
     if (app !== undefined) {
-      if (!rules.apps.has(app)) return `{{${key}}} names an app that is not in this app's dependsOn`
+      if (!rules.apps.has(app)) return `{{${key}}} names an app that is not in this config`
       continue
     }
     const hook = HOOK_KEY.exec(key)?.[1]
@@ -57,9 +59,20 @@ export function checkTemplate(text: string, rules: TemplateRules): string | unde
   return undefined
 }
 
+/** Apps whose preview URL a template reads through `{{apps.<name>.url}}`. */
+export function templateApps(text: string): string[] {
+  const names = new Set<string>()
+  for (const [, raw] of text.matchAll(PLACEHOLDER)) {
+    const app = APP_URL.exec(raw!.trim())?.[1]
+    if (app !== undefined) names.add(app)
+  }
+  return [...names]
+}
+
 /**
- * Fills a template that `checkTemplate` accepted. A hook key that the response lacks becomes an empty string.
- * Throws when the result would hold a line break or NUL, since values land in env lines and headers.
+ * Fills a template that `checkTemplate` accepted. A hook key that the response lacks becomes an empty string, and
+ * line breaks and NULs in a hook value are escaped as `\n`, `\r` and `\0`. Throws when the result would still
+ * hold one, since values land in env lines and headers.
  */
 export function renderTemplate(text: string, ctx: TemplateContext): string {
   const out = text.replace(PLACEHOLDER, (_match, raw: string) => fill(raw.trim(), ctx))
@@ -90,7 +103,8 @@ function fill(key: string, ctx: TemplateContext): string {
   if (hook) {
     const response = ctx.hooks && Object.hasOwn(ctx.hooks, hook[1]!) ? ctx.hooks[hook[1]!] : undefined
     const value = response && Object.hasOwn(response, hook[2]!) ? response[hook[2]!] : undefined
-    return value === undefined || value === null ? "" : typeof value === "string" ? value : JSON.stringify(value)
+    const text = value === undefined || value === null ? "" : typeof value === "string" ? value : JSON.stringify(value)
+    return text.replace(/[\0\r\n]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : "\\0"))
   }
   throw new Error(`{{${key}}} is not a known template`)
 }
