@@ -39,6 +39,8 @@ Functions are valid TypeScript, for example a function [field](/docs/fields), bu
 
 ## Which version is read
 
+The server reads configs once the orchestrator lands in M1:
+
 - Same-repo PRs read the config from the PR head, so a PR that adds or changes the config previews itself.
 - Fork PRs read it from the base branch, so a fork can't change what runs with your secrets. See [Security](/docs/security#fork-pull-requests).
 
