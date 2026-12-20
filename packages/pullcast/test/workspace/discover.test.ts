@@ -654,14 +654,53 @@ test("Next health sits under the app's basePath, or is left unset when basePath 
   assert.equal(await health('// basePath: "/old"\nexport default { basePath: "" }'), "/dashboard")
   for (const config of [
     "export default { basePath: process.env.BASE_PATH }",
-    "export default { basePath: `/${base}` }",
+    `export default { basePath: \`/\${base}\` }`,
     'export default { basePath: "docs" }',
     'const basePath = "/a"\nexport default { basePath }',
+    'export default { basePath: "/docs/" }',
+    'export default { basePath: "/docs", redirects: async () => [{ source: "/a", destination: "/b", basePath: false }] }',
   ]) {
     const result = await app(config)
     assert.equal(result?.health, null, config)
     assert.match(result?.healthReason ?? "", /basePath/, config)
   }
+})
+
+test("a basePath and page too long together for a health path leave health unset", async () => {
+  const base = `/${"b".repeat(199)}`
+  const result = (
+    await discoverApps(
+      memoryFs({
+        "package.json": nextApp("web"),
+        "next.config.mjs": `export default { basePath: "${base}" }`,
+        [`app/${"p".repeat(80)}/page.tsx`]: "",
+      }),
+    )
+  ).apps[0]
+  assert.equal(result?.health, null)
+  assert.match(result?.healthReason ?? "", /can't hold/)
+})
+
+test("an escaped slash outside strings doesn't open a comment that hides basePath", async () => {
+  const config = 'const trailing = /\\/*$/\nexport default { basePath: "/docs" }'
+  const result = (
+    await discoverApps(memoryFs({ "package.json": nextApp("web"), "next.config.mjs": config, "pages/index.tsx": "" }))
+  ).apps[0]
+  assert.equal(result?.health, "/docs")
+})
+
+test("a Dockerfile HEALTHCHECK wins over a Next basePath", async () => {
+  const result = (
+    await discoverApps(
+      memoryFs({
+        "package.json": nextApp("web"),
+        "next.config.mjs": 'export default { basePath: "/docs" }',
+        "pages/index.tsx": "",
+        Dockerfile: "FROM node\nEXPOSE 3000\nHEALTHCHECK CMD curl -f http://localhost:3000/healthz\n",
+      }),
+    )
+  ).apps[0]
+  assert.equal(result?.health, "/healthz")
 })
 
 test("Next page extensions ignore comments, and a second pageExtensions makes the list unknown", async () => {
