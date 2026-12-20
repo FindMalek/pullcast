@@ -2,7 +2,11 @@ import assert from "node:assert/strict"
 import { after, test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
 import { parseEnv } from "node:util"
-import { type DokployOptions, DokployProvider } from "../../../src/providers/dokploy/index.ts"
+import {
+  type DokployOptions,
+  DokployProvider,
+  type WebSocketWithHeaders,
+} from "../../../src/providers/dokploy/index.ts"
 import {
   ArchiveRejectedError,
   ArchiveTooLargeError,
@@ -491,7 +495,10 @@ test("streamLogs authenticates the socket and names the server, so it never fall
   const lines: string[] = []
   for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
   assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
-  assert.deepEqual(fake.sockets, [{ apiKey: fake.apiKey, serverId: "srv-previews" }])
+  assert.deepEqual(
+    fake.sockets.map(({ at: _, ...socket }) => socket),
+    [{ apiKey: fake.apiKey, serverId: "srv-previews" }],
+  )
   assert.deepEqual(fake.called("deployment.readLogs"), [])
 })
 
@@ -920,7 +927,7 @@ test("teardown after a restart tells a long name's containers from its sibling's
   await assert.rejects(make().teardown(one), /can't be told/)
 })
 
-test("streamLogs says so and stops when a polled log passes the 10,000 lines readLogs serves", {
+test("a polled log with a full window says so before any of its lines, then stops", {
   timeout: 10_000,
 }, async () => {
   const withoutKey = class extends WebSocket {
@@ -942,6 +949,261 @@ test("streamLogs says so and stops when a polled log passes the 10,000 lines rea
     if (lines.length === 10_000) fake.logs.set(row.logPath, fake.logs.get(row.logPath)! + numbered(10_000, 10_015))
   }
   assert.equal(lines.length, 10_001)
-  assert.equal(lines[9_999], "line 9999")
-  assert.match(lines.at(-1)!, /past the 10,000 lines Dokploy serves/)
+  assert.match(lines[0]!, /at least 10,000 lines/)
+  assert.equal(lines[1], "line 0")
+  assert.equal(lines.at(-1), "line 9999")
+})
+
+const numberedLines = (from: number, to: number) =>
+  Array.from({ length: to - from }, (_, i) => `line ${from + i}\n`).join("")
+
+const rejectedKey = class extends WebSocket {
+  constructor(url: URL) {
+    super(url)
+  }
+}
+
+test("a dropped log socket reconnects and skips the replayed lines, past 10,000 lines too", {
+  timeout: 10_000,
+}, async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  fake.logs.set(row.logPath, numberedLines(0, 10_005))
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) {
+    lines.push(line)
+    if (lines.length === 10_005) {
+      fake.dropSockets()
+      fake.appendLog(row.logPath, numberedLines(10_005, 10_015))
+    }
+    if (lines.length === 10_015) fake.drain()
+  }
+  assert.equal(lines.length, 10_016)
+  assert.equal(new Set(lines).size, 10_016)
+  assert.equal(lines[10_014], "line 10014")
+  assert.equal(lines.at(-1), "Docker Deployed: done")
+})
+
+test("a character split across two socket frames is decoded whole", async () => {
+  const bytes = new TextEncoder().encode("héllo\n")
+  const split = class extends EventTarget {
+    readonly CONNECTING = 0
+    readonly OPEN = 1
+    readyState = 1
+    binaryType = "blob"
+    constructor(_url: URL) {
+      super()
+      setTimeout(() => {
+        for (const part of [bytes.slice(0, 2), bytes.slice(2)])
+          this.dispatchEvent(new MessageEvent("message", { data: part.buffer }))
+      }, 1)
+    }
+    close() {
+      this.readyState = 3
+    }
+  }
+  const { fake, adapter } = await setup({ WebSocket: split as unknown as WebSocketWithHeaders })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, ["héllo"])
+})
+
+test("trailing blank lines come out the same from the socket and from polling", async () => {
+  const read = async (WebSocket?: typeof rejectedKey) => {
+    const { fake, adapter } = await setup(WebSocket ? { WebSocket } : {})
+    const app = await adapter.ensureApp(spec())
+    const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+    fake.drain()
+    fake.logs.set(fake.rows.at(-1)!.logPath, "a\n\nb\n\n\n")
+    const lines: string[] = []
+    for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+    return lines
+  }
+  assert.deepEqual(await read(), ["a", "", "b", "", ""])
+  assert.deepEqual(await read(rejectedKey), ["a", "", "b", "", ""])
+})
+
+test("a polled log of 9,999 lines has no note", { timeout: 10_000 }, async () => {
+  const { fake, adapter } = await setup({ WebSocket: rejectedKey })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.logs.set(fake.rows.at(-1)!.logPath, numberedLines(0, 9_999))
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.equal(lines.length, 9_999)
+  assert.equal(lines.at(-1), "line 9998")
+})
+
+test("a polled log that fills its window between polls gives the note, not shifted lines", {
+  timeout: 10_000,
+}, async () => {
+  const { fake, adapter } = await setup({ WebSocket: rejectedKey })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  fake.logs.set(row.logPath, numberedLines(0, 9_995))
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) {
+    lines.push(line)
+    if (lines.length === 9_995) fake.logs.set(row.logPath, fake.logs.get(row.logPath)! + numberedLines(9_995, 10_010))
+  }
+  assert.equal(lines.length, 9_996)
+  assert.match(lines.at(-1)!, /at least 10,000 lines/)
+})
+
+test("a socket that drops and then refuses the reconnect hands its count to polling", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) {
+    lines.push(line)
+    if (lines.length === 2) {
+      fake.refuseSockets = true
+      fake.dropSockets()
+      setTimeout(() => fake.drain(), 50)
+    }
+  }
+  assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
+})
+
+const fileLines = (text: string): string[] => {
+  const lines = text.split("\n")
+  if (lines.at(-1) === "") lines.pop()
+  return lines
+}
+
+async function followRunning(options: Partial<DokployOptions> = {}) {
+  const { fake, adapter } = await setup(options)
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  const lines: string[] = []
+  const done = (async () => {
+    for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  })()
+  return { fake, row, lines, done }
+}
+
+test("a socket that drops while the build-end check is in flight still delivers the last lines", async () => {
+  let armed = false
+  let server: FakeDokploy | undefined
+  let logPath = ""
+  const racing: typeof fetch = async (input, init) => {
+    if (armed && String(input).includes("deployment.all") && server) {
+      armed = false
+      server.dropSockets()
+      server.appendLog(logPath, "tail one\ntail two\n")
+      server.drain()
+      await sleep(15)
+    }
+    return fetch(input, init)
+  }
+  const { fake, row, lines, done } = await followRunning({ fetch: racing, pollMs: 20 })
+  server = fake
+  logPath = row.logPath
+  await until(() => lines.length >= 2, "first lines")
+  await sleep(50)
+  armed = true
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+})
+
+test("drops that each bring new lines never use up the reconnects", { timeout: 10_000 }, async () => {
+  const { fake, row, lines, done } = await followRunning()
+  let drops = 0
+  fake.appendLog(row.logPath, "chunk 0\n")
+  await until(() => lines.includes("chunk 0"), "chunk 0")
+  for (drops = 1; drops <= 8; drops++) {
+    fake.dropSockets()
+    fake.appendLog(row.logPath, `chunk ${drops}\n`)
+    await until(() => lines.includes(`chunk ${drops}`), `chunk ${drops}`)
+  }
+  fake.drain()
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+  assert.equal(fake.called("deployment.readLogs").length, 0, "fell back to polling")
+  assert.equal(fake.sockets.length, 9)
+})
+
+test("sockets that drop with nothing new reconnect five times with doubling waits, then poll", {
+  timeout: 10_000,
+}, async () => {
+  const { fake, row, lines, done } = await followRunning({ pollMs: 30 })
+  while (fake.called("deployment.readLogs").length === 0) {
+    await until(() => fake.openSockets > 0 || fake.called("deployment.readLogs").length > 0, "a socket")
+    await sleep(10)
+    fake.dropSockets()
+  }
+  fake.drain()
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+  assert.equal(fake.sockets.length, 6)
+  // pollMs, then twice that each time: 30, 60, 120, 240, 480 ms, less a little timer slack.
+  for (let i = 1; i < fake.sockets.length; i++) {
+    const gap = fake.sockets[i]!.at - fake.sockets[i - 1]!.at
+    assert.ok(gap >= 30 * 2 ** (i - 1) - 5, `reconnect ${i} came after ${gap} ms`)
+  }
+})
+
+test("a last line without a line break is kept when the build ends", async () => {
+  const { fake, row, lines, done } = await followRunning()
+  await until(() => lines.length >= 2, "first lines")
+  fake.drain()
+  fake.appendLog(row.logPath, "last words")
+  await done
+  assert.equal(lines.at(-1), "last words")
+})
+
+test("bytes of an unfinished character at the end of the log come out as a replacement character", async () => {
+  const cut = class extends EventTarget {
+    readonly CONNECTING = 0
+    readonly OPEN = 1
+    readyState = 1
+    binaryType = "blob"
+    constructor(_url: URL) {
+      super()
+      const bytes = new Uint8Array([...new TextEncoder().encode("ok\n"), 0xc3])
+      setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: bytes.buffer })), 1)
+    }
+    close() {
+      this.readyState = 3
+    }
+  }
+  const { fake, adapter } = await setup({ WebSocket: cut as unknown as WebSocketWithHeaders })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, ["ok", "\uFFFD"])
+})
+
+test("an unhealthy build stops the preview, so a restart can't boot the broken latest image, until a good build", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+  await adapter.deploy(app, { sha: sha("b"), archive: zip("crashes on boot") })
+  fake.drain()
+  assert.equal(await adapter.afterUnhealthy(app), "stopped")
+  assert.deepEqual(
+    fake.called("application.stop").map((c) => c.body),
+    [{ applicationId: app.id }],
+  )
+  assert.deepEqual(await adapter.snapshotContainers(app), [])
+  await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
 })

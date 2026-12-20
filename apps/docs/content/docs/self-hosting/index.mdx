@@ -9,7 +9,7 @@ description: Run the Pullcast server as one Docker container next to your provid
   still change before then.
 </Callout>
 
-Pullcast is one container: webhook receiver, queue, orchestrator, admin page and, from M2, the live log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
+Pullcast is one container: webhook receiver, queue, admin page and, from M1, the orchestrator, then from M2 the live log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
 
 ## Requirements
 
@@ -97,7 +97,8 @@ The image runs as the unprivileged `node` user (uid 1000), keeps its database in
 2. Open `/setup?token=<token>`. Without the token, `/setup` refuses. To create the App under an organization, enter its login on that page.
 3. Click **Create the GitHub App**, then confirm on GitHub. The [GitHub App](/docs/self-hosting/github-app) is created in one click and its credentials come back to the server, encrypted at rest. `/setup` is closed for good after that.
 4. Install the App on your repos from the link on the next page.
-5. Sign in at `/admin` with GitHub and add the Dokploy connection: URL and API key, then **Test connection**. The optional `serverId`, the wildcard domain and the repo allowlist come with the orchestrator.
+5. Sign in at `/admin` with GitHub and add the Dokploy connection: URL and API key, then **Test connection**. Set the wildcard preview domain and an optional `serverId`.
+6. Add your repos to **Allowed repos** on `/admin`, as `owner/repo` or a whole `owner`. The list starts empty, and an empty list allows nothing.
 
 From then on the admin page needs GitHub sign-in as the App owner, or a login in `PULLCAST_ADMINS`.
 

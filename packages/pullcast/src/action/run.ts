@@ -45,11 +45,7 @@ function pluginItems(name: string, url: string): ActionPluginItem[] {
     return [
       {
         label: "QR error",
-        text: safeText(
-          describe(error),
-          LIMITS.itemText,
-          "the QR code could not be made",
-        ),
+        text: safeText(describe(error), LIMITS.itemText, "the QR code could not be made"),
       },
     ]
   }
@@ -70,9 +66,7 @@ function resolveOwnModules(): void {
   hooked = true
   registerHooks({
     resolve: (specifier, context, next) =>
-      hasOwn(OWN_MODULES, specifier)
-        ? { url: OWN_MODULES[specifier]!, shortCircuit: true }
-        : next(specifier, context),
+      hasOwn(OWN_MODULES, specifier) ? { url: OWN_MODULES[specifier]!, shortCircuit: true } : next(specifier, context),
   })
 }
 
