@@ -22,7 +22,7 @@ const token = await core.getIDToken(`pullcast:${instanceId}`)
 
 ## The Action
 
-`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. Chromium plugins do not run yet and post a "Not yet" item.
+`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. `qr()` posts a PNG QR code of the app's preview URL (built with `uqr`, which has no dependencies, error correction level M, and written as a PNG in `src/action/qr.ts`). The item's text is the URL, cut to 200 characters with a trailing `…` when longer; the code always holds the whole URL, and a URL too long to encode posts a `QR error` item instead. Each plugin may appear once per app; Chromium plugins do not run yet and post a "Not yet" item.
 
 One bad field never fails the run. A function that throws, or runs past 30 s, shows as a `Field error` field, and errors are kept when the app's fields are cut to 20. Labels and values are made to pass the validator: line breaks become spaces, control and bidi characters, lone surrogates and `<!--` are dropped, text is cut to the limit in UTF-16 units, and empty text becomes `(no label)` or `(empty)`.
 

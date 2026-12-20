@@ -5,11 +5,13 @@ import { pathToFileURL } from "node:url"
 import {
   type ActionAppResult,
   type ActionField,
+  type ActionPluginItem,
   createActionClient,
   githubIdToken,
   LIMITS,
 } from "../action-contract/index.ts"
 import { CONFIG_FILE, evaluateConfig, type FieldContext, type FieldInput, validateConfig } from "../config/index.ts"
+import { qrPng } from "./qr.ts"
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -27,6 +29,31 @@ export type RunOutcome = "posted" | "stale" | "nothing" | "skipped"
 const FIELD_TIMEOUT_MS = 30_000
 
 const PLUGIN_NOT_YET = { label: "Not yet", text: "the action does not run browser plugins yet" }
+
+/** `qr()` needs no browser, so it runs here; the rest wait for Chromium. */
+function pluginItems(name: string, url: string): ActionPluginItem[] {
+  if (name !== "qr") return [PLUGIN_NOT_YET]
+  try {
+    const image = { contentType: "image/png" as const, base64: qrPng(url).toString("base64") }
+    // A url past the item limit is cut in the text, with an ellipsis to say so; the code itself holds all of it.
+    const text =
+      url.length > LIMITS.itemText
+        ? `${safeText(url, LIMITS.itemText - 1, "preview URL")}…`
+        : safeText(url, LIMITS.itemText, "preview URL")
+    return [{ label: "QR code", text, image }]
+  } catch (error) {
+    return [
+      {
+        label: "QR error",
+        text: safeText(
+          error instanceof Error ? error.message : String(error),
+          LIMITS.itemText,
+          "the QR code could not be made",
+        ),
+      },
+    ]
+  }
+}
 
 // The config may import only "pullcast" and "pullcast/plugins" (the evaluator refuses anything else), so those two
 // resolve to this copy of the package even when the repo has not installed it.
@@ -186,15 +213,16 @@ export async function runAction(env: Record<string, string | undefined>, deps: R
       log.info(`${name} is ${live?.status ?? "not in the preview"}; skipped`)
       continue
     }
+    const url = live.url
     const fns = (loaded.default?.apps?.[name]?.fields ?? []).filter((f) => typeof f === "function")
     if (fns.length !== wanted) throw new Error(`${CONFIG_FILE} changed while it was read (${name} fields)`)
     apps[name] = {
       fields: await runFields(
         fns,
-        { url: live.url, pr: target.pr, sha: target.sha, branch: pr.head.ref },
+        { url, pr: target.pr, sha: target.sha, branch: pr.head.ref },
         deps.fieldTimeoutMs ?? FIELD_TIMEOUT_MS,
       ),
-      plugins: app.plugins.map((plugin) => ({ plugin: plugin.name, items: [PLUGIN_NOT_YET] })),
+      plugins: app.plugins.map((plugin) => ({ plugin: plugin.name, items: pluginItems(plugin.name, url) })),
     }
   }
   if (Object.keys(apps).length === 0) {
