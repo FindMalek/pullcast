@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite"
 import type { AppStatus, SkipReason } from "../comment/index.ts"
 import type { AppRef, DeployRef } from "../providers/index.ts"
+import { transaction } from "../server/db.ts"
 import type { AppConfig } from "./types.ts"
 
 export interface PrRow {
@@ -331,6 +332,35 @@ export function createStore(db: DatabaseSync, now: () => number) {
         objects.check_run_id ?? null,
         objects.deployment_id ?? null,
       )
+    },
+    hasOpenPr(repoId: number): boolean {
+      return one("SELECT 1 AS ok FROM pull_requests WHERE repo_id = ? AND open = 1 LIMIT 1", repoId) !== undefined
+    },
+    /** Stores the Action's results only while `sha` is still the open PR's head; false once a push moved it on. */
+    saveActionResults(repoId: number, pr: number, sha: string, results: Record<string, unknown>): boolean {
+      return transaction(db, () => {
+        const current = one(
+          "SELECT 1 AS ok FROM pull_requests WHERE repo_id = ? AND pr_number = ? AND head_sha = ? AND open = 1",
+          repoId,
+          pr,
+          sha,
+        )
+        if (!current) return false
+        for (const [app, result] of Object.entries(results)) {
+          run(
+            `INSERT INTO action_results (repo_id, pr_number, app, sha, result, received_at) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (repo_id, pr_number, app) DO UPDATE SET
+               sha = excluded.sha, result = excluded.result, received_at = excluded.received_at`,
+            repoId,
+            pr,
+            app,
+            sha,
+            JSON.stringify(result),
+            now(),
+          )
+        }
+        return true
+      })
     },
     timer(key: string): number | undefined {
       return one<{ job_id: number }>("SELECT job_id FROM timers WHERE key = ?", key)?.job_id
