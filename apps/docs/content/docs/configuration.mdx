@@ -39,6 +39,8 @@ Functions are valid TypeScript, for example a function [field](/docs/fields), bu
 
 ## Which version is read
 
+The server reads configs once the orchestrator lands in M1:
+
 - Same-repo PRs read the config from the PR head, so a PR that adds or changes the config previews itself.
 - Fork PRs read it from the base branch, so a fork can't change what runs with your secrets. See [Security](/docs/security#fork-pull-requests).
 
@@ -46,7 +48,7 @@ Functions are valid TypeScript, for example a function [field](/docs/fields), bu
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | `string` | required | Name of a provider connection on your server that allows this repo. |
+| `provider` | `string` | required | Name of a provider connection on your server. Whether this repo may deploy at all is the server's [allowlist](/docs/security#connection-allowlist). |
 | `apps` | `Record<string, App>` | required | The apps to preview. See [Apps](/docs/apps). |
 | `skip.drafts` | `boolean` | `true` | Skip draft PRs until they are marked ready. |
 | `skip.bots` | `boolean` | `true` | Skip PRs opened by bots (Dependabot, Renovate). |
@@ -67,11 +69,26 @@ String values can use `{{...}}` templates, filled in per PR:
 | `{{pr}}` | The PR number |
 | `{{sha}}` / `{{shortSha}}` | The commit being deployed, full or 7 characters |
 | `{{branch}}` | The head branch name |
-| `{{apps.<name>.url}}` | Another app's preview URL for the same PR |
-| `{{hooks.<hook>.<key>}}` | A key from a hook's JSON response (M2) |
+| `{{apps.<name>.url}}` | The preview URL of any app in the config, for the same PR |
+| `{{hooks.afterDeploy.<key>}}` | A key from the `afterDeploy` hook's JSON response, in fields only (M2) |
 
-Unknown keys fail validation, so a typo is caught when the config is read, not at deploy time.
+Unknown keys fail validation, so a typo is caught when the config is read, not at deploy time. Templates work in env values, field values, hook paths and hook header values. Put a space between a `{{...}}` and a brace next to it: `{"a": {{pr}} }`, not `{"a":{{pr}}}`. Commands (`healthCheck.command`, railpack `buildCmd` and `startCmd`) are run as written and reject `{{...}}`.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Config file | 256 KB |
+| Apps | 20, names up to 24 characters |
+| Env variables per app | 100 |
+| Fields per app | 20, labels up to 60 characters, values up to 200 |
+| Hook headers per hook | 20 |
+| Plugins per app | 10 |
+| `skip.paths` | 100 globs of up to 256 characters |
+| Any other string | 4096 characters, one line |
+
+Errors list the first 10 problems, each with its path.
 
 ## No implicit discovery
 
-The server never guesses which folders are apps. `pullcast init` (M2) finds them in your workspace and writes them out explicitly, so what deploys is exactly what the file says.
+The server never guesses which folders are apps. `pullcast init` (from a local build today, `npx` from M3) finds them in your workspace and writes them out explicitly, so what deploys is exactly what the file says.

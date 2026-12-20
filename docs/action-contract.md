@@ -16,6 +16,10 @@ The workflow needs `permissions: id-token: write` and requests the token with th
 const token = await core.getIDToken(`pullcast:${instanceId}`)
 ```
 
+## Client
+
+`createActionClient` (same module) is the Action's side: it mints a fresh token per request, polls the preview until no app is `queued` or `building`, checks the results body against the validator before sending it, and turns `409 stale_sha` into `{ stale: true }` so the run drops its results instead of failing. `githubIdToken()` mints tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, as `core.getIDToken` does. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
+
 ## Preview discovery
 
 `GET /api/action/preview?repo_id=<repository_id>&repo=<owner/name>&pr=<n>&sha=<head sha>`
@@ -79,9 +83,10 @@ Success is `200 { "accepted": true, "apps": ["web"] }`. Errors are `{ "error": "
 | `invalid_request`                                         | 422  |
 | `payload_too_large`                                       | 413  |
 | `invalid_token`, `token_expired`, `replayed_token`        | 401  |
-| `keys_unavailable` (GitHub's JWKS unreachable for 24 h)   | 503  |
+| `keys_unavailable` (GitHub's JWKS unreachable, see below) | 503  |
+| `unavailable` (GitHub or the server busy, retry later)    | 503  |
 | `claims_mismatch`, `repo_not_installed`                   | 403  |
-| `preview_not_found`                                       | 404  |
+| `preview_not_found` (also: PR closed, app torn down)      | 404  |
 | `stale_sha` (a newer commit was pushed, drop the results) | 409  |
 
 ## Token checks
@@ -89,7 +94,7 @@ Success is `200 { "accepted": true, "apps": ["web"] }`. Errors are `{ "error": "
 Signature and lifetime:
 
 - header `alg` is exactly `RS256`, `kid` present, no `crit`; `none` and HMAC are refused
-- the key comes from `https://token.actions.githubusercontent.com/.well-known/jwks`, cached for an hour; an unknown `kid` refetches once (at most once a minute, never twice in one request). Stale keys keep working while GitHub is unreachable, for up to 24 h, then `keys_unavailable`
+- the key comes from `https://token.actions.githubusercontent.com/.well-known/jwks`, cached for an hour; an unknown `kid` refetches once (at most once a minute, never twice in one request). Stale keys keep working while GitHub is unreachable, for up to 24 h, then `keys_unavailable`. On a cold start with GitHub unreachable there are no keys to fall back on, so it is `keys_unavailable` at once, and so is an unknown `kid` while the last fetch failed, since it may be a rotated key
 - `iss` is `https://token.actions.githubusercontent.com`
 - `aud` is the instance audience `pullcast:<instanceId>`
 - `exp`, `iat` required, `nbf` checked when present, 60 s skew (`skewSeconds`, one option for both checks and replay retention)
@@ -98,13 +103,14 @@ Signature and lifetime:
 Binding to the request and the preview:
 
 - `repository_id` equals `repo.id` and `repository` equals `repo.fullName` (case-insensitive)
-- `repository_id` is a repo installed on this instance
+- `repository_id` is a safe integer and a repo installed on this instance (the server counts a repo with an open PR it tracks)
 - `event_name` is `pull_request`. `pull_request_target` is refused unless the repo opted in (`lookup.allowsPullRequestTarget`)
 - the request `sha` is the preview's current head SHA, else `stale_sha`
 - `head_ref` is the PR's head branch, for both events
-- `pull_request`: `ref` is `refs/pull/<pr>/merge` and the token `sha` is a merge commit of the current head. GitHub puts the merge commit in `sha` for this event, not the head. The server compares it with the PR's stored `merge_commit_sha`, and when that is stale or null asks GitHub whether the commit's parents include the head (`isMergeCommitOf`)
+- `pull_request`: `ref` is `refs/pull/<pr>/merge` and the token `sha` is a merge commit of the current head. GitHub puts the merge commit in `sha` for this event, not the head. The server keeps no `merge_commit_sha` (GitHub computes it late and changes it on every base push), so on each request it asks GitHub whether the commit's parents include the head (`isMergeCommitOf`). GitHub failing or rate-limiting that check is `unavailable`, and the token stays unspent for the retry
 - `pull_request_target` (opt-in only): `ref` is the repo's default branch. Since 2025-12-08 GitHub runs these workflows from the default branch whatever the PR's base, so `ref` and `sha` say nothing about the PR. `head_ref` is the only PR binding and the PR author picks it: a fork PR whose branch shares a name with another open PR can post for that PR, and PR code the workflow checks out and runs with `id-token: write` can mint tokens. That is why it is off by default
-- every app in the body is one of the preview's apps
+- every app in the body is one of the preview's live apps; torn-down apps are left out of the preview response too
+- a fork PR has no preview until someone with write access approves its current head with `/pullcast deploy`
 
 GitHub has no PR number claim, so `ref` and `head_ref` are the PR bindings the token offers.
 
@@ -113,8 +119,8 @@ GitHub has no PR number claim, so `ref` and `head_ref` are the PR bindings the t
 1. reject a `Content-Length` over 12 MiB with `checkContentLength`
 2. `verifyActionToken(authorization, options)`: signature, issuer, audience, lifetime
 3. `checkActionClaims(claims, options)`: the repo is installed and the event is allowed, from the token alone, so strangers never cost a body read
-4. read the body with a streaming 12 MiB cap (chunked requests have no `Content-Length`), then `parseActionResultsJson`
+4. read the body with a streaming 12 MiB cap (chunked requests have no `Content-Length`), then `parseActionResultsJson`. A token already posting gets `replayed_token`, past 4 bodies in flight a post gets `unavailable`, and a 413 closes the connection
 5. `authorizeAction(claims, { repo, pr, sha, apps }, options)` binds the claims to the request and the preview and spends the `jti`
-6. store the results only if the head SHA is still the same (compare-and-set), since a push can land between steps 5 and 6
+6. store the results only if the head SHA is still the same and the PR and its apps are still live (compare-and-set), since a push, a close or a teardown can land between steps 5 and 6
 
-`options` is one `ActionAuthOptions` object (`audience`, `jwks`, `lookup`, `replay`, optional `skewSeconds`) shared by every step. The replay store must survive restarts (sqlite in the server); `MemoryReplayStore` is for tests and single-process use.
+`options` is one `ActionAuthOptions` object (`audience`, `jwks`, `lookup`, `replay`, optional `skewSeconds`) shared by every step. The replay store must survive restarts: the server keeps spent `jti`s in sqlite (`action_tokens`) and stores accepted results per app in `action_results`. `MemoryReplayStore` is for tests and single-process use. Both endpoints take the token in the `Authorization` header alone, so they are exempt from the server's same-origin check for cookie-authenticated forms.

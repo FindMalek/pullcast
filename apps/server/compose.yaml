@@ -1,0 +1,24 @@
+services:
+  pullcast:
+    image: ghcr.io/findmalek/pullcast:edge
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - pullcast-data:/data
+    environment:
+      PULLCAST_DATA_DIR: /data
+      PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
+      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
+      PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  pullcast-data:

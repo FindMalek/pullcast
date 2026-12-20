@@ -197,6 +197,18 @@ test("the no rollback note appears only for an unhealthy in-place redeploy", () 
   assert.ok(!renderComment({ version: 1, apps: [{ name: "web", status: "failed" }] }).includes(note))
 })
 
+test("a stopped unhealthy app says so and gets the stopped note, not the no rollback one", () => {
+  const body = renderComment({ version: 1, apps: [{ name: "web", status: "unhealthy", stopped: true }] })
+  assert.ok(body.includes("| web | Failed (unhealthy), preview stopped |"))
+  assert.ok(body.includes("web failed the health check and was stopped"))
+  assert.ok(!body.includes("No rollback on in-place redeploy"))
+})
+
+test("the stopped flag survives the comment state round trip", () => {
+  const state = { version: 1 as const, apps: [{ name: "web", status: "unhealthy" as const, stopped: true }] }
+  assert.equal(parseComment(renderComment(state))?.apps[0]?.stopped, true)
+})
+
 function bytes(body: string): number {
   return Buffer.byteLength(body, "utf8")
 }

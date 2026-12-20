@@ -2,6 +2,8 @@ export class GitHubError extends Error {
   readonly status: number
   readonly method: string
   readonly path: string
+  /** The reason without the method and path: GitHub's `message`, such as "Not Found", when it sent one. */
+  readonly apiMessage: string
   /** Epoch ms from the response's `Date` header, used to correct local clock skew. */
   serverDate?: number
 
@@ -11,6 +13,7 @@ export class GitHubError extends Error {
     this.status = status
     this.method = method
     this.path = path
+    this.apiMessage = message
   }
 }
 

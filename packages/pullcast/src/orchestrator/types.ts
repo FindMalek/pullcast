@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite"
+import type { FieldConfig, HookConfig } from "../config/schema.ts"
 import type { GitHubClient } from "../github/index.ts"
-import type { ProbeHealthOptions, ProbeResult } from "../net/safe-fetch.ts"
+import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../net/safe-fetch.ts"
 import type { ProviderAdapter } from "../providers/index.ts"
 import type { JobStore } from "../server/jobs.ts"
 import type { Logger } from "../server/log.ts"
@@ -21,6 +22,10 @@ export interface AppConfig {
   memory?: string
   env?: Record<string, EnvValue>
   dependsOn?: string[]
+  /** Run after the app is Ready; `beforeTeardown` is not run yet. */
+  hooks?: { afterDeploy?: HookConfig }
+  /** Static fields are filled in at Ready; function fields are the GitHub Action's. */
+  fields?: FieldConfig[]
 }
 
 /** The validated data of `pullcast.config.ts`; functions are already dropped by the evaluator. */
@@ -30,7 +35,10 @@ export interface PreviewConfig {
   apps: Record<string, AppConfig>
 }
 
-/** Reads and evaluates the config at `sha`; null when the repo has none, so the PR gets no preview. */
+/**
+ * Reads and evaluates the config at `sha`; null only when the repo has no config, so the PR gets no preview and its
+ * apps are torn down. A failed read must throw, never return null.
+ */
 export interface ConfigLoader {
   load(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<PreviewConfig | null>
 }
@@ -71,8 +79,16 @@ export interface OrchestratorOptions {
   probe?: (options: ProbeHealthOptions) => Promise<ProbeResult>
   /** Extra options for every health probe (allowed private ranges, resolver). */
   probeOptions?: Partial<ProbeHealthOptions>
+  /** Sends `afterDeploy` requests; its allowed ranges and resolver come from `probeOptions`. */
+  hookFetch?: (request: SafeFetchOptions) => Promise<SafeFetchResponse>
   now?: () => number
   pollMs?: number
+  /**
+   * How often open PRs are compared with GitHub, so a push whose webhook job failed for good still builds; 0 turns
+   * it off. Each run reads at most `reconcileBatch` PRs, picking up where the last run stopped.
+   */
+  reconcileMs?: number
+  reconcileBatch?: number
   commentDebounceMs?: number
   /** A submitted build with no provider trace for this long is `lost`; spec minimum 30 min. */
   lostAfterMs?: number

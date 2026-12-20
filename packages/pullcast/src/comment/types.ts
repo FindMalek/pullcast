@@ -14,7 +14,7 @@ export const APP_STATUSES = [
 
 export type AppStatus = (typeof APP_STATUSES)[number]
 
-export const SKIP_REASONS = ["fork", "draft", "bot", "paths", "dependency", "cap"] as const
+export const SKIP_REASONS = ["fork", "draft", "bot", "paths", "dependency", "cap", "name"] as const
 
 export type SkipReason = (typeof SKIP_REASONS)[number]
 
@@ -33,6 +33,8 @@ export interface CommentApp {
   logsUrl?: string
   updatedAt?: string
   fields?: CommentField[]
+  /** An app the provider stopped after an unhealthy build, so it serves nothing until a build passes. */
+  stopped?: boolean
   /** Plain-text remarks about the build, e.g. source entries left out; display only, never embedded in the state. */
   notes?: string[]
 }

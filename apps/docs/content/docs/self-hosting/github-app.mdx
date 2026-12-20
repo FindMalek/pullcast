@@ -18,12 +18,16 @@ You don't create the App by hand. The setup page posts a [GitHub App manifest](h
 
 ## Events
 
-`pull_request`, `issue_comment` (for `/pullcast deploy`), `installation` and `installation_repositories`.
+`pull_request`, `issue_comment` (for `/pullcast deploy`) and `repository` (a repo made public or private, so log links follow its visibility). GitHub sends `installation` and `installation_repositories` to every App without subscribing, so the manifest doesn't list them.
+
+The manifest only applies when the App is created. An App made by an older Pullcast doesn't get `repository` events until you add them: after upgrading, open the App's settings on GitHub, tick **Repository** under webhook events and save. It needs only the Metadata read permission every App already has, so installations don't have to approve anything.
+
+The manifest points the webhook at `<server>/webhooks/github`, the setup redirect at `<server>/setup/callback` and the sign-in callback at `<server>/auth/callback`. The App is private (`public: false`).
 
 ## Installing
 
-Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The provider connection's allowlist decides which installations and repos may deploy at all.
+Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The allowlist on `/admin` decides which repos may deploy at all: events from any other repo are dropped, and the list starts empty. If a pull request was opened before its repo was listed, redeliver the event from the App's advanced settings on GitHub, push a commit, or comment `/pullcast deploy`.
 
 ## Owner sign-in
 
-After setup the admin page uses GitHub sign-in through the same App, and only the App owner gets in. Log pages (M2, [#16](https://github.com/FindMalek/pullcast/issues/16)) of private repos require sign-in with read access to the repo.
+After setup the admin page uses GitHub sign-in through the same App, and only the App owner gets in, plus any login in `PULLCAST_ADMINS` (needed when an organization owns the App). Log pages (M2, [#16](https://github.com/FindMalek/pullcast/issues/16)) of private repos require sign-in with read access to the repo.
