@@ -329,6 +329,11 @@ test("hook, health and screenshot paths stay on the app's own host", () => {
     "GET /\u0001x",
     "GET /a\\b",
     "GET /a@b:2375",
+    "POST /seed/%{{branch}}",
+    "POST /seed/%2{{branch}}",
+    "POST /seed?x=%{{pr}}",
+    "POST /a{b",
+    "POST /a}b",
   ]) {
     assert.ok(
       issues(config({ web: hook(request) })).some(([p]) => p === "apps.web.hooks.afterDeploy.request"),
