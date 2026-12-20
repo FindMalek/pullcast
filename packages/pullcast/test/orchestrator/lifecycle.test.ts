@@ -70,6 +70,36 @@ test("a build that crashes on boot is failed (unhealthy)", async () => {
   assert.equal(h.gh.statuses.at(-1)?.state, "failure")
 })
 
+test("an unhealthy build the provider stops says the preview is stopped, and the next good build brings it back", async () => {
+  const fake = new FakeProvider()
+  const stopped: string[] = []
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async afterUnhealthy(ref: AppRef) {
+      stopped.push(ref.name)
+      return "stopped" as const
+    },
+  })
+  const unhealthy = new Set([HOST])
+  const h = setup({ provider, unhealthy })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.deepEqual(stopped, ["pc-abc123-77-pr12-web"])
+  assert.match(h.comment(), /\| web \| Failed \(unhealthy\), preview stopped \| - \|/)
+  assert.match(h.comment(), /a restart would boot the failing build/)
+  assert.doesNotMatch(h.comment(), /No rollback on in-place redeploy/)
+  assert.equal(h.gh.check("web", sha(1))?.conclusion, "failure")
+
+  unhealthy.clear()
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), new RegExp(`\\| web \\| Ready \\| \\[${HOST.replaceAll(".", "\\.")}\\]`))
+  assert.deepEqual(stopped, ["pc-abc123-77-pr12-web"])
+})
+
 test("a fork pr is skipped until a writer comments /pullcast deploy, and a new push needs approval again", async () => {
   const h = setup()
   h.pr("opened", 12, sha(1), { fork: true })

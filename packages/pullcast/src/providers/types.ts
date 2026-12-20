@@ -116,6 +116,11 @@ export interface ProviderAdapter {
    * not in the snapshot is running with health `healthy` or `none`, and only then does the HTTP probe count.
    */
   snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]>
+  /**
+   * Called once a build is found unhealthy. `older` means the last healthy build keeps serving, even across a restart;
+   * `stopped` means the adapter took the preview down, because a restart would boot the broken build.
+   */
+  afterUnhealthy?(ref: AppRef, signal?: AbortSignal): Promise<"older" | "stopped">
 }
 
 export interface ContainerInfo {
