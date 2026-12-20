@@ -4,7 +4,7 @@ description: Extra output in the comment, from the server or from your own GitHu
 ---
 
 <Callout type="warn" title="Coming in M3">
-  Plugins ship with the GitHub Action in M3. The QR plugin is the only one planned to run on the server.
+  Plugins ship with the GitHub Action in M3. `qr()` already runs in the Action; `screenshot()` waits for Chromium.
 </Callout>
 
 ```ts
@@ -21,7 +21,7 @@ The server never runs code from your repo, so plugins split in two:
 
 | Plugin | Runs on | What it adds |
 | --- | --- | --- |
-| `qr()` | the server | A QR code of the preview URL, for opening it on a phone. Pure, no dependencies. |
+| `qr()` | your GitHub Action | A QR code of the preview URL as a PNG, for opening it on a phone. No browser needed. |
 | `screenshot({ paths })` | your GitHub Action | Screenshots of the listed paths, taken with Chromium. |
 
 Plugins that need Chromium or your code run in the optional `pullcast` GitHub Action on your runner, after the preview is `Ready`. The Action posts the results to your Pullcast server, authenticated with the run's GitHub OIDC token, and they show up in the comment.

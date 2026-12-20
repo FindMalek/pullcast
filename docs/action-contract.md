@@ -22,7 +22,7 @@ const token = await core.getIDToken(`pullcast:${instanceId}`)
 
 ## The Action
 
-`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. A function that throws shows as a `Field error` field. Chromium plugins do not run yet and post a "Not yet" item.
+`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. A function that throws shows as a `Field error` field. `qr()` posts a PNG QR code of the app's preview URL (built with `uqr`, which has no dependencies, and written as a PNG in `src/action/qr.ts`); Chromium plugins do not run yet and post a "Not yet" item.
 
 ```yaml
 on: pull_request

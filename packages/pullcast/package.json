@@ -55,11 +55,13 @@
   "devDependencies": {
     "@types/node": "^26",
     "dotenv": "16.4.5",
+    "jsqr": "1.4.0",
     "typescript": "7.0.2"
   },
   "dependencies": {
     "@hono/node-server": "2.1.12",
     "acorn": "8.19.2",
-    "hono": "5.0.3"
+    "hono": "5.0.3",
+    "uqr": "0.1.3"
   }
 }

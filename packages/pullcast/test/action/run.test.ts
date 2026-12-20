@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { runAction } from "../../src/action/run.ts"
 import type { ActionResultsRequest } from "../../src/action-contract/index.ts"
+import { decodeQrPng } from "./qr-decode.ts"
 
 const SHA = "c".repeat(40)
 const MERGE = "d".repeat(40)
@@ -94,6 +95,10 @@ test("the action waits for the preview, runs the function fields and posts them 
   const outcome = await runAction(env, { ...server, sleep: async () => {}, log: quiet })
   assert.equal(outcome, "posted")
   assert.equal(server.posted.length, 1)
+  const posted = server.posted[0] as unknown as {
+    apps: { web: { plugins: { items: { image: { base64: string } }[] }[] } }
+  }
+  const qrImage = { contentType: "image/png", base64: posted.apps.web.plugins[0]!.items[0]!.image.base64 }
   assert.deepEqual(server.posted[0], {
     version: 1,
     repo: { id: 42, fullName: "octo/site" },
@@ -105,10 +110,11 @@ test("the action waits for the preview, runs the function fields and posts them 
           { label: "Where", value: `https://web.preview.test #7 ${SHA.slice(0, 7)} feature/x` },
           { label: "Field error", value: "boom" },
         ],
-        plugins: [{ plugin: "qr", items: [{ label: "Not yet", text: "the action does not run browser plugins yet" }] }],
+        plugins: [{ plugin: "qr", items: [{ label: "QR code", text: "https://web.preview.test", image: qrImage }] }],
       },
     },
   })
+  assert.equal(decodeQrPng(Buffer.from(qrImage.base64, "base64")), "https://web.preview.test")
 })
 
 test("a newer push drops the run's results instead of failing it", async (t) => {
