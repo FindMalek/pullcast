@@ -202,6 +202,8 @@ export function literalPrefix(raw: string): string[] {
     if (segment === "" || segment === ".") continue
     if (segment === "..") return []
     if (isGlob(segment) || UNSUPPORTED.test(segment)) break
+    // A shorter prefix reaches more patterns, so stopping early only drops more; it also bounds the match work.
+    if (segment.length > GLOB_LIMITS.segmentLength || prefix.length >= GLOB_LIMITS.segments) break
     prefix.push(segment)
   }
   return prefix

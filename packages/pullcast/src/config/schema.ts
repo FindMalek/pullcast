@@ -108,7 +108,7 @@ const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._@+/-]{1,256}$/
 /** Same-authority paths: one leading `/`, never `//` or `/\\`, which `new URL(path, base)` reads as another host. */
-const HEALTH_PATH = /^\/(?![/\\])[A-Za-z0-9._~/-]{0,255}$/
+export const HEALTH_PATH = /^\/(?![/\\])[A-Za-z0-9._~/-]{0,255}$/
 const PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const MEMORY = /^(\d{1,6})([mg])$/i
 const REQUEST =

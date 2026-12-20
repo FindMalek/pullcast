@@ -1,4 +1,5 @@
 import { posix } from "node:path"
+import { HEALTH_PATH } from "../config/schema.ts"
 import type { WorkspaceFs } from "./fs.ts"
 import {
   GLOB_LIMITS,
@@ -80,6 +81,7 @@ const API_FRAMEWORKS = new Set<Framework>(["hono", "fastify", "express"])
 const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "coverage", "public"])
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
 const HEALTH_PREFERENCE = ["/health", "/healthz", "/api/health", "/api/healthz"]
+const OPTIONAL_CATCH_ALL = /^\[\[\.\.\.[^\]]+\]\]$/
 
 /** Finds deployable apps in a repo without running any of its code. */
 export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string } = {}): Promise<Discovery> {
@@ -167,7 +169,13 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
     warnings.push(`workspace patterns are capped at ${GLOB_LIMITS.patterns}, ${extra} more ignored`)
   }
   /** Where each negation that wasn't read could reach. */
-  const unread = rawPatterns.slice(GLOB_LIMITS.patterns).filter(isNegation).map(literalPrefix)
+  const unread: string[][] = []
+  for (const raw of rawPatterns.slice(GLOB_LIMITS.patterns).filter(isNegation)) {
+    const pattern = parsePattern(raw)
+    // Past the cap a negation is not applied, only located, the same way as a refused one below.
+    if (typeof pattern !== "string") unread.push(prefixOf(pattern.segments))
+    else if (pattern !== OUTSIDE_REPO) unread.push(literalPrefix(raw))
+  }
   for (const raw of rawPatterns.slice(0, GLOB_LIMITS.patterns)) {
     const pattern = parsePattern(raw)
     if (typeof pattern === "string") {
@@ -177,8 +185,19 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
     } else if (pattern.negated) negatives.push(pattern)
     else positives.push({ raw, pattern })
   }
-  // Skipping a negation would list packages the repo excludes, so the patterns it could reach are dropped.
-  const reached = positives.filter((p) => unread.some((prefix) => reachesInto(p.pattern.segments, prefix)))
+  const budget: GlobBudget = { steps: DISCOVERY_LIMITS.globSteps }
+  // Skipping a negation would list packages the repo excludes, so the patterns it could reach are dropped,
+  // and so are the ones the budget ran out on.
+  const reached = positives.filter((p) =>
+    unread.some((prefix) => {
+      try {
+        return reachesInto(p.pattern.segments, prefix, budget)
+      } catch (error) {
+        if (error instanceof GlobBudgetError) return true
+        throw error
+      }
+    }),
+  )
   if (reached.length > 0) {
     const list = reached.map((p) => clean(p.raw.trim())).join(", ")
     warnings.push(`a negated workspace pattern could not be read, so the patterns it may narrow are skipped: ${list}`)
@@ -187,7 +206,6 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
   if (kept.length === 0) return []
 
   const found = new Set<string>()
-  const budget: GlobBudget = { steps: DISCOVERY_LIMITS.globSteps }
   const links = { seen: 0, ignored: 0 }
   try {
     await walkPatterns(fs, kept, negatives, found, budget, warnings, links)
@@ -198,6 +216,11 @@ async function expand(fs: WorkspaceFs, rawPatterns: string[], warnings: string[]
   const more = links.ignored - DISCOVERY_LIMITS.symlinkWarnings
   if (more > 0) warnings.push(`${more} more symlinks do not resolve inside the repo, ignored`)
   return [...found].sort()
+}
+
+function prefixOf(segments: string[]): string[] {
+  const glob = segments.findIndex((s) => isGlob(s))
+  return glob === -1 ? segments : segments.slice(0, glob)
 }
 
 async function walkPatterns(
@@ -211,8 +234,7 @@ async function walkPatterns(
 ): Promise<void> {
   const visited = new Set<string>()
   for (const pattern of positives) {
-    const prefixLength = pattern.segments.findIndex((s) => isGlob(s))
-    const prefix = prefixLength === -1 ? pattern.segments : pattern.segments.slice(0, prefixLength)
+    const prefix = prefixOf(pattern.segments)
     const maxDepth = pattern.segments.includes("**") ? DISCOVERY_LIMITS.depth : pattern.segments.length
     const startReal = await fs.realpath(prefix.join("/") || ".")
     if (startReal === undefined) continue
@@ -302,9 +324,11 @@ async function classify(
         ? "this Next app has route handlers but no pages, and no /health or /healthz route"
         : pages === "dynamic"
           ? "this Next app has only dynamic pages, and no /health or /healthz route"
-          : framework
-            ? `no /health or /healthz route found in this ${framework} API`
-            : "could not tell if this is a web app or an API"
+          : pages === "unnamed"
+            ? "this Next app's pages all have names a health path can't hold (letters, digits, ._~/- only)"
+            : framework
+              ? `no /health or /healthz route found in this ${framework} API`
+              : "could not tell if this is a web app or an API"
   return { ...app, health: null, healthReason: `${why}; set health to a route that returns 2xx` }
 }
 
@@ -345,7 +369,8 @@ async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
 
 /**
  * A static page the Next app renders, `/` when it has one, else the shortest; "dynamic" when every page takes a
- * parameter, "no" when it has only route handlers or `pages/api`, "unknown" when the tree is too big to tell.
+ * parameter, "unnamed" when no page path passes the config's health check, "no" when it has only route handlers
+ * or `pages/api`, "unknown" when the tree is too big to tell.
  * Without an app or pages directory the app is taken to serve `/`.
  */
 async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
@@ -361,11 +386,15 @@ async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
     }
     for (const entry of (await fs.list(path)) ?? []) {
       if (entry.type === "file") {
-        const base = entry.name.replace(/\.(?:[cm]?[jt]sx?|mdx?)$/, "")
+        if (entry.name.endsWith(".d.ts")) continue
+        // MDX pages need @next/mdx, which the app router's page.mdx implies; a pages/*.md is more often a README.
+        const ext = router === "app" ? /\.(?:[cm]?[jt]sx?|mdx?)$/ : /\.(?:[cm]?[jt]sx?)$/
+        const base = entry.name.replace(ext, "")
         if (base === entry.name) continue
         if (router === "app") {
           if (base === "page") routes.push(route)
-        } else if (base.includes("[")) sawDynamic = true
+        } else if (OPTIONAL_CATCH_ALL.test(base)) routes.push(route)
+        else if (base.includes("[")) sawDynamic = true
         else if (!base.startsWith("_") && base !== "404" && base !== "500")
           routes.push(base === "index" ? route : [...route, base])
         continue
@@ -374,11 +403,14 @@ async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
       const name = entry.name
       if (router === "pages" && depth === 0 && name === "api") continue
       if (router === "app" && (name.startsWith("_") || /^\(\.+\)/.test(name))) continue
-      if (name.includes("[")) {
+      if (name.includes("[") && !OPTIONAL_CATCH_ALL.test(name)) {
         sawDynamic = true
         continue
       }
-      const next = (router === "app" && /^\(.*\)$/.test(name)) || name.startsWith("@") ? route : [...route, name]
+      // Route groups, parallel-route slots and optional catch-alls render at their parent's path.
+      const sameRoute =
+        (router === "app" && (/^\(.*\)$/.test(name) || name.startsWith("@"))) || OPTIONAL_CATCH_ALL.test(name)
+      const next = sameRoute ? route : [...route, name]
       await walk(posix.join(path, name), next, router, depth + 1)
     }
   }
@@ -394,9 +426,11 @@ async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
     await walk(root, [], router, 0)
   }
   if (!sawRouter) return "/"
-  const best = routes.sort((a, b) => a.length - b.length || a.join("/").localeCompare(b.join("/")))[0]
+  const valid = routes.filter((r) => HEALTH_PATH.test(`/${r.join("/")}`))
+  const best = valid.sort((a, b) => a.length - b.length || a.join("/").localeCompare(b.join("/")))[0]
   if (best) return `/${best.join("/")}`
   if (exhausted) return "unknown"
+  if (routes.length > 0) return "unnamed"
   return sawDynamic ? "dynamic" : "no"
 }
 
