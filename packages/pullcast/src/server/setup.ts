@@ -26,7 +26,7 @@ export const APP_PERMISSIONS = {
 } as const
 
 // installation and installation_repositories reach every App without subscribing; GitHub refuses them here.
-export const APP_EVENTS = ["pull_request", "issue_comment"] as const
+export const APP_EVENTS = ["pull_request", "issue_comment", "repository"] as const
 
 export interface AppConfig {
   id: string
