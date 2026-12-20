@@ -10,22 +10,25 @@ const DOT: Record<Status, string> = {
 const LABEL: Record<Status, string> = {
   ready: "Ready",
   building: "Building",
-  queued: "Queued (1st)",
+  queued: "Queued (position 1)",
   failed: "Failed",
 }
 
 const ROWS: { app: string; status: Status; host?: string; updated: string }[] = [
-  { app: "web", status: "ready", host: "web-shop-pr42.preview.example.com", updated: "1 min ago" },
-  { app: "api", status: "ready", host: "api-shop-pr42.preview.example.com", updated: "2 min ago" },
-  { app: "admin", status: "building", updated: "just now" },
-  { app: "docs", status: "queued", updated: "just now" },
+  { app: "web", status: "ready", host: "web-shop-pr42.preview.example.com", updated: "2026-05-04 09:41 UTC" },
+  { app: "api", status: "ready", host: "api-shop-pr42.preview.example.com", updated: "2026-05-04 09:40 UTC" },
+  { app: "admin", status: "building", updated: "2026-05-04 09:42 UTC" },
+  { app: "docs", status: "queued", updated: "2026-05-04 09:42 UTC" },
 ]
 
-const FIELDS: [string, string, boolean][] = [
-  ["Admin", "web-shop-pr42.preview.example.com/admin", false],
-  ["Login", "demo+pr42@example.com", false],
-  ["Password", "on the log page (M2)", true],
+const FIELDS: [string, string][] = [
+  ["Admin", "web-shop-pr42.preview.example.com/admin"],
+  ["Login", "demo+pr42@example.com"],
 ]
+const SECRET_FIELDS = ["Password"]
+const MASK = "••••••••"
+
+const CELL = "border-l px-3 py-2"
 
 const CHECKS: [string, Status][] = [
   ["pullcast / web", "ready"],
@@ -61,10 +64,12 @@ export function PrComment() {
       </div>
 
       <div className="space-y-5 px-4 py-5 text-sm sm:px-6">
-        <p>
-          <span className="font-semibold">Preview</span> of <code className="font-mono text-xs">feat/checkout</code> at{" "}
-          <code className="font-mono text-xs">a1b2c3d</code>
-        </p>
+        <div className="space-y-1">
+          <p className="font-semibold text-base">Pullcast preview</p>
+          <p>
+            Commit <code className="font-mono text-xs">a1b2c3d</code> on branch feat/checkout
+          </p>
+        </div>
 
         <section
           // biome-ignore lint/a11y/noNoninteractiveTabindex: keyboard scroll for the wide table
@@ -72,56 +77,83 @@ export function PrComment() {
           aria-label="Preview status per app"
           className="overflow-x-auto border outline-offset-[-2px] focus-visible:outline-2 focus-visible:outline-ring"
         >
-          <table className="w-full min-w-[34rem] border-collapse text-left text-[13px]">
+          <table className="w-full min-w-[38rem] border-collapse text-left text-[13px]">
             <thead className="bg-muted font-mono text-[11px] text-muted-foreground uppercase tracking-wider">
               <tr>
-                <th scope="col" className="px-3 py-2 font-medium">
-                  App
-                </th>
-                <th scope="col" className="border-l px-3 py-2 font-medium">
-                  Status
-                </th>
-                <th scope="col" className="border-l px-3 py-2 font-medium">
-                  Preview
-                </th>
-                <th scope="col" className="border-l px-3 py-2 font-medium">
-                  Updated
-                </th>
+                {["App", "Status", "Preview", "Logs", "Updated"].map((h, i) => (
+                  <th key={h} scope="col" className={`${i ? "border-l " : ""}px-3 py-2 font-medium`}>
+                    {h}
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
               {ROWS.map((row) => (
                 <tr key={row.app} className="border-t">
                   <td className="px-3 py-2 font-medium font-mono">{row.app}</td>
-                  <td className="border-l px-3 py-2">
+                  <td className={CELL}>
                     <span className="flex items-center gap-2">
                       <Dot status={row.status} />
                       {LABEL[row.status]}
-                      <span className="text-muted-foreground underline decoration-border underline-offset-2">logs</span>
                     </span>
                   </td>
-                  <td className="border-l px-3 py-2 font-mono text-xs">
+                  <td className={`${CELL} font-mono text-xs`}>
                     {row.host ? (
                       <span className="underline decoration-border underline-offset-2">{row.host}</span>
                     ) : (
-                      <span className="text-muted-foreground">waiting for build</span>
+                      "-"
                     )}
                   </td>
-                  <td className="border-l px-3 py-2 text-muted-foreground">{row.updated}</td>
+                  <td className={CELL}>
+                    {row.status === "queued" ? (
+                      "-"
+                    ) : (
+                      <span className="underline decoration-border underline-offset-2">Logs</span>
+                    )}
+                  </td>
+                  <td className={`${CELL} text-muted-foreground`}>{row.updated}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </section>
 
-        <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[auto_1fr]">
-          {FIELDS.map(([label, value, secret]) => (
-            <div key={label} className="contents">
-              <dt className="text-muted-foreground">web · {label}</dt>
-              <dd className={`font-mono text-xs ${secret ? "text-muted-foreground italic" : ""}`}>{value}</dd>
-            </div>
-          ))}
-        </dl>
+        <div className="space-y-3">
+          <p className="font-semibold">web</p>
+          <table className="border border-collapse text-left text-[13px]">
+            <thead className="bg-muted font-mono text-[11px] text-muted-foreground uppercase tracking-wider">
+              <tr>
+                <th scope="col" className="px-3 py-2 font-medium">
+                  Field
+                </th>
+                <th scope="col" className={`${CELL} font-medium`}>
+                  Value
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {FIELDS.map(([label, value]) => (
+                <tr key={label} className="border-t">
+                  <td className="px-3 py-2">{label}</td>
+                  <td className={`${CELL} break-all font-mono text-xs`}>{value}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <details className="border">
+            <summary className="cursor-pointer px-3 py-2 text-muted-foreground outline-offset-[-2px] hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+              Secret fields ({SECRET_FIELDS.length})
+            </summary>
+            <ul className="space-y-1 border-t px-3 py-2 text-xs">
+              {SECRET_FIELDS.map((label) => (
+                <li key={label}>
+                  {label} <span className="font-mono text-muted-foreground">{MASK}</span>
+                </li>
+              ))}
+              <li className="text-muted-foreground">Values are on the log page after GitHub sign-in (M2).</li>
+            </ul>
+          </details>
+        </div>
 
         <details className="border">
           <summary className="cursor-pointer px-3 py-2 text-muted-foreground outline-offset-[-2px] hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">

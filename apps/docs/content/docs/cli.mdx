@@ -1,0 +1,62 @@
+---
+title: CLI
+description: pullcast init, pullcast doctor and pullcast serve.
+---
+
+<Callout title="Local build until M3">
+  The CLI is on `main` but not on npm yet: `npx pullcast` works from the first release in M3. Until then, build it from
+  a clone and run it from your repo root:
+
+```bash
+# in the pullcast clone
+pnpm install && pnpm --filter pullcast build
+# in your repo root
+node <clone>/packages/pullcast/dist/cli/index.js <command>
+```
+
+</Callout>
+
+```text
+usage: pullcast <command>
+
+  init     find the apps in this repo and write pullcast.config.ts
+  doctor   check pullcast.config.ts
+  serve    run the Pullcast server
+```
+
+`pullcast <command> --help` prints a command's options. `init` and `doctor` refuse to run below the repo root (the nearest folder with `.git`), because the server only reads the config there.
+
+## init
+
+Finds the deployable apps in a pnpm, npm, yarn or bun workspace, or a single-package repo, and writes them explicitly into `pullcast.config.ts`. Nothing in the repo is run.
+
+| Flag | What it does |
+| --- | --- |
+| `--provider <name>` | Writes `provider: "<name>"`. Without it, add the line yourself. |
+| `--dry-run` | Prints the config instead of writing it. |
+| `--force` | Replaces an existing `pullcast.config.ts`. It refuses a symlink. |
+| `--yes` | Accepted for scripts; `init` never prompts. |
+
+It lists the apps it found and the folders it skipped, with the reason. Folders that slugify to the same app name get a suffix, and only the first 50 apps by name go into the config; add others by hand. Anything after a `//` in the written file needs a decision from you, like an app with no Dockerfile yet or no detectable `health` path. With no deployable app it writes nothing and exits 1.
+
+An existing config is never overwritten without `--force`. With it, the new file is renamed over the old one, so a failed write never leaves a half-written config.
+
+## doctor
+
+Reads `pullcast.config.ts` as data, without running it, and prints one line per check:
+
+| Check | Fails when |
+| --- | --- |
+| `config` | The file is missing, not a regular file in the repo, over 1 MB, or doesn't parse as data. |
+| `provider` | There is no `provider`, or it is not a string. |
+| `schema` | Anything doesn't match the [config schema](/docs/configuration), one line per problem. |
+| `apps` | There are no apps. |
+| `apps.<name>.build` | The Dockerfile or static folder isn't in the repo, or the path is absolute, uses `\` or leaves the repo with `..`. A `railpack` build passes. |
+| `apps.<name>.port` | There is no port between 1 and 65535. Static apps default to 80. |
+| `apps.<name>.health` | `health` is set but doesn't start with `/`. A missing `health` only warns: `Ready` can't tell your app's 404 from the proxy's. |
+
+It exits 1 when any check fails. It doesn't talk to your server: checking the connection, DNS and the certificate comes later.
+
+## serve
+
+Runs the Pullcast server; this is what the [Docker image](/docs/self-hosting) starts. It needs Node 26 or newer (for `node:sqlite`) and takes no flags, only environment variables: `PORT` (default `3000`), `HOST` (default `0.0.0.0`), `PULLCAST_DATA_DIR` (default `./data`), `PULLCAST_SECRET_KEY`, `PULLCAST_PUBLIC_URL` and `PULLCAST_ADMINS`, plus `PULLCAST_WEBHOOK_SECRET`, the webhook secret used until setup stores the App's own. See [Self-hosting](/docs/self-hosting#environment) for the full list and what each one does. On `SIGTERM` or `SIGINT` it closes the server and exits.

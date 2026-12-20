@@ -12,11 +12,11 @@ description: The first provider, targeting Dokploy v0.31.4.
 
 On the Pullcast admin page, set:
 
-- the Dokploy URL and an API key from an owner or admin account, since `deployment.queueList` needs one; **Test connection** checks them
+- the Dokploy URL and an API key from an owner or admin account, since `deployment.queueList` needs one. **Test connection** calls `project.all`, so it checks that Dokploy is reachable and the key works, not that the key is owner or admin
 - an optional `serverId`, to build and run previews on a remote server
 - the wildcard domain for preview hosts, for example `preview.example.com`
 
-Which repos may deploy is the server's allowlist, under **Allowed repos** on the same page. The server has one Dokploy connection; naming connections comes later.
+Which repos may deploy is the server's allowlist, under **Allowed repos** on the same page. The server has one Dokploy connection; naming connections comes later ([#166](https://github.com/FindMalek/pullcast/issues/166)).
 
 Each Pullcast instance gets its own Dokploy project. Everything it creates lives there.
 
