@@ -56,6 +56,7 @@ async function boot(
       if (auth.endsWith("token-for-owner")) return json({ id: 7, login: "owner" })
       if (auth.endsWith("token-for-friend")) return json({ id: 99, login: "Friend" })
       if (auth.endsWith("token-for-digits")) return json({ id: 8, login: "99" })
+      if (auth.endsWith("token-for-broken")) throw new TypeError("fetch failed")
       return json({ id: 8, login: "stranger" })
     }
     if (url.pathname === "/applications/Iv1.client/token" && init?.method === "DELETE") {
@@ -382,5 +383,35 @@ test("setup refuses to build a manifest without PULLCAST_PUBLIC_URL, whatever th
   const env = await boot(t, { PULLCAST_PUBLIC_URL: "" })
   const res = await fetch(`${env.base}/setup?token=${env.token()}`, { headers: { "x-forwarded-proto": "https" } })
   assert.equal(res.status, 503)
-  assert.doesNotMatch(await res.text(), /name="manifest"/)
+  const body = await res.text()
+  assert.doesNotMatch(body, /name="manifest"/)
+  assert.match(body, /restart, then reload this page/)
+})
+
+test("the callback checks PULLCAST_PUBLIC_URL before GitHub converts the code", async (t) => {
+  const first = await boot(t)
+  const setup = await first.get(`/setup?token=${first.token()}`)
+  const state = cookiePair(setup, "pullcast_setup")
+  assert.ok(state)
+  await first.close()
+
+  const second = await boot(t, { PULLCAST_PUBLIC_URL: "" }, [], { dataDir: first.dataDir, key: first.key })
+  const res = await second.get(`/setup/callback?code=good&state=${state.pair.split("=")[1]}`, state.pair)
+  assert.equal(res.status, 503)
+  assert.match(await res.text(), /restart, then reload this page/)
+  assert.equal(
+    second.calls.some((c) => c.url.pathname.startsWith("/app-manifests/")),
+    false,
+    "the code was spent while the server could not store the App",
+  )
+})
+
+test("the sign-in token is revoked even when reading the user fails", async (t) => {
+  const env = await boot(t)
+  await setUp(env)
+  const res = await signIn(env, "broken")
+  assert.equal(res.status, 502)
+  assert.match(await res.text(), /GitHub did not return the user/)
+  const revoke = env.calls.find((c) => c.url.pathname === "/applications/Iv1.client/token")
+  assert.deepEqual(JSON.parse(String(revoke?.init?.body)), { access_token: "token-for-broken" })
 })

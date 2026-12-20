@@ -492,7 +492,12 @@ export class FakeDokploy {
         }
         for (const stray of this.strayServices)
           if (stray.includes(wanted))
-            found.push({ containerId: `ctr-${stray}`, name: `${stray}.1.stray`, state: "running", status: "Up 1 hour" })
+            found.push({
+              containerId: `ctr-${stray}`,
+              name: `${stray}.1.stray`,
+              state: this.containerState,
+              status: "Up 1 hour",
+            })
         return found
       }
       case "settings.cleanUnusedImages":

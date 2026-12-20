@@ -1,6 +1,6 @@
 import { isRefusedHeader } from "../net/headers.ts"
 import { type ConfigValue, FunctionMarker, PluginCall } from "./markers.ts"
-import { checkTemplate, type TemplateRules, type TemplateScope } from "./template.ts"
+import { checkTemplate, hookPathProblem, type TemplateRules, type TemplateScope } from "./template.ts"
 
 /**
  * Validates what `evaluateConfig` read from `pullcast.config.ts` into a `PreviewConfig`. Every problem is reported
@@ -445,7 +445,7 @@ function hooksConfig(c: Checker, v: ConfigValue | undefined, path: string, apps:
     const request = c.match(h.request, at(p, "request"), REQUEST, '"<METHOD> /path", e.g. "POST /api/dev/seed"')
     const parsed = request === undefined ? null : REQUEST.exec(request)
     if (parsed) {
-      const problem = checkTemplate(parsed[2]!, rules)
+      const problem = checkTemplate(parsed[2]!, rules) ?? hookPathProblem(parsed[2]!)
       if (problem) c.fail(at(p, "request"), problem)
     }
     const headers: Record<string, HeaderValue> = Object.create(null)

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { createLogger, type Job, startServer } from "../../src/server/index.ts"
+import { createLogger, dataDirError, type Job, startServer } from "../../src/server/index.ts"
 
 test("a replayed webhook over HTTP reaches the job handler", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-serve-"))
@@ -93,7 +93,7 @@ test("serve refuses an empty PORT instead of binding a random one", () => {
   assert.match(result.stderr, /invalid PORT/)
 })
 
-test("close drops a stalled request after the grace period", async (t) => {
+test("close drops a stalled request after the grace period", { timeout: 10_000 }, async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-close-"))
   t.after(() => rmSync(dataDir, { recursive: true, force: true }))
   const server = await startServer({
@@ -105,6 +105,8 @@ test("close drops a stalled request after the grace period", async (t) => {
     closeTimeoutMs: 200,
   })
   const socket = connect(server.address.port, "127.0.0.1")
+  // If close regresses, the open socket would keep the server and the test process alive past the timeout.
+  t.after(() => socket.destroy())
   socket.on("error", () => {})
   await new Promise((resolve) => socket.once("connect", resolve))
   socket.write("POST /webhooks/github HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
@@ -112,7 +114,6 @@ test("close drops a stalled request after the grace period", async (t) => {
   const started = Date.now()
   await server.close()
   assert.ok(Date.now() - started < 2000, `close took ${Date.now() - started} ms`)
-  socket.destroy()
 })
 
 test("serve exits 0 on SIGTERM", async (t) => {
@@ -155,6 +156,7 @@ test("every response carries the secure headers; private pages are not cached", 
     assert.equal(res.headers.get("x-frame-options"), "DENY", path)
   }
   assert.equal((await fetch(`${base}/admin`)).headers.get("cache-control"), "no-store")
+  assert.equal((await fetch(`${base}/admin/nope`)).headers.get("cache-control"), "no-store")
   assert.equal((await fetch(`${base}/auth/login`)).headers.get("cache-control"), "no-store")
   assert.equal((await fetch(`${base}/healthz`)).headers.get("cache-control"), null)
 })
@@ -189,4 +191,69 @@ test("a key that doesn't match points at the existing secret.key", async (t) => 
   )
   const again = await startServer({ dataDir, port: 0, hostname: "127.0.0.1", env: {}, log: createLogger(() => {}) })
   await again.close()
+})
+
+test("a request that finishes during shutdown doesn't hold its keep-alive connection open", {
+  timeout: 15_000,
+}, async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pullcast-sweep-"))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const server = await startServer({
+    dataDir,
+    port: 0,
+    hostname: "127.0.0.1",
+    env: { PULLCAST_SECRET_KEY: randomBytes(32).toString("base64"), PULLCAST_WEBHOOK_SECRET: "s3cret" },
+    log: createLogger(() => {}),
+    closeTimeoutMs: 8_000,
+  })
+  const socket = connect(server.address.port, "127.0.0.1")
+  t.after(() => socket.destroy())
+  socket.on("error", () => {})
+  await new Promise((resolve) => socket.once("connect", resolve))
+  socket.write(
+    "POST /webhooks/github HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+  )
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const started = Date.now()
+  const closing = server.close()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  socket.write("0\r\n\r\n")
+  await closing
+  assert.ok(Date.now() - started < 2_000, `close waited ${Date.now() - started} ms on an idle keep-alive socket`)
+})
+
+test("a database the server can open but not write names the fix", { skip: process.getuid?.() === 0 }, async (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "pullcast-rodb-"))
+  const dataDir = join(parent, "data")
+  t.after(() => {
+    chmodSync(dataDir, 0o700)
+    rmSync(parent, { recursive: true, force: true })
+  })
+  const env = { PULLCAST_SECRET_KEY: randomBytes(32).toString("base64") }
+  const first = await startServer({ dataDir, port: 0, hostname: "127.0.0.1", env, log: createLogger(() => {}) })
+  await first.close()
+  chmodSync(dataDir, 0o500)
+  await assert.rejects(
+    startServer({ dataDir, port: 0, hostname: "127.0.0.1", env, log: createLogger(() => {}) }),
+    /cannot write to the data directory/,
+  )
+})
+
+test("data directory errors name the fix that fits the cause", () => {
+  const errno = (code: string) => Object.assign(new Error(code), { code })
+  const sqlite = (errcode: number, message: string) =>
+    Object.assign(new Error(message), { code: "ERR_SQLITE_ERROR", errcode })
+  const text = (error: unknown) => (error instanceof Error ? error.message : "")
+  assert.match(text(dataDirError(errno("EROFS"), "/data")), /read-only filesystem \(EROFS\).*Mount a writable volume/)
+  assert.match(text(dataDirError(errno("EACCES"), "/data")), /chown -R 1000:1000/)
+  // SQLITE_READONLY_DIRECTORY (1544) in a non-English build still reads as read-only by its code.
+  assert.match(
+    text(dataDirError(sqlite(1544, "Datenbank schreibgeschützt"), "/data")),
+    /cannot write.*Datenbank schreibgeschützt.*chown/,
+  )
+  const cantOpen = text(dataDirError(sqlite(14, "unable to open database file"), "/data"))
+  assert.match(cantOpen, /cannot open \/data\/pullcast\.db/)
+  assert.doesNotMatch(cantOpen, /chown/)
+  const other = errno("ENOSPC")
+  assert.equal(dataDirError(other, "/data"), other)
 })

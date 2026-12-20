@@ -229,7 +229,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       fork: pr.fork ? 1 : 0,
       approved_sha: approved,
       seen,
-      head_at: previous?.head_sha === pr.headSha ? previous.head_at : now(),
+      // GitHub's clock, the one a deploy command's `created_at` is on: this server's clock may be behind it.
+      head_at: previous?.head_sha === pr.headSha ? previous.head_at : pr.updatedAt,
     }
 
     let config: PreviewConfig | null = null
@@ -398,6 +399,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     number: number,
     login: string,
     createdAt: number,
+    named: string | undefined,
     signal: AbortSignal,
   ): Promise<void> {
     const client = options.github(repo.installationId, signal)
@@ -414,8 +416,18 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const known = store.pr(repo.id, number)
     // The command approves the head the writer saw: one this server knew before the comment was written. A push
     // after the comment, or one not processed yet, is code nobody reviewed.
-    if (!known || known.head_sha !== pr.headSha || known.head_at >= createdAt) {
+    const moved = !known || known.head_sha !== pr.headSha || known.head_at >= createdAt
+    if (moved || (named !== undefined && !pr.headSha.startsWith(named))) {
       log.info("deploy command ignored: the head moved since the comment", { repo: repo.id, pr: number, login })
+      const head = pr.headSha.slice(0, 7)
+      const body = moved
+        ? `head moved to \`${head}\` after your comment, comment again to deploy it`
+        : `\`${named}\` isn't the head of this pull request, it's \`${head}\` now. comment again to deploy it`
+      try {
+        await client.request("POST", `${base}/issues/${number}/comments`, { body })
+      } catch (error) {
+        log.warn("deploy command reply not posted", { repo: repo.id, pr: number, error })
+      }
       return
     }
     if (pr.open) await onPullRequest(pr, signal, pr.headSha)
@@ -999,7 +1011,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     if (event.kind === "ignore") return
     if (event.kind === "deploy_command") {
-      return onDeployCommand(event.repo, event.number, event.login, event.createdAt, signal)
+      return onDeployCommand(event.repo, event.number, event.login, event.createdAt, event.sha, signal)
     }
     // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
     return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)

@@ -31,7 +31,7 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`): lowercase le
 | `build` | `Build` | required | Exactly one of `dockerfile`, `static` or `railpack`, see below. |
 | `port` | `number` | required | The port the container listens on. Static builds default to `80`. |
 | `health` | `string \| false` | none | Path probed after deploy. Strongly recommended, see below. `false` marks the app `Ready` once the provider is done. |
-| `healthCheck` | `{ command } \| false` | derived | Command the provider runs inside the container as its health check. By default it is derived from `health` and needs `wget`, `curl` or `node` in the image; set a command for other images, or `false` for none. |
+| `healthCheck` | `{ command } \| false` | none | Command the provider runs inside the container as its health check. A command set here is always used. Without one, a check is derived from `health` only when the provider operator turns that on (it needs `wget`, `curl` or `node` in the image), and the server has no setting for that yet; `false` sends none. |
 | `memory` | `string` | `"512m"` | Memory limit for the preview container, a whole number of `m` or `g` from `16m` to `32g`. |
 | `dependsOn` | `string[]` | `[]` | Apps that must be `Ready` before this one deploys. Sets deploy order only. |
 | `env` | `Record<string, Value>` | `{}` | Runtime env and build args. See [Env and secrets](/docs/env-and-secrets). |
@@ -88,4 +88,4 @@ apps: {
 
 ## dependsOn
 
-Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. `dependsOn` only sets the order. `{{apps.<name>.url}}` works for any app in the config, since preview hosts are known before anything deploys, so `web` and `api` can point at each other (for CORS, say) without either depending on the other.
+Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. `dependsOn` only sets the order. `{{apps.<name>.url}}` works for any app in the config, since preview hosts are known before anything deploys, so `web` and `api` can point at each other (for CORS, say) without either depending on the other. Add `dependsOn` when the other app must be up first, for example when this app calls it during its build or at startup.
