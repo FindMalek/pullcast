@@ -18,7 +18,7 @@ export default definePreview({
 })
 `
 
-test("signed pull_request webhooks deploy through Dokploy, report a check run and comment, and tear down on close", async (t) => {
+test("signed opened, synchronize and closed webhooks deploy, redeploy and tear down through Dokploy", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-previews-"))
   t.after(() => rmSync(dataDir, { recursive: true, force: true }))
   const dokploy = await FakeDokploy.start()
@@ -112,7 +112,22 @@ test("signed pull_request webhooks deploy through Dokploy, report a check run an
   assert.equal(gh.comments.length, 1)
   assert.match(gh.comments[0]!.body, /\| web \| Ready \| \[web-shop-pr12\.preview\.test\]/)
 
-  const closed = pullRequest(12, head, { state: "closed" })
+  const next = sha(2)
+  gh.pulls.set(12, pullRequest(12, next))
+  await deliver("synchronize", pullRequest(12, next))
+  for (let i = 0; i < 500 && gh.check("web", next)?.conclusion !== "success"; i++) {
+    dokploy.drain()
+    await delay(10)
+  }
+  assert.equal(gh.check("web", next)?.conclusion, "success")
+  assert.equal(dokploy.called("application.dropDeployment").length, 2)
+  assert.equal(dokploy.appsOf(dokploy.environmentId).length, 1)
+  for (let i = 0; i < 200 && !gh.comments[0]?.body.includes(next.slice(0, 7)); i++) await delay(10)
+  assert.equal(gh.comments.length, 1)
+  assert.ok(gh.comments[0]!.body.includes(`Commit \`${next.slice(0, 7)}\``))
+  assert.match(gh.comments[0]!.body, /\| web \| Ready \| \[web-shop-pr12\.preview\.test\]/)
+
+  const closed = pullRequest(12, next, { state: "closed" })
   gh.pulls.set(12, closed)
   await deliver("closed", closed)
   for (let i = 0; i < 300 && dokploy.appsOf(dokploy.environmentId).length > 0; i++) {
