@@ -2,10 +2,10 @@
 
 Vercel-style pull request previews on your own server.
 
-Every pull request gets a live URL per app, one sticky comment that updates in place, a check run and a GitHub deployment, all torn down when the PR closes. Pullcast runs on Dokploy (Coolify next), reads apps from your pnpm or turborepo workspace, and is configured in one typed `pullcast.config.ts`.
+Every pull request gets a live URL per app, one sticky comment that updates in place, a check run and a GitHub deployment, all torn down when the PR closes. Pullcast runs on Dokploy (Coolify planned for M3) and is configured in one typed `pullcast.config.ts` that lists your apps explicitly.
 
 ```bash
-npx pullcast init
+npx pullcast init   # from the first npm release (M3); the name is reserved
 ```
 
 > Pre-release. Docs at [pullcast.findmalek.engineer](https://pullcast.findmalek.engineer), the design lives in [SPEC.md](SPEC.md), progress on the [project board](https://github.com/users/FindMalek/projects).

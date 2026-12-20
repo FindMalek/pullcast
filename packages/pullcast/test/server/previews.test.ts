@@ -1,0 +1,140 @@
+import assert from "node:assert/strict"
+import { createHmac, randomBytes } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import { createLogger, createSecretStore, openDatabase, startServer } from "../../src/server/index.ts"
+import { privateKey } from "../github/fake.ts"
+import { githubState, pullRequest, repository, sha } from "../orchestrator/harness.ts"
+import { FakeDokploy } from "../providers/dokploy/fake-server.ts"
+
+const WEBHOOK_SECRET = "webhook-secret-value"
+const CONFIG = `import { definePreview } from "pullcast"
+export default definePreview({
+  provider: "dokploy",
+  apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, health: "/health" } },
+})
+`
+
+test("signed opened, synchronize and closed webhooks deploy, redeploy and tear down through Dokploy", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pullcast-previews-"))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const dokploy = await FakeDokploy.start()
+  t.after(() => dokploy.close())
+
+  const key = randomBytes(32).toString("base64")
+  const seed = openDatabase(join(dataDir, "pullcast.db"))
+  const secrets = createSecretStore(seed, Buffer.from(key, "base64"))
+  secrets.set("app", "id", "4242")
+  secrets.set("app", "private_key", privateKey)
+  secrets.set("app", "webhook_secret", WEBHOOK_SECRET)
+  secrets.set("provider:dokploy", "url", dokploy.url)
+  secrets.set("provider:dokploy", "api_key", dokploy.apiKey)
+  secrets.set("instance", "id", "abc123")
+  seed.close()
+
+  const gh = githubState()
+  const head = sha(1)
+  gh.pulls.set(12, pullRequest(12, head))
+  const githubFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (!url.startsWith("https://api.github.com/")) return fetch(input, init)
+    if (url.endsWith("/access_tokens")) {
+      return Response.json(
+        { token: "tok", expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        { status: 201 },
+      )
+    }
+    if (url.includes("/contents/pullcast.config.ts")) {
+      return Response.json({ type: "file", encoding: "base64", content: Buffer.from(CONFIG).toString("base64") })
+    }
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined
+    const reply = gh.route({ method: init?.method ?? "GET", url, authorization: "", body, redirect: init?.redirect })
+    if (!reply) return Response.json({ message: "Not Found" }, { status: 404 })
+    return Response.json(reply.body ?? null, { status: reply.status ?? 200 })
+  }) as typeof fetch
+
+  const lines: string[] = []
+  const server = await startServer({
+    dataDir,
+    port: 0,
+    hostname: "127.0.0.1",
+    env: {
+      PULLCAST_SECRET_KEY: key,
+      PULLCAST_PUBLIC_URL: "https://pullcast.test",
+      PULLCAST_PREVIEW_DOMAIN: "preview.test",
+    },
+    log: createLogger((line) => lines.push(line)),
+    fetch: githubFetch,
+    previews: {
+      dokploy: { pollMs: 5, logGraceMs: 50 },
+      orchestrator: {
+        pollMs: 10,
+        commentDebounceMs: 10,
+        probe: async () => ({ state: "ready", status: 200 }),
+        source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
+      },
+    },
+  })
+  t.after(() => server.close())
+
+  let deliveries = 0
+  const deliver = async (action: string, pr: ReturnType<typeof pullRequest>) => {
+    const payload = JSON.stringify({ action, number: 12, pull_request: pr, repository, installation: { id: 5 } })
+    const res = await fetch(`http://127.0.0.1:${server.address.port}/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-github-delivery": `6f0b3a40-0000-4000-8000-00000000000${++deliveries}`,
+        "x-hub-signature-256": `sha256=${createHmac("sha256", WEBHOOK_SECRET).update(payload).digest("hex")}`,
+      },
+      body: payload,
+    })
+    assert.equal(res.status, 202)
+  }
+
+  await deliver("opened", pullRequest(12, head))
+
+  for (let i = 0; i < 500 && gh.check("web", head)?.conclusion !== "success"; i++) {
+    dokploy.drain()
+    await delay(10)
+  }
+  assert.equal(gh.check("web", head)?.conclusion, "success", lines.slice(-5).join("\n"))
+  assert.equal(dokploy.projectName, "pullcast-abc123")
+  assert.deepEqual(
+    dokploy.appsOf(dokploy.environmentId).map((app) => app.name),
+    ["pc-abc123-77-pr12-web"],
+  )
+  for (let i = 0; i < 200 && !/\| web \| Ready \|/.test(gh.comments[0]?.body ?? ""); i++) await delay(10)
+  assert.equal(gh.comments.length, 1)
+  assert.match(gh.comments[0]!.body, /\| web \| Ready \| \[web-shop-pr12\.preview\.test\]/)
+
+  const next = sha(2)
+  gh.pulls.set(12, pullRequest(12, next))
+  await deliver("synchronize", pullRequest(12, next))
+  for (let i = 0; i < 500 && gh.check("web", next)?.conclusion !== "success"; i++) {
+    dokploy.drain()
+    await delay(10)
+  }
+  assert.equal(gh.check("web", next)?.conclusion, "success")
+  assert.equal(dokploy.called("application.dropDeployment").length, 2)
+  assert.equal(dokploy.appsOf(dokploy.environmentId).length, 1)
+  for (let i = 0; i < 200 && !gh.comments[0]?.body.includes(next.slice(0, 7)); i++) await delay(10)
+  assert.equal(gh.comments.length, 1)
+  assert.ok(gh.comments[0]!.body.includes(`Commit \`${next.slice(0, 7)}\``))
+  assert.match(gh.comments[0]!.body, /\| web \| Ready \| \[web-shop-pr12\.preview\.test\]/)
+
+  const closed = pullRequest(12, next, { state: "closed" })
+  gh.pulls.set(12, closed)
+  await deliver("closed", closed)
+  for (let i = 0; i < 300 && dokploy.appsOf(dokploy.environmentId).length > 0; i++) {
+    dokploy.drain()
+    await delay(10)
+  }
+  assert.equal(dokploy.appsOf(dokploy.environmentId).length, 0)
+  for (let i = 0; i < 300 && !/\| web \| Torn down \|/.test(gh.comments[0]?.body ?? ""); i++) await delay(10)
+  assert.match(gh.comments[0]!.body, /\| web \| Torn down \|/)
+})

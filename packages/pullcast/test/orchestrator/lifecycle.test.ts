@@ -332,3 +332,53 @@ test("a config that moves to another provider tears the app down there, then dep
   )
   assert.match(h.comment(), /\| web \| Ready \| \[web-shop-pr12\.other\.test\]/)
 })
+
+test("a connection that goes away holds the previews instead of tearing them down", async () => {
+  const fake = new FakeProvider()
+  const live: Record<string, { adapter: FakeProvider; domain: string }> = {
+    keep: { adapter: fake, domain: "preview.test" },
+  }
+  const h = setup({ connections: live })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+
+  delete live.keep
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  assert.equal(fake.apps.size, 1)
+  assert.deepEqual(
+    h.db
+      .prepare("SELECT teardown FROM preview_apps")
+      .all()
+      .map((row) => row.teardown),
+    [0],
+  )
+  assert.match(
+    h.comment(),
+    /\| web \| Skipped \(provider isn't set up on this server\) \| \[web-shop-pr12\.preview\.test\]/,
+  )
+  assert.equal(h.gh.check("web", sha(2))?.conclusion, "neutral")
+  const output = (h.gh.check("web", sha(2)) as { output?: { summary: string } } | undefined)?.output
+  assert.match(String(output?.summary), /provider `keep` isn't set up on this server/)
+
+  live.keep = { adapter: fake, domain: "preview.test" }
+  h.pr("synchronize", 12, sha(3))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.equal(fake.apps.size, 1)
+})
+
+test("an app with health false is never probed", async () => {
+  const h = setup({ configs: () => ({ ...config, apps: { web: { ...config.apps.web!, health: false } } }) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.deepEqual(h.probes, [])
+  assert.match(h.comment(), /\| web \| Ready \|/)
+})

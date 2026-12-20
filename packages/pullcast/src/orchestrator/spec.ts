@@ -89,6 +89,6 @@ export function appSpec(input: {
     host: input.ctx.host,
     env,
     memoryMb: memoryMb(input.config.memory),
-    ...(input.config.health ? { health: input.config.health } : {}),
+    ...(typeof input.config.health === "string" ? { health: input.config.health } : {}),
   }
 }

@@ -48,6 +48,15 @@ const MIGRATIONS: readonly string[] = [
   );
   `,
   `
+  CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    login TEXT NOT NULL,
+    csrf TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  `,
+  `
   DROP TABLE previews;
   CREATE TABLE pull_requests (
     repo_id INTEGER NOT NULL,

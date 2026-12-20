@@ -235,13 +235,20 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     let config: PreviewConfig | null = null
     let connection: Connection | undefined
     let skip: SkipReason | null = null
+    let held: string | undefined
+    // A repo outside the allowlist hears nothing from this server, but its existing previews are not torn down.
+    let denied = false
     if (pr.open) {
       config = await options.config.load(pr.repo, pr.fork ? pr.baseSha : pr.headSha, signal)
       connection = config ? options.connection(config.provider) : undefined
-      if (config && !connection) log.warn("config names an unknown connection", { repo: pr.repo.id })
+      if (config && !connection) {
+        log.warn("config names an unknown connection", { repo: pr.repo.id })
+        held = `provider \`${config.provider}\` isn't set up on this server`
+      }
       if (config && connection && !allowed(config.provider, pr.repo)) {
         log.warn("connection not allowed for this repo", { repo: pr.repo.id, provider: config.provider })
         connection = undefined
+        denied = true
       }
       if (config && connection) skip = await skipFor(pr, config, approved === pr.headSha, signal)
     }
@@ -250,6 +257,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (handled(pr, seen)) return []
       store.savePr(prRow)
       const existing = store.apps(...key)
+      if (config && denied) return markForTeardown(existing.filter((row) => !Object.hasOwn(config!.apps, row.app)))
+      if (config && held) return hold(pr, config, existing, held)
       if (!config || !connection) return markForTeardown(existing)
       const names = Object.keys(config.apps)
       const wanted = names.slice(0, MAX_APPS)
@@ -273,6 +282,38 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     })
     for (const name of touched) tickSoon(name)
     syncSoon(...key)
+  }
+
+  /**
+   * The config names a connection this server can't use. Previews are kept as they are, since only a closed PR or an
+   * app gone from the config is a reason to tear one down; the comment and check runs say why nothing deploys.
+   */
+  function hold(pr: PullRequestView, config: PreviewConfig, existing: AppRow[], detail: string): string[] {
+    const wanted = Object.keys(config.apps).slice(0, MAX_APPS)
+    const stale = markForTeardown(existing.filter((row) => !wanted.includes(row.app)))
+    for (const name of wanted) {
+      if (!validName(pr.repo.id, pr.number, name)) continue
+      let row = store.app(pr.repo.id, pr.number, name)
+      if (!row) {
+        const spec = { config: config.apps[name]!, host: "", connection: config.provider }
+        store.insertApp({
+          repo_id: pr.repo.id,
+          pr_number: pr.number,
+          app: name,
+          connection: config.provider,
+          spec,
+          status: "skipped",
+        })
+        row = store.app(pr.repo.id, pr.number, name)!
+      }
+      const waiting = unsubmitted(row)
+      if (waiting && waiting !== pr.headSha) report(row, waiting, "superseded")
+      if (row.flight === null) {
+        store.update(row, { target_sha: null, status: "skipped", skip_reason: "provider", retry_at: null }, true)
+      }
+      report(row, pr.headSha, "skipped", detail)
+    }
+    return stale
   }
 
   function markForTeardown(rows: AppRow[]): string[] {
@@ -723,6 +764,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   ): Promise<{ ok: true } | { ok: false; detail: string }> {
     const host = row.spec.host
     const health = row.spec.config.health ?? "/"
+    if (health === false) return { ok: true }
     const path = health.startsWith("/") ? health : `/${health}`
     const adapter = connection.adapter
     const before = flight.containers
