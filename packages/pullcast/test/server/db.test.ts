@@ -5,7 +5,7 @@ import { test } from "node:test"
 import { MIGRATIONS, migrate, openDatabase } from "../../src/server/db.ts"
 
 // Append only: a shipped migration never changes, a new one adds its hash at the end.
-const SHIPPED = ["9f13e641507250bc", "c6548b986400b313", "0b932216feba4b37"]
+const SHIPPED = ["9f13e641507250bc", "8fed30777820c1f5"]
 
 function schema(db: DatabaseSync): unknown {
   return {

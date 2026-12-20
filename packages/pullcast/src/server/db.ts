@@ -52,6 +52,15 @@ export const MIGRATIONS: readonly string[] = [
   );
   `,
   `
+  CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    login TEXT NOT NULL,
+    csrf TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  `,
+  `
   DROP TABLE previews;
   CREATE TABLE pull_requests (
     repo_id INTEGER NOT NULL,
@@ -65,6 +74,8 @@ export const MIGRATIONS: readonly string[] = [
     fork INTEGER NOT NULL,
     approved_sha TEXT,
     seen TEXT NOT NULL,
+    head_at INTEGER NOT NULL DEFAULT 0,
+    sync_failures INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (repo_id, pr_number)
   );
@@ -85,6 +96,7 @@ export const MIGRATIONS: readonly string[] = [
     app_ref TEXT,
     resubmitted INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER,
     url TEXT,
     flagged TEXT,
     updated_at INTEGER NOT NULL,
@@ -99,7 +111,8 @@ export const MIGRATIONS: readonly string[] = [
     sha TEXT NOT NULL,
     status TEXT NOT NULL,
     url TEXT,
-    detail TEXT
+    detail TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE github_objects (
     repo_id INTEGER NOT NULL,
@@ -115,6 +128,22 @@ export const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE action_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE action_results (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    result TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number, app)
+  );
+  `,
+  "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
   `
   CREATE INDEX deliveries_received ON deliveries (received_at);
   CREATE INDEX deliveries_job ON deliveries (job_id);

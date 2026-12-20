@@ -31,8 +31,8 @@ function mono(name: string, type: "light" | "dark", c: Ramp) {
 export const MONO_LIGHT = mono("pullcast-light", "light", {
   fg: "#171717",
   soft: "#525252",
-  muted: "#737373",
-  faint: "#737373",
+  muted: "#636363",
+  faint: "#636363",
 })
 
 export const MONO_DARK = mono("pullcast-dark", "dark", {

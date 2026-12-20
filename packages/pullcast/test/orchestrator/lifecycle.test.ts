@@ -1,7 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { FakeProvider } from "../../src/providers/fake/index.ts"
-import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
+import type { ProbeHealthOptions } from "../../src/net/safe-fetch.ts"
+import { FAKE_FAILING_ARCHIVE, FakeProvider } from "../../src/providers/fake/index.ts"
+import {
+  type AppRef,
+  BusyError,
+  type ContainerInfo,
+  type DeployRef,
+  type SourceRef,
+} from "../../src/providers/index.ts"
 import { createLogger } from "../../src/server/log.ts"
 import { createPruner } from "../../src/server/prune.ts"
 import { config, repository, setup, sha } from "./harness.ts"
@@ -72,6 +79,106 @@ test("a build that crashes on boot is failed (unhealthy)", async () => {
   assert.equal(h.gh.statuses.at(-1)?.state, "failure")
 })
 
+/** A provider that stops unhealthy previews, with the new containers it reports and the apps it stopped. */
+function stopping() {
+  const fake = new FakeProvider()
+  const stopped: string[] = []
+  const containers: ContainerInfo[] = []
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async snapshotContainers() {
+      return [...containers]
+    },
+    async afterUnhealthy(ref: AppRef) {
+      stopped.push(ref.name)
+      return "stopped" as const
+    },
+  })
+  return { fake, provider, stopped, containers }
+}
+
+const probeUnless = (unhealthy: Set<string>) => async (o: ProbeHealthOptions) =>
+  (await o.isNewContainer?.()) && !unhealthy.has(o.allowedHost)
+    ? { state: "ready" as const, status: 200 }
+    : { state: "unhealthy" as const, status: 502 }
+
+test("a build whose container never comes up is stopped, and the next good build brings it back", async () => {
+  const { fake, provider, stopped, containers } = stopping()
+  const h = setup({ provider, probeImpl: probeUnless(new Set()) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.deepEqual(stopped, ["pc-abc123-77-pr12-web"])
+  assert.match(h.comment(), /\| web \| Failed \(unhealthy\), preview stopped \| - \|/)
+  assert.match(h.comment(), /a restart would boot the failing build/)
+  assert.doesNotMatch(h.comment(), /No rollback on in-place redeploy/)
+  assert.equal(h.gh.check("web", sha(1))?.conclusion, "failure")
+
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  containers.push({ id: "new", running: true, health: "healthy" })
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), new RegExp(`\\| web \\| Ready \\| \\[${HOST.replaceAll(".", "\\.")}\\]`))
+  assert.deepEqual(stopped, ["pc-abc123-77-pr12-web"])
+})
+
+test("a build whose container is up but fails the probe through the router keeps serving", async () => {
+  const { fake, provider, stopped, containers } = stopping()
+  const h = setup({ provider, probeImpl: probeUnless(new Set([HOST])) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  containers.push({ id: "new", running: true, health: "healthy" })
+  fake.drain()
+  await h.run()
+  assert.deepEqual(stopped, [])
+  assert.match(h.comment(), new RegExp(`\\| web \\| Failed \\(unhealthy\\) \\| \\[${HOST.replaceAll(".", "\\.")}\\]`))
+  assert.match(h.comment(), /No rollback on in-place redeploy/)
+})
+
+test("a stopped preview stays marked stopped when the next push fails to build", async () => {
+  const { fake, provider, containers } = stopping()
+  const h = setup({ provider, probeImpl: probeUnless(new Set()) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  provider.deploy = async (ref: AppRef, source: SourceRef) =>
+    fake.deploy(ref, { ...source, archive: FAKE_FAILING_ARCHIVE })
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Failed, preview stopped \| - \|/)
+
+  provider.deploy = (ref: AppRef, source: SourceRef) => fake.deploy(ref, source)
+  h.pr("synchronize", 12, sha(3))
+  await h.run()
+  containers.push({ id: "new", running: true, health: "healthy" })
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.doesNotMatch(h.comment(), /stopped/)
+})
+
+test("a stopped preview that is torn down and reopened does not carry the stopped marker", async () => {
+  const { fake, provider } = stopping()
+  const h = setup({ provider, probeImpl: probeUnless(new Set()) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  provider.deploy = async (ref: AppRef, source: SourceRef) =>
+    fake.deploy(ref, { ...source, archive: FAKE_FAILING_ARCHIVE })
+  h.pr("reopened", 12, sha(2))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Failed \|/)
+})
+
 test("a fork pr is skipped until a writer comments /pullcast deploy, and a new push needs approval again", async () => {
   const h = setup()
   h.pr("opened", 12, sha(1), { fork: true })
@@ -80,11 +187,12 @@ test("a fork pr is skipped until a writer comments /pullcast deploy, and a new p
   assert.deepEqual(h.configLoads, [sha(0xba5e)], "forks read the base config")
   assert.equal(h.fake.deploys.length, 0)
 
+  h.clock.now += 1000
   const command = (login: string) =>
     h.deliver("issue_comment", {
       action: "created",
       issue: { number: 12, pull_request: {} },
-      comment: { body: "/pullcast deploy", user: { login } },
+      comment: { body: "/pullcast deploy", user: { login }, created_at: new Date(h.clock.now).toISOString() },
       repository,
       installation: { id: 5 },
     })
@@ -245,6 +353,8 @@ test("one app that keeps failing does not block other prs on the connection", as
     fake.deploys.map((d) => d.sha),
     [sha(2)],
   )
+  fake.drain()
+  await h.run(80)
   assert.ok(h.gh.comments.some((c) => /\| web \| Failed \|/.test(c.body)))
 })
 
@@ -272,7 +382,7 @@ test("a provider busy with the app gets the upload again later", async () => {
   let calls = 0
   const provider = Object.assign(Object.create(fake) as FakeProvider, {
     async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
-      if (++calls === 1) throw Object.assign(new Error("a build of this app is still queued"), { name: "BusyError" })
+      if (++calls === 1) throw new BusyError("a build of this app is still queued")
       return fake.deploy(ref, source)
     },
   })
@@ -369,7 +479,11 @@ test("a fork pr reopened after its rows were pruned needs a new /pullcast deploy
   h.deliver("issue_comment", {
     action: "created",
     issue: { number: 12, pull_request: {} },
-    comment: { body: "/pullcast deploy", user: { login: "maintainer" } },
+    comment: {
+      body: "/pullcast deploy",
+      user: { login: "maintainer" },
+      created_at: new Date(h.clock.now).toISOString(),
+    },
     repository,
     installation: { id: 5 },
   })

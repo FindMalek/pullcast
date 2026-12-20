@@ -66,7 +66,12 @@ export function PrComment() {
           <code className="font-mono text-xs">a1b2c3d</code>
         </p>
 
-        <div className="overflow-x-auto border">
+        <section
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: keyboard scroll for the wide table
+          tabIndex={0}
+          aria-label="Preview status per app"
+          className="overflow-x-auto border outline-offset-[-2px] focus-visible:outline-2 focus-visible:outline-ring"
+        >
           <table className="w-full min-w-[34rem] border-collapse text-left text-[13px]">
             <thead className="bg-muted font-mono text-[11px] text-muted-foreground uppercase tracking-wider">
               <tr>
@@ -107,7 +112,7 @@ export function PrComment() {
               ))}
             </tbody>
           </table>
-        </div>
+        </section>
 
         <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[auto_1fr]">
           {FIELDS.map(([label, value, secret]) => (
