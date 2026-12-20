@@ -9,6 +9,8 @@ import {
   type DeployRef,
   type SourceRef,
 } from "../../src/providers/index.ts"
+import { createLogger } from "../../src/server/log.ts"
+import { createPruner } from "../../src/server/prune.ts"
 import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
@@ -438,4 +440,95 @@ test("a config that moves to another provider tears the app down there, then dep
     [sha(2)],
   )
   assert.match(h.comment(), /\| web \| Ready \| \[web-shop-pr12\.other\.test\]/)
+})
+
+const DAY = 24 * 60 * 60_000
+
+async function closeAndForget(h: ReturnType<typeof setup>, number: number, head: string, fork = false) {
+  h.pr("closed", number, head, { fork })
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.clock.now += 91 * DAY
+  const pruner = createPruner({ db: h.db, jobs: h.jobs, log: createLogger(() => {}), now: () => h.clock.now })
+  assert.equal((await pruner.prune()).pull_requests, 1)
+}
+
+test("a pr reopened after its rows were pruned deploys again under the same comment", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  await closeAndForget(h, 12, sha(1))
+
+  h.pr("reopened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 2)
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.equal(h.gh.comments.length, 1)
+})
+
+test("a fork pr reopened after its rows were pruned needs a new /pullcast deploy", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: {
+      body: "/pullcast deploy",
+      user: { login: "maintainer" },
+      created_at: new Date(h.clock.now).toISOString(),
+    },
+    repository,
+    installation: { id: 5 },
+  })
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 1)
+  await closeAndForget(h, 12, sha(1), true)
+
+  h.pr("reopened", 12, sha(1), { fork: true })
+  await h.run()
+  assert.equal(h.fake.deploys.length, 1)
+  assert.match(h.comment(), /\| web \| Skipped \(fork\) \|/)
+})
+
+const gitOf = (h: ReturnType<typeof setup>) => [...h.fake.apps.values()].map((a) => a.spec.git)
+
+test("a git-building provider is told to clone the base repo at the PR's base branch", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { base: "develop" })
+  await h.run()
+  assert.deepEqual(gitOf(h), [{ repository: "acme/shop", branch: "develop" }])
+})
+
+test("an approved fork clones the base repo, not the fork, and its head is built by sha", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.clock.now += 1000
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: {
+      body: "/pullcast deploy",
+      user: { login: "maintainer" },
+      created_at: new Date(h.clock.now).toISOString(),
+    },
+    repository,
+    installation: { id: 5 },
+  })
+  await h.run()
+  assert.deepEqual(gitOf(h), [{ repository: "acme/shop", branch: "main" }])
+  assert.deepEqual(
+    h.fake.deploys.map((d) => d.sha),
+    [sha(1)],
+  )
 })

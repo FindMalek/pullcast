@@ -9,7 +9,7 @@ import { createApp } from "../../src/server/app.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createJobStore } from "../../src/server/jobs.ts"
 import { createLogger } from "../../src/server/log.ts"
-import { createPruner, PRUNE_JOB } from "../../src/server/prune.ts"
+import { createPruner, FORGET_TABLES, PRUNE_JOB } from "../../src/server/prune.ts"
 import { createRunner } from "../../src/server/runner.ts"
 
 const DAY = 24 * 60 * 60_000
@@ -17,7 +17,13 @@ const quiet = createLogger(() => {})
 
 function setup(
   db: DatabaseSync = openDatabase(":memory:"),
-  extra: { batchSize?: number; maxRowsPerTable?: number; maxAttempts?: number } = {},
+  extra: {
+    batchSize?: number
+    maxRowsPerTable?: number
+    maxAttempts?: number
+    closedPrMs?: number
+    forgetPrMs?: number
+  } = {},
 ) {
   const clock = { t: 100 * DAY }
   const now = () => clock.t
@@ -70,7 +76,7 @@ test("prunes old rows, keeps fresh ones and logs table sizes", async () => {
 
   const deleted = await pruner.prune()
 
-  assert.deepEqual(deleted, { deliveries: 1, jobs: 2, timers: 1, github_objects: 1 })
+  assert.deepEqual(deleted, { deliveries: 1, jobs: 2, timers: 1, github_objects: 1, pull_requests: 0, preview_apps: 0 })
   const guids = db
     .prepare("SELECT guid FROM deliveries ORDER BY guid")
     .all()
@@ -269,8 +275,20 @@ test("an aborted prune deletes nothing", async () => {
   const { db, clock, pruner, count } = setup()
   const delivery = db.prepare("INSERT INTO deliveries (guid, event, received_at) VALUES (?, 'e', ?)")
   for (let i = 0; i < 3; i++) delivery.run(`g${i}`, clock.t - 8 * DAY)
-  assert.deepEqual(await pruner.prune(AbortSignal.abort()), { deliveries: 0, jobs: 0, timers: 0, github_objects: 0 })
+  closedPr(db, 1, 0, clock.t - 91 * DAY)
+  previewApp(db, 1, "torn-down", clock.t - 91 * DAY)
+  assert.deepEqual(await pruner.prune(AbortSignal.abort()), {
+    deliveries: 0,
+    jobs: 0,
+    timers: 0,
+    github_objects: 0,
+    pull_requests: 0,
+    preview_apps: 0,
+  })
   assert.equal(count("deliveries"), 3)
+  assert.equal(count("pull_requests"), 1)
+  assert.equal(count("preview_apps"), 1)
+  assert.equal(count("github_objects"), 1)
 })
 
 test("a prune that throws still leaves the next one queued", async () => {
@@ -284,4 +302,116 @@ test("a prune that throws still leaves the next one queued", async () => {
     queued.map((r) => r.run_after),
     [clock.t + 60 * 60_000],
   )
+})
+
+function previewApp(db: DatabaseSync, pr: number, status: string, updatedAt: number): void {
+  db.prepare(
+    "INSERT INTO preview_apps (repo_id, pr_number, app, connection, spec, status, updated_at) VALUES (1, ?, 'web', 'c', '{}', ?, ?)",
+  ).run(pr, status, updatedAt)
+}
+
+const prNumbers = (db: DatabaseSync, table: string) =>
+  db
+    .prepare(`SELECT DISTINCT pr_number FROM ${table} ORDER BY pr_number`)
+    .all()
+    .map((r) => r.pr_number)
+
+test("forgets a pr closed and torn down 90 days ago, with its apps and github objects", async () => {
+  const { db, clock, pruner } = setup(openDatabase(":memory:"), { closedPrMs: 365 * DAY })
+  const old = clock.t - 91 * DAY
+  closedPr(db, 1, 0, old)
+  previewApp(db, 1, "torn-down", old)
+  closedPr(db, 2, 0, old)
+  closedPr(db, 3, 0, clock.t - 89 * DAY)
+  previewApp(db, 3, "torn-down", clock.t - 89 * DAY)
+  closedPr(db, 4, 1, old)
+  previewApp(db, 4, "torn-down", old)
+  closedPr(db, 5, 0, old)
+  previewApp(db, 5, "failed", old)
+  closedPr(db, 6, 0, old)
+  previewApp(db, 6, "torn-down", clock.t - DAY)
+  closedPr(db, 7, 0, old)
+  previewApp(db, 7, "torn-down", old)
+  db.prepare(
+    "INSERT INTO github_outbox (repo_id, pr_number, app, sha, status) VALUES (1, 7, 'web', 'sha', 'torn-down')",
+  ).run()
+
+  const deleted = await pruner.prune()
+  assert.deepEqual([deleted.pull_requests, deleted.preview_apps, deleted.github_objects], [2, 1, 2])
+
+  assert.deepEqual(prNumbers(db, "pull_requests"), [3, 4, 5, 6, 7])
+  assert.deepEqual(prNumbers(db, "preview_apps"), [3, 4, 5, 6, 7])
+  assert.deepEqual(prNumbers(db, "github_objects"), [3, 4, 5, 6, 7])
+})
+
+test("batches of closed prs keep the ones that don't qualify (resuming past them only saves a rescan)", async () => {
+  const { db, clock, pruner } = setup(openDatabase(":memory:"), { batchSize: 1 })
+  for (let pr = 1; pr <= 5; pr++) closedPr(db, pr, pr % 2, clock.t - 91 * DAY)
+  assert.equal((await pruner.prune()).pull_requests, 2)
+  assert.deepEqual(prNumbers(db, "pull_requests"), [1, 3, 5])
+})
+
+test("forgets at most maxRowsPerTable prs a run and leaves the rest for the next", async () => {
+  const { db, clock, pruner, count } = setup(openDatabase(":memory:"), { batchSize: 1, maxRowsPerTable: 2 })
+  for (let pr = 1; pr <= 3; pr++) closedPr(db, pr, 0, clock.t - 91 * DAY)
+  assert.equal((await pruner.prune()).pull_requests, 2)
+  assert.equal(count("pull_requests"), 1)
+  assert.equal((await pruner.prune()).pull_requests, 1)
+  assert.equal(count("pull_requests"), 0)
+})
+
+test("forgetting a pr deletes at most maxRowsPerTable github objects a run, and the pr goes with its last one", async () => {
+  // 365 days: only the forget deletes them; 7: the closed-pr drain spends the cap first.
+  for (const closedPrMs of [365 * DAY, 7 * DAY]) {
+    const { db, clock, pruner, count } = setup(openDatabase(":memory:"), { maxRowsPerTable: 2, closedPrMs })
+    closedPr(db, 1, 0, clock.t - 91 * DAY)
+    const object = db.prepare(
+      "INSERT INTO github_objects (repo_id, pr_number, app, sha, check_run_id, deployment_id) VALUES (1, 1, 'web', ?, 1, 2)",
+    )
+    object.run("sha2")
+    object.run("sha3")
+    const first = await pruner.prune()
+    assert.deepEqual([first.github_objects, first.pull_requests], [2, 0])
+    assert.equal(count("pull_requests"), 1)
+    const second = await pruner.prune()
+    assert.deepEqual([second.github_objects, second.pull_requests], [1, 1])
+    assert.equal(count("pull_requests"), 0)
+  }
+})
+
+test("a pr or app touched exactly forgetPrMs ago is kept, a millisecond older is forgotten", async () => {
+  const { db, clock, pruner } = setup()
+  const edge = clock.t - 90 * DAY
+  closedPr(db, 1, 0, edge)
+  closedPr(db, 2, 0, edge - 1)
+  closedPr(db, 3, 0, edge - 1)
+  previewApp(db, 3, "torn-down", edge)
+  closedPr(db, 4, 0, edge - 1)
+  previewApp(db, 4, "torn-down", edge - 1)
+  assert.equal((await pruner.prune()).pull_requests, 2)
+  assert.deepEqual(prNumbers(db, "pull_requests"), [1, 3])
+})
+
+test("forgetPrMs sets how long a closed pr is kept", async () => {
+  const { db, clock, pruner } = setup(openDatabase(":memory:"), { forgetPrMs: 30 * DAY })
+  closedPr(db, 1, 0, clock.t - 31 * DAY)
+  closedPr(db, 2, 0, clock.t - 29 * DAY)
+  assert.equal((await pruner.prune()).pull_requests, 1)
+  assert.deepEqual(prNumbers(db, "pull_requests"), [2])
+})
+
+test("every table keyed by pr is emptied when a pr is forgotten", () => {
+  const db = openDatabase(":memory:")
+  const tables = db
+    .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    .all()
+    .map((r) => String(r.name))
+    .filter((table) => {
+      const columns = db
+        .prepare("SELECT name FROM pragma_table_info(?)")
+        .all(table)
+        .map((c) => c.name)
+      return columns.includes("repo_id") && columns.includes("pr_number")
+    })
+  assert.deepEqual(tables.sort(), [...FORGET_TABLES].sort())
 })
