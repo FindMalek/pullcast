@@ -1,5 +1,11 @@
+import type { DatabaseSync } from "node:sqlite"
 import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../../src/net/safe-fetch.ts"
-import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../src/orchestrator/index.ts"
+import {
+  type BuildLogs,
+  createOrchestrator,
+  type PreviewConfig,
+  type RepoCoords,
+} from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
 import { createJobStore, createLogger, createRunner, openDatabase } from "../../src/server/index.ts"
@@ -30,11 +36,14 @@ function githubState() {
   const deployments: { id: number; sha: string; environment: string; performed_via_github_app: { id: number } }[] = []
   const statuses: { deployment: number; state: string; environment_url?: string }[] = []
   const permissions = new Map<string, string>()
-  const pulls = new Map<number, unknown>()
+  const pulls = new Map<number, ReturnType<typeof pullRequest>>()
+  /** What GitHub says about the repo now, whatever the deliveries in flight carry. */
+  const repo = { private: false }
   let seq = 100
   const route = (call: Call) => {
     const path = call.url.startsWith(API) ? call.url.slice(API.length) : undefined
     if (path === undefined) return undefined
+    if (path === "") return { body: { ...repository, private: repo.private } }
     const body = call.body as Record<string, unknown>
     const m1 = /^\/issues\/(\d+)\/comments/.exec(path)
     if (m1) {
@@ -92,13 +101,15 @@ function githubState() {
     const m7 = /^\/pulls\/(\d+)$/.exec(path)
     if (m7) {
       const pr = pulls.get(Number(m7[1]))
-      return pr ? { body: pr } : undefined
+      return pr
+        ? { body: { ...pr, base: { ...pr.base, repo: { ...pr.base.repo, private: repo.private } } } }
+        : undefined
     }
     return undefined
   }
   const check = (app: string, head: string) =>
     checkRuns.find((r) => r.name === `pullcast / ${app}` && r.head_sha === head)
-  return { comments, checkRuns, deployments, statuses, permissions, pulls, route, check }
+  return { comments, checkRuns, deployments, statuses, permissions, pulls, repo, route, check }
 }
 
 export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full_name: "acme/shop" }
@@ -142,6 +153,8 @@ export function setup(
     useRealProbe?: boolean
     backoff?: number
     configs?: (sha: string) => PreviewConfig | null
+    private?: boolean
+    logs?: (db: DatabaseSync, provider: ProviderAdapter, now: () => number) => BuildLogs
     reconcileMs?: number
     reconcileBatch?: number
   } = {},
@@ -156,8 +169,10 @@ export function setup(
   const other = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
+  gh.repo.private = options.private === true
   const { app, calls: ghCalls } = fakeGitHub([...(options.routes ?? []), gh.route])
   const configLoads: string[] = []
+  const logs = options.logs?.(db, provider, now)
   const probes: string[] = []
   const orchestrator = createOrchestrator({
     db,
@@ -165,6 +180,7 @@ export function setup(
     log,
     now,
     instance: "abc123",
+    ...(logs ? { logs } : {}),
     ...(options.lostAfterMs ? { lostAfterMs: options.lostAfterMs } : {}),
     github: (id, signal) => app.installation(id, signal),
     config: {
@@ -241,7 +257,8 @@ export function setup(
         ...(action === "closed" ? { state: "closed" } : {}),
       })
       gh.pulls.set(number, pr)
-      this.deliver("pull_request", { action, number, pull_request: pr, repository, installation: { id: 5 } })
+      const repo = options.private ? { ...repository, private: true } : repository
+      this.deliver("pull_request", { action, number, pull_request: pr, repository: repo, installation: { id: 5 } })
     },
     /** Runs due jobs, moving the clock to the next scheduled one, until nothing is queued or `steps` run out. */
     async run(steps = 40) {

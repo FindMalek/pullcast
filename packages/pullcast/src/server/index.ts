@@ -1,16 +1,20 @@
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
 import type { Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
+import type { GitHubClient } from "../github/client.ts"
 import { createGitHubApp, type GitHubApp } from "../github/index.ts"
+import type { ProviderAdapter } from "../providers/index.ts"
 import { mountAction } from "./action.ts"
 import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
 import { createJobStore, type JobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
+import { createLogService, type LogService } from "./logs/service.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 import { checkRepo, readSettings, recordRefused } from "./settings.ts"
@@ -21,6 +25,7 @@ export { createApp } from "./app.ts"
 export { openDatabase } from "./db.ts"
 export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
+export { createLogService, LOG_LIMITS, type LogService } from "./logs/service.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 export {
@@ -41,10 +46,35 @@ export interface ServeOptions {
   log?: Logger
   handler?: JobHandler
   /** Builds the handler once the database and job store exist, e.g. the orchestrator. */
-  createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger }) => JobHandler
+  createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger; logs: LogService }) => JobHandler
+  /** The provider adapter behind a connection name, for log streaming. */
+  logAdapter?: (connection: string) => ProviderAdapter | undefined
+  /** The orchestrator's installation clients; log links then recheck the repo's visibility on GitHub. */
+  github?: (installationId: number, signal: AbortSignal) => GitHubClient
   fetch?: typeof fetch
   /** How long close() lets in-flight requests finish before dropping their connections. */
   closeTimeoutMs?: number
+}
+
+/** Server-wide secrets that must never show in a build log. */
+const APP_SECRET_NAMES = ["webhook_secret", "private_key", "client_secret"]
+
+function trustedProxies(value: string | undefined): number {
+  if (value === undefined || value === "") return 0
+  const count = Number(value)
+  if (!Number.isInteger(count) || count < 0 || count > 10) {
+    throw new Error("PULLCAST_TRUSTED_PROXIES must be a whole number of proxies from 0 to 10")
+  }
+  return count
+}
+
+/** The log link key lives in the secret store, so rotating the store key rotates nothing else. */
+function logLinkKey(secrets: SecretStore): Buffer {
+  const stored = secrets.get("app", "log_link_key")
+  if (stored) return Buffer.from(stored, "base64")
+  const key = randomBytes(32)
+  secrets.set("app", "log_link_key", key.toString("base64"))
+  return key
 }
 
 const CLOSE_TIMEOUT_MS = 8_000
@@ -97,6 +127,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
   const db = openDataDir(options.dataDir)
   let server: ServerType | undefined
   let runner: Runner | undefined
+  let logs: LogService | undefined
   try {
     const { key, source } = loadSecretKey(env, options.dataDir, !hasEncryptedData(db))
     if (source === "generated") log.warn("generated a new secret key file; back it up", { dataDir: options.dataDir })
@@ -113,7 +144,23 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       throw error
     }
     const jobs = createJobStore(db)
-    const handler = options.handler ?? options.createHandler?.({ db, jobs, log })
+    logs = createLogService({
+      db,
+      key: logLinkKey(secrets),
+      publicUrl: env.PULLCAST_PUBLIC_URL ?? "",
+      trustedProxies: trustedProxies(env.PULLCAST_TRUSTED_PROXIES),
+      adapter: (connection) => options.logAdapter?.(connection),
+      secret: (repoId, name) => secrets.get(`repo:${repoId}`, name),
+      globalSecrets: () =>
+        [
+          ...APP_SECRET_NAMES.map((name) => secrets.get("app", name)),
+          secrets.get("provider:dokploy", "api_key"),
+          env.PULLCAST_WEBHOOK_SECRET,
+        ].filter((value) => value !== undefined),
+      log,
+      ...(options.github ? { github: options.github } : {}),
+    })
+    const handler = options.handler ?? options.createHandler?.({ db, jobs, log, logs })
     runner = handler ? createRunner({ jobs, handler, log }) : undefined
 
     const admins = parseAdmins(env.PULLCAST_ADMINS)
@@ -146,6 +193,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       log,
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
+      mount: (hono) => logs?.mount(hono),
       isRepoAllowed: (repo) => checkRepo(db, readSettings(secrets).allow, repo),
       onRefused: (_event, repos, delivery) => recordRefused(db, repos, delivery),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
@@ -213,6 +261,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
         }, options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS)
         try {
           await started?.stop()
+          logs?.close()
           await closed
         } finally {
           clearTimeout(hardClose)
@@ -223,6 +272,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     }
   } catch (error) {
     await runner?.stop()
+    logs?.close()
     server?.close()
     db.close()
     throw error

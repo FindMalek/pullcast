@@ -56,6 +56,7 @@ function seed(db: DatabaseSync) {
     open: 1,
     fork: 0,
     approved_sha: null,
+    private: 0,
     seen: "",
     head_at: NOW,
   })

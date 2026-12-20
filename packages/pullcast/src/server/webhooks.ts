@@ -11,6 +11,7 @@ export function verifySignature(secret: string, body: Uint8Array, header: string
 
 const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review", "converted_to_draft"])
 const DEPLOY_COMMAND = /^\/pullcast deploy(\s|$)/
+const VISIBILITY_ACTIONS = new Set(["publicized", "privatized"])
 
 type Payload = Record<string, unknown>
 export const asObject = (value: unknown): Payload | undefined =>
@@ -28,6 +29,7 @@ export function classifyEvent(event: string, payload: Payload): EventDecision {
       ? "enqueue"
       : "ignore"
   }
+  if (event === "repository") return VISIBILITY_ACTIONS.has(String(payload.action)) ? "enqueue" : "ignore"
   if (event === "installation" || event.startsWith("installation_")) return "enqueue"
   return "ignore"
 }

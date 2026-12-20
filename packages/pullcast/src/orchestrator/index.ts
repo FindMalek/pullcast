@@ -59,6 +59,7 @@ const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const MAX_FAILURES = 5
 const MAX_STATUS_FAILURES = 30
 const SYNC_RETRY_MS = 30_000
+const RESYNC_GAP_MS = 1_000
 const MAX_BACKOFF_MS = 30 * 60_000
 const BUSY_RETRY_MS = 30_000
 /** Tries for a GitHub write that keeps failing: a refusal (403, 422) is not going to change, a 5xx may. */
@@ -141,9 +142,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
   const tickSoon = (connection: string, delay = 0) =>
     schedule(`tick:${connection}`, TICK_JOB, { connection }, now() + delay)
-  function syncSoon(repoId: number, pr: number): void {
+  function syncSoon(repoId: number, pr: number, delay = 0): void {
     const key = `sync:${repoId}:${pr}`
-    schedule(key, SYNC_JOB, { repoId, pr }, Math.max(now() + debounceMs, syncHold.get(key) ?? 0))
+    schedule(key, SYNC_JOB, { repoId, pr }, Math.max(now() + debounceMs + delay, syncHold.get(key) ?? 0))
   }
 
   const coords = (pr: PrRow): RepoCoords => ({
@@ -217,7 +218,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
 
   const seenOf = (pr: PullRequestView, approved: string | null): string =>
-    JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+    JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha, pr.repo.private === true])
 
   /** The event was handled already, unless it redelivers a commit whose build failed: that builds it again. */
   function handled(pr: PullRequestView, seen: string): boolean {
@@ -247,6 +248,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       open: pr.open ? 1 : 0,
       fork: pr.fork ? 1 : 0,
       approved_sha: approved,
+      private: pr.repo.private === true ? 1 : 0,
       seen,
       // GitHub's clock, the one a deploy command's `created_at` is on: this server's clock may be behind it.
       head_at: previous?.head_sha === pr.headSha ? previous.head_at : pr.updatedAt,
@@ -594,6 +596,40 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     })
     syncSoon(row.repo_id, row.pr_number)
     log.info("build submitted", { app: ref.name, sha, deployId: deployed.id })
+    logStarted(row, flight, deployed)
+  }
+
+  /** Log keeping never stops a build: its failures are logged and dropped. */
+  function logStarted(row: AppRow, flight: Flight, deploy: DeployRef): void {
+    if (!options.logs) return
+    const secretNames = Object.values(row.spec.config.env ?? {}).flatMap((value) =>
+      typeof value === "string" ? [] : [value.secret],
+    )
+    const key = { repoId: row.repo_id, pr: row.pr_number, app: row.app, sha: flight.sha }
+    try {
+      options.logs.started({ ...key, submittedAt: flight.submittedAt, connection: row.connection, deploy, secretNames })
+    } catch (error) {
+      log.warn("build log not started", { ...key, error })
+    }
+  }
+
+  function logFinished(row: AppRow, flight: Flight): void {
+    const key = { repoId: row.repo_id, pr: row.pr_number, app: row.app, sha: flight.sha }
+    try {
+      options.logs?.finished({ ...key, submittedAt: flight.submittedAt })
+    } catch (error) {
+      log.warn("build log not finished", { ...key, error })
+    }
+  }
+
+  function logLink(repoId: number, pr: number, app: string, sha: string | null): string | undefined {
+    if (!sha || !options.logs) return undefined
+    try {
+      return options.logs.link(repoId, pr, app, sha)
+    } catch (error) {
+      log.warn("log link not signed", { repo: repoId, pr, app, error })
+      return undefined
+    }
   }
 
   function forkWarning(row: AppRow): string {
@@ -679,10 +715,12 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       return
     }
     const elapsed = now() - flight.submittedAt
-    if ((status.id && !flight.deploy.id) || flight.statusFailures) {
+    const learned = Boolean(status.id && !flight.deploy.id)
+    if (learned || flight.statusFailures) {
       flight.deploy = status.id && !flight.deploy.id ? { ...flight.deploy, id: status.id } : flight.deploy
       flight.statusFailures = 0
       if (!store.updateFlight(row, flight.id, { flight })) return
+      if (learned) logStarted(row, flight, flight.deploy)
     }
     // `lost` may still sit in the provider's queue: only after the bounded wait is it safe to tear down or overwrite.
     const settled = TERMINAL_STATES.has(status.state) && (canTeardown(status.state) || elapsed > lostAfterMs)
@@ -714,6 +752,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     status: DeployStatus,
     signal: AbortSignal,
   ): Promise<void> {
+    logFinished(row, flight)
     const wanted = (r: AppRow) => r.teardown === 0 && r.target_sha === flight.sha
     // A cancel we asked for only drops the build when the app still wants another commit.
     const dropped = (status.state === "lost" || status.state === "canceled") && (!flight.cancelRequested || wanted(row))
@@ -1049,6 +1088,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (position) app.queuePosition = position
         if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
         if (row.url) app.url = row.url
+        const logs = logLink(repoId, number, row.app, row.flight?.sha ?? row.sha)
+        if (logs) app.logsUrl = logs
         if (row.stopped && (row.status === "unhealthy" || row.status === "failed")) app.stopped = true
         if (row.fields?.length && (row.status === "ready" || row.status === "hook-failed")) app.fields = row.fields
         return app
@@ -1067,6 +1108,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const { repo_id: repoId, pr_number: number } = entry
     const status = entry.status as PreviewStatus
     const known = store.objects(repoId, number, entry.app, entry.sha)
+    const logUrl = logLink(repoId, number, entry.app, entry.sha)
     const checkRunId = await upsertCheckRun(client, {
       repo,
       sha: entry.sha,
@@ -1074,6 +1116,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       status,
       ...(known?.check_run_id ? { checkRunId: known.check_run_id } : {}),
       ...(entry.url ? { previewUrl: entry.url } : {}),
+      ...(logUrl ? { logUrl } : {}),
       ...(entry.detail ? { detail: entry.detail } : {}),
     })
     store.saveObjects(repoId, number, entry.app, entry.sha, { check_run_id: checkRunId })
@@ -1091,6 +1134,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         deploymentId,
         status,
         ...(entry.url ? { environmentUrl: entry.url } : {}),
+        ...(logUrl ? { logUrl } : {}),
         ...(description ? { description } : {}),
       })
     }
@@ -1126,8 +1170,30 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     if (event.kind === "deploy_command") {
       return onDeployCommand(event.repo, event.number, event.login, event.createdAt, event.sha, signal)
     }
+    if (event.kind === "visibility") return onVisibility(event.repo, signal)
     // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
     return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)
+  }
+
+  async function onVisibility(repo: RepoCoords, signal: AbortSignal): Promise<void> {
+    // Links go first, so a GitHub that keeps failing leaves a repo gone public closed rather than open.
+    store.setRepoPrivate(repo.id, false)
+    resync(repo.id)
+    const client = options.github(repo.installationId, signal)
+    const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+    const current = await client.request<{ id?: unknown; private?: unknown }>("GET", path)
+    // The name now points at another repo (renamed or transferred): fail closed, which only takes log links away.
+    store.setRepoPrivate(repo.id, current.id === repo.id && current.private === true)
+  }
+
+  /**
+   * Comments carry log links, so every open PR of the repo with a build log is rewritten. The syncs are debounced jobs, which run after
+   * this one has written the final flag, or with links off if GitHub can't confirm the repo is private.
+   */
+  function resync(repoId: number): void {
+    // One a second keeps a repo with hundreds of PRs under GitHub's 80 content writes a minute.
+    for (const [i, { repo_id, pr_number }] of store.openPrsOf(repoId).entries())
+      syncSoon(repo_id, pr_number, i * RESYNC_GAP_MS)
   }
 
   async function currentPullRequest(repo: RepoCoords, number: number, signal: AbortSignal): Promise<PullRequestView> {

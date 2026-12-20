@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite"
 import type { FieldConfig, HookConfig } from "../config/schema.ts"
 import type { GitHubClient } from "../github/index.ts"
 import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../net/safe-fetch.ts"
-import type { ProviderAdapter } from "../providers/index.ts"
+import type { DeployRef, ProviderAdapter } from "../providers/index.ts"
 import type { JobStore } from "../server/jobs.ts"
 import type { Logger } from "../server/log.ts"
 
@@ -11,6 +11,8 @@ export interface RepoCoords {
   owner: string
   name: string
   installationId: number
+  /** Unknown counts as public: log links are only handed out for private repos until sign-in exists. */
+  private?: boolean
 }
 
 export type EnvValue = string | { secret: string; buildArg?: boolean }
@@ -57,6 +59,21 @@ export interface Connection {
   maxLiveApps?: number
 }
 
+export interface BuildLogKey {
+  repoId: number
+  pr: number
+  app: string
+  sha: string
+  submittedAt: number
+}
+
+/** Keeps build logs and signs links to them; see `createLogService`. */
+export interface BuildLogs {
+  started(build: BuildLogKey & { connection: string; deploy: DeployRef; secretNames: string[] }): void
+  finished(build: BuildLogKey): void
+  link(repoId: number, pr: number, app: string, sha: string): string | undefined
+}
+
 export interface OrchestratorOptions {
   db: DatabaseSync
   jobs: JobStore
@@ -70,6 +87,7 @@ export interface OrchestratorOptions {
   /** The operator's allowlist; defaults to allowing every repo. */
   allowConnection?: (name: string, repo: RepoCoords) => boolean
   secret?: (repoId: number, name: string) => string | undefined
+  logs?: BuildLogs
   probe?: (options: ProbeHealthOptions) => Promise<ProbeResult>
   /** Extra options for every health probe (allowed private ranges, resolver). */
   probeOptions?: Partial<ProbeHealthOptions>

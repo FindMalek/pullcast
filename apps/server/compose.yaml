@@ -11,6 +11,8 @@ services:
       PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
       PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
       PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
+      # One reverse proxy (Traefik, Caddy, nginx) in front. Use 0 when port 3000 is reachable directly.
+      PULLCAST_TRUSTED_PROXIES: "1"
     read_only: true
     tmpfs:
       - /tmp

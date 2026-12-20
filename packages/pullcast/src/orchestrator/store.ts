@@ -15,6 +15,8 @@ export interface PrRow {
   open: number
   fork: number
   approved_sha: string | null
+  /** 1 when GitHub said the repo is private on the last event. */
+  private: number
   seen: string
   /** When this server first saw the current head; a deploy command older than this never approves it. */
   head_at: number
@@ -135,11 +137,12 @@ export function createStore(db: DatabaseSync, now: () => number) {
     savePr(row: Omit<PrRow, "updated_at" | "sync_failures">): void {
       run(
         `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
-           approved_sha, seen, head_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           approved_sha, private, seen, head_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, pr_number) DO UPDATE SET owner = excluded.owner, repo = excluded.repo,
            installation_id = excluded.installation_id, head_sha = excluded.head_sha, branch = excluded.branch,
-           open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, seen = excluded.seen,
+           open = excluded.open, fork = excluded.fork, approved_sha = excluded.approved_sha, private = excluded.private,
+           seen = excluded.seen,
            head_at = excluded.head_at, updated_at = excluded.updated_at`,
         row.repo_id,
         row.pr_number,
@@ -151,9 +154,24 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.open,
         row.fork,
         row.approved_sha,
+        row.private,
         row.seen,
         row.head_at,
         now(),
+      )
+    },
+    /** Log links follow the repo's visibility, so every PR of the repo takes the new value at once. */
+    setRepoPrivate(repoId: number, isPrivate: boolean): void {
+      run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
+    },
+    /** Open PRs of the repo with a stored build log: only their comments can carry a log link. */
+    openPrsOf(repoId: number): { repo_id: number; pr_number: number }[] {
+      return all(
+        `SELECT p.repo_id, p.pr_number FROM pull_requests p
+         WHERE p.repo_id = ? AND p.open = 1
+           AND EXISTS (SELECT 1 FROM build_logs b WHERE b.repo_id = p.repo_id AND b.pr_number = p.pr_number)
+         ORDER BY p.pr_number`,
+        repoId,
       )
     },
     /** Forgets the last handled event so the next one for the PR is evaluated again. */

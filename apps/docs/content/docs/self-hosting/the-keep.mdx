@@ -15,6 +15,8 @@ the-keep is a single Dokploy box that runs the maintainer's projects, and it wil
 
 Public DNS points `*.pullcast.findmalek.engineer` at the box, and Traefik holds a wildcard certificate issued with a Cloudflare DNS-01 challenge.
 
+Traefik is the only proxy in front of the server, so the server runs with `PULLCAST_TRUSTED_PROXIES=1`.
+
 ## Deliberate shortcuts
 
 - **Shared queue.** the-keep has `buildsConcurrency: 1` and no separate preview server, so previews wait behind production builds. Pullcast submits one preview build at a time, but a preview can still delay a production deploy by one build.
