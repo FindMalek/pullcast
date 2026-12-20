@@ -82,6 +82,10 @@ const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "coverage", "
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
 const HEALTH_PREFERENCE = ["/health", "/healthz", "/api/health", "/api/healthz"]
 const OPTIONAL_CATCH_ALL = /^\[\[\.\.\.[^\]]+\]\]$/
+const NEXT_CONFIG_EXTENSIONS = ["js", "mjs", "cjs", "ts", "mts"]
+/** Next's defaults plus `mdx`, which Nextra and @next/mdx add through a wrapper this reader can't evaluate. */
+const DEFAULT_PAGE_EXTENSIONS = ["tsx", "ts", "jsx", "js", "mdx"]
+const DECLARATION_FILE = /\.d\.[cm]?ts$/
 
 /** Finds deployable apps in a repo without running any of its code. */
 export async function discoverApps(fs: WorkspaceFs, options: { rootName?: string } = {}): Promise<Discovery> {
@@ -364,7 +368,62 @@ async function detectFramework(
 
 async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
   const names = new Set((await fs.list(dir))?.map((e) => e.name))
-  return ["js", "mjs", "cjs", "ts", "mts"].some((ext) => names.has(`next.config.${ext}`))
+  return NEXT_CONFIG_EXTENSIONS.some((ext) => names.has(`next.config.${ext}`))
+}
+
+/** The source with line and block comments blanked; strings and templates are kept as they are. */
+function stripComments(text: string): string {
+  let out = ""
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote) {
+      out += ch
+      if (ch === "\\") out += text[++i] ?? ""
+      else if (ch === quote) quote = undefined
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i)
+      i = end === -1 ? text.length : end - 1
+      out += " "
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end === -1 ? text.length : end + 1
+      out += " "
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch
+    out += ch
+  }
+  return out
+}
+
+/**
+ * `pageExtensions` when the first next.config sets it once, to a literal list of strings, longest first; undefined
+ * when it sets it some other way, more than once, or the file is there but can't be read (too big, a symlink out of
+ * the repo), so the real list is unknown.
+ */
+async function pageExtensions(fs: WorkspaceFs, dir: string): Promise<string[] | undefined> {
+  const names = new Set((await fs.list(dir))?.map((e) => e.name))
+  const name = NEXT_CONFIG_EXTENSIONS.map((ext) => `next.config.${ext}`).find((n) => names.has(n))
+  if (name === undefined) return DEFAULT_PAGE_EXTENSIONS
+  const text = await fs.readFile(posix.join(dir, name))
+  if (text === undefined) return undefined
+  const code = stripComments(text)
+  const mentions = code.match(/\bpageExtensions\b/g)?.length ?? 0
+  if (mentions === 0) return DEFAULT_PAGE_EXTENSIONS
+  if (mentions > 1) return undefined
+  const items = /\bpageExtensions\s*:\s*\[([^\]]{0,1000})\]/
+    .exec(code)?.[1]
+    ?.split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => /^(["'])([A-Za-z0-9.]{1,32})\1$/.exec(item)?.[2])
+  if (!items?.length || items.some((item) => item === undefined)) return undefined
+  return (items as string[]).sort((a, b) => b.length - a.length)
 }
 
 /**
@@ -379,6 +438,15 @@ async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
   let sawDynamic = false
   let dirs = DISCOVERY_LIMITS.healthDirs
   let exhausted = false
+  const configured = await pageExtensions(fs, dir)
+  const extensions = configured ?? DEFAULT_PAGE_EXTENSIONS
+  const pageBase = (name: string): string | undefined => {
+    if (DECLARATION_FILE.test(name)) return undefined
+    const ext = extensions.find((e) => name.endsWith(`.${e}`) && name.length > e.length + 1)
+    const base = ext === undefined ? undefined : name.slice(0, -(ext.length + 1))
+    // With an unknown list, `about.page.tsx` may be the page `/about` or not a page at all; `/about.page` is neither.
+    return configured === undefined && base?.includes(".") ? undefined : base
+  }
   const walk = async (path: string, route: string[], router: "app" | "pages", depth: number): Promise<void> => {
     if (dirs-- <= 0) {
       exhausted = true
@@ -386,11 +454,8 @@ async function nextPages(fs: WorkspaceFs, dir: string): Promise<string> {
     }
     for (const entry of (await fs.list(path)) ?? []) {
       if (entry.type === "file") {
-        if (entry.name.endsWith(".d.ts")) continue
-        // MDX pages need @next/mdx, which the app router's page.mdx implies; a pages/*.md is more often a README.
-        const ext = router === "app" ? /\.(?:[cm]?[jt]sx?|mdx?)$/ : /\.(?:[cm]?[jt]sx?)$/
-        const base = entry.name.replace(ext, "")
-        if (base === entry.name) continue
+        const base = pageBase(entry.name)
+        if (base === undefined) continue
         if (router === "app") {
           if (base === "page") routes.push(route)
         } else if (OPTIONAL_CATCH_ALL.test(base)) routes.push(route)

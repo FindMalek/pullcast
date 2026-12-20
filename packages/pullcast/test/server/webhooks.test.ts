@@ -5,6 +5,8 @@ import { createApp } from "../../src/server/app.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createJobStore } from "../../src/server/jobs.ts"
 import { createLogger } from "../../src/server/log.ts"
+import { isRepoAllowed, type RepoRef } from "../../src/server/settings.ts"
+import { eventRepos } from "../../src/server/webhooks.ts"
 
 const SECRET = "webhook-secret"
 
@@ -26,7 +28,7 @@ function setup(
     log: createLogger((line) => lines.push(line)),
     webhookSecret: () => secret,
     maxBodyBytes: options.maxBodyBytes,
-    ...(options.isRepoAllowed ? { isRepoAllowed: options.isRepoAllowed } : {}),
+    ...(options.isRepoAllowed ? { isRepoAllowed: (r: RepoRef) => options.isRepoAllowed!(r.owner, r.name) } : {}),
   })
   const jobCount = () => (db.prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }).n
   return { app, db, jobs, lines, jobCount }
@@ -391,4 +393,69 @@ test("redelivering a failed job's GUID after its repo left the allowlist stays a
   assert.equal(again.status, 200)
   assert.deepEqual(await again.json(), { ok: true, duplicate: true })
   assert.equal(jobs.get(job.id)?.status, "failed", "a repo no longer allowed is not revived")
+})
+
+test("events name repos by their GitHub ids", () => {
+  assert.deepEqual(
+    eventRepos("installation_repositories", {
+      action: "added",
+      installation: { account: { id: 1001, login: "acme" } },
+      repositories_added: [{ id: 77, full_name: "acme/shop" }, { full_name: "acme/no-id" }],
+    }),
+    [
+      { id: 77, ownerId: 1001, owner: "acme", name: "shop" },
+      { ownerId: 1001, owner: "acme", name: "no-id" },
+    ],
+  )
+  assert.deepEqual(
+    eventRepos("pull_request", { repository: { id: 77, name: "shop", owner: { id: "1001", login: "acme" } } }),
+    [{ id: 77, owner: "acme", name: "shop" }],
+    "a non-numeric id is no id",
+  )
+})
+
+test("an installation is pruned by repo and account ids, not names", async () => {
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db)
+  const allow = {
+    entries: [
+      { kind: "repo" as const, id: 90, name: "acme/shop" },
+      { kind: "account" as const, id: 3003, name: "friend" },
+    ],
+    legacy: [],
+  }
+  const app = createApp({
+    db,
+    jobs,
+    log: createLogger(() => {}),
+    webhookSecret: () => SECRET,
+    isRepoAllowed: (r) => isRepoAllowed(allow, r),
+  })
+  const added = (accountId: number) => ({
+    action: "added",
+    installation: { id: 1, account: { id: accountId, login: "acme" } },
+    repositories_added: [
+      { id: 90, full_name: "acme/shop" },
+      { id: 91, full_name: "acme/shop-renamed-onto" },
+      { full_name: "acme/no-id" },
+    ],
+  })
+  assert.equal(
+    (await deliver(app, "installation_repositories", added(1001), { "x-github-delivery": "p-1" })).status,
+    202,
+  )
+  const job = jobs.claim("w", 1000)!
+  assert.deepEqual((job.payload as { payload: { repositories_added: unknown } }).payload.repositories_added, [
+    { id: 90, full_name: "acme/shop" },
+  ])
+  assert.equal(
+    (await deliver(app, "installation_repositories", added(3003), { "x-github-delivery": "p-2" })).status,
+    202,
+  )
+  const all = jobs.claim("w", 1000)!
+  assert.equal(
+    (all.payload as { payload: { repositories_added: unknown[] } }).payload.repositories_added.length,
+    3,
+    "an allowed account keeps every repo it owns",
+  )
 })
