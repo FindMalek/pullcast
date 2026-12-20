@@ -12,6 +12,7 @@ import {
   type SourceRef,
 } from "../../src/providers/index.ts"
 import type { Job } from "../../src/server/jobs.ts"
+import { T0 } from "../github/fake.ts"
 import { config, pullRequest, repository, setup, sha } from "./harness.ts"
 
 type Harness = ReturnType<typeof setup>
@@ -1100,7 +1101,7 @@ test("a deploy command naming a sha approves only that head", async () => {
   assert.ok(h.gh.comments.some((c) => c.body.includes("`aaaaaaa` isn't the head of this pull request, it's `bbbbbbb`")))
 
   h.clock.now += 1_000
-  commentAt(h, "maintainer", h.clock.now, `/pullcast deploy ${pushed.slice(0, 12).toUpperCase()}`)
+  commentAt(h, "maintainer", h.clock.now, `/pullcast deploy ${pushed.slice(0, 12)}`)
   await h.run()
   assert.deepEqual(
     h.fake.deploys.map((d) => d.sha),
@@ -1233,4 +1234,177 @@ test("the reconcile never rebuilds a failed build whose PR has not moved", async
   fake.drain()
   await h.advance(60_000)
   assert.equal(fake.deploys.length, 1)
+})
+
+test("a deploy command whose sha is malformed is answered and approves nothing", async () => {
+  const head = "c".repeat(40)
+  const h = setup()
+  h.gh.permissions.set("maintainer", "write")
+  h.pr("opened", 12, head, { fork: true })
+  await h.run()
+  for (const token of [head.slice(0, 6), head.slice(0, 12).toUpperCase(), "cccccccz", "please", `${head}c`]) {
+    h.clock.now += 1_000
+    commentAt(h, "maintainer", h.clock.now, `/pullcast deploy ${token}`)
+    await h.run()
+  }
+  assert.equal(h.fake.deploys.length, 0)
+  assert.equal(h.gh.comments.filter((c) => c.body.includes("7 to 40 lowercase hex characters")).length, 5)
+})
+
+// reconcile
+
+const pullReads = (h: Harness) =>
+  h.ghCalls.filter((c) => c.method === "GET" && /\/pulls\/\d+$/.test(c.url)).map((c) => Number(c.url.split("/").pop()))
+
+test("a stale read of a pull request never rolls it back to an older head", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  h.fake.drain()
+  h.clock.now += 1_000
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  h.gh.pulls.set(12, pullRequest(12, sha(1), { updatedAt: T0 }))
+  await h.advance(21 * 60_000)
+  assert.deepEqual(shas(h.fake), ["1", "2"])
+  assert.equal((h.db.prepare("SELECT head_sha FROM pull_requests").get() as { head_sha: string }).head_sha, sha(2))
+})
+
+test("a pull request github answers 404 for three runs in a row is retired and its previews torn down", async () => {
+  let gone = false
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    routes: [
+      (call) =>
+        gone && call.method === "GET" && call.url.endsWith("/pulls/12")
+          ? { status: 404, body: { message: "Not Found" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  gone = true
+  const before = pullReads(h).length
+  await h.advance(21 * 60_000)
+  assert.equal(pullReads(h).length - before, 2)
+  assert.equal(h.fake.apps.size, 1, "two misses are not enough")
+  await h.advance(10 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.equal(h.fake.apps.size, 0)
+  assert.equal((h.db.prepare("SELECT open FROM pull_requests").get() as { open: number }).open, 0)
+})
+
+test("a rate limited installation waits while the reconcile reads the others", async () => {
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    routes: [
+      (call) =>
+        limited && call.method === "GET" && call.url.endsWith("/pulls/12")
+          ? { status: 403, body: { message: "API rate limit exceeded" }, headers: { "retry-after": "1800" } }
+          : undefined,
+    ],
+  })
+  let limited = false
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 14, sha(4))
+  h.gh.pulls.set(13, pullRequest(13, sha(3)))
+  h.deliver("pull_request", {
+    action: "opened",
+    number: 13,
+    pull_request: pullRequest(13, sha(3)),
+    repository,
+    installation: { id: 6 },
+  })
+  await h.advance(60_000)
+  limited = true
+  const before = pullReads(h).length
+  await h.advance(10 * 60_000)
+  assert.deepEqual(pullReads(h).slice(before), [12, 13], "14 shares 12's installation and waits")
+  await h.advance(10 * 60_000)
+  assert.deepEqual(pullReads(h).slice(before), [12, 13, 13])
+})
+
+test("a pull request the reconcile fails to read does not stop the rest of the run", async () => {
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    routes: [
+      (call) =>
+        broken && call.method === "GET" && call.url.endsWith("/pulls/12")
+          ? { status: 500, body: { message: "boom" } }
+          : undefined,
+    ],
+  })
+  let broken = false
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(3))
+  await h.advance(60_000)
+  broken = true
+  const before = pullReads(h).length
+  await h.advance(10 * 60_000)
+  assert.deepEqual(pullReads(h).slice(before), [12, 13])
+})
+
+test("the reconcile reads each pr once per run when there are fewer than a batch", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000, reconcileBatch: 5 })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(3))
+  await h.advance(60_000)
+  h.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('reconcile_cursor', '[77,12]')").run()
+  const before = pullReads(h).length
+  await h.advance(10 * 60_000)
+  assert.deepEqual(pullReads(h).slice(before), [13, 12])
+})
+
+test("the reconcile cursor survives a restart and the first run comes soon after boot", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000, reconcileBatch: 1 })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(3))
+  const boot = h.db.prepare("SELECT min(run_after) AS at FROM jobs WHERE kind = 'orchestrator.reconcile'").get() as {
+    at: number
+  }
+  assert.ok(boot.at - T0 <= 60_000, "first run within a minute of boot")
+  await h.advance(61_000)
+  const cursor = h.db.prepare("SELECT value FROM meta WHERE key = 'reconcile_cursor'").get() as { value: string }
+  assert.equal(cursor.value, "[77,12]")
+})
+
+test("the reconcile leaves an approved fork pr alone", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000 })
+  h.gh.permissions.set("maintainer", "write")
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.advance(60_000)
+  h.clock.now += 1_000
+  commentAt(h, "maintainer", h.clock.now)
+  await h.advance(60_000)
+  assert.equal(h.fake.deploys.length, 1)
+  await h.advance(20 * 60_000)
+  assert.ok(!h.lines.some((line) => line.includes("reconcile found a change")))
+})
+
+test("a pull request is retired only after three 404s in a row, not three in all", async () => {
+  const answers = [404, 404, 200, 404, 404]
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    routes: [
+      (call) => {
+        if (!counting || call.method !== "GET" || !call.url.endsWith("/pulls/12")) return undefined
+        return answers.shift() === 404 ? { status: 404, body: { message: "Not Found" } } : undefined
+      },
+    ],
+  })
+  let counting = false
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  counting = true
+  await h.advance(50 * 60_000)
+  assert.equal(answers.length, 0)
+  assert.equal(h.fake.apps.size, 1)
+  assert.equal((h.db.prepare("SELECT open FROM pull_requests").get() as { open: number }).open, 1)
 })
