@@ -704,6 +704,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       result = health.ok ? "ready" : "unhealthy"
       if (!health.ok) detail = health.detail
     } else result = status.state as PreviewStatus
+    const stopped = result === "unhealthy" && (await stopUnhealthy(connection, row, signal))
+    if (stopped) detail = `${detail ?? "unhealthy"}; the preview was stopped so a restart can't boot this build`
 
     // A push or a close may have landed while the probe ran: what the app wants is read again before writing.
     const outcome = transaction(db, () => {
@@ -711,7 +713,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (!fresh || fresh.flight?.id !== flight.id) return undefined
       const superseded = !wanted(fresh)
       const final: PreviewStatus = superseded ? "superseded" : result
-      const url = final === "ready" || final === "unhealthy" ? `https://${fresh.spec.host}` : fresh.url
+      // A stopped preview keeps no url: an unhealthy row without one is how the comment knows it was stopped.
+      const url =
+        final === "ready" || final === "unhealthy" ? (stopped ? null : `https://${fresh.spec.host}`) : fresh.url
       const next =
         superseded && fresh.teardown === 0 && fresh.target_sha
           ? { status: "queued" as AppStatus, sha: fresh.target_sha, resubmitted: 0 }
@@ -725,6 +729,19 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     if (outcome === undefined) return
     syncSoon(row.repo_id, row.pr_number)
     log.info("build finished", { app: row.app, sha: flight.sha, result: outcome })
+  }
+
+  /** Lets the adapter deal with a broken build; false when it keeps an older build serving or can't say. */
+  async function stopUnhealthy(connection: Connection, row: AppRow, signal: AbortSignal): Promise<boolean> {
+    const adapter = connection.adapter
+    if (!adapter.afterUnhealthy || !row.app_ref) return false
+    try {
+      return (await adapter.afterUnhealthy(row.app_ref, signal)) === "stopped"
+    } catch (error) {
+      if (signal.aborted) throw error
+      log.warn("could not stop the unhealthy preview", { app: row.app, error: String(error) })
+      return false
+    }
   }
 
   async function checkHealth(
@@ -897,6 +914,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (position) app.queuePosition = position
         if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
         if (row.url) app.url = row.url
+        else if (row.status === "unhealthy") app.stopped = true
         return app
       })
       await upsertComment<IssueComment>(client, {
