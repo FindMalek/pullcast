@@ -1176,3 +1176,61 @@ test("a config loader that throws leaves the live preview alone", async () => {
   assert.equal(h.fake.deploys.length, 1)
   assert.match(row(h), /\| Ready \|/)
 })
+
+test("a push whose webhook job failed for good is picked up by the reconcile", async () => {
+  let down = false
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    configs: () => {
+      if (down) throw new Error("github is down")
+      return config
+    },
+  })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1"])
+  down = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(60_000)
+  assert.equal(count(h, "SELECT count(*) AS n FROM jobs WHERE kind = 'github.pull_request' AND status = 'failed'"), 1)
+  assert.deepEqual(shas(h.fake), ["1"])
+  down = false
+  h.fake.drain()
+  await h.advance(11 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1", "2"])
+})
+
+test("the reconcile reads a bounded batch of open PRs per run and leaves settled ones alone", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000, reconcileBatch: 2 })
+  for (const n of [12, 13, 14]) h.pr("opened", n, sha(n))
+  h.pr("opened", 15, sha(15))
+  h.pr("closed", 15, sha(15))
+  await h.advance(60_000)
+  const reads = () =>
+    h.ghCalls
+      .filter((c) => c.method === "GET" && /\/pulls\/\d+$/.test(c.url))
+      .map((c) => Number(c.url.split("/").pop()))
+  const before = reads().length
+  const deploys = h.fake.deploys.length
+  await h.advance(10 * 60_000)
+  assert.deepEqual(reads().slice(before), [12, 13])
+  await h.advance(10 * 60_000)
+  assert.deepEqual(reads().slice(before), [12, 13, 14, 12])
+  assert.equal(h.fake.deploys.length, deploys)
+})
+
+test("the reconcile never rebuilds a failed build whose PR has not moved", async () => {
+  const fake = new FakeProvider({ outcome: () => "failed" })
+  const h = setup({ provider: fake, reconcileMs: 10 * 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  fake.drain()
+  await h.advance(60_000)
+  assert.match(row(h), /\| Failed \|/)
+  await h.advance(30 * 60_000)
+  fake.drain()
+  await h.advance(60_000)
+  assert.equal(fake.deploys.length, 1)
+})

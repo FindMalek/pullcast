@@ -268,6 +268,16 @@ export function createStore(db: DatabaseSync, now: () => number) {
          WHERE flight IS NOT NULL OR (status = 'queued' AND teardown = 0) OR (teardown = 1 AND status != 'torn-down')`,
       ).map((r) => r.connection)
     },
+    /** Open PRs ordered by (repo, number), starting after the given one. */
+    openPrsAfter(repoId: number, pr: number, limit: number): PrRow[] {
+      return all<PrRow>(
+        `SELECT * FROM pull_requests WHERE open = 1 AND (repo_id, pr_number) > (?, ?)
+         ORDER BY repo_id, pr_number LIMIT ?`,
+        repoId,
+        pr,
+        limit,
+      )
+    },
     outboxPrs(): { repo_id: number; pr_number: number }[] {
       return all("SELECT DISTINCT repo_id, pr_number FROM github_outbox")
     },
