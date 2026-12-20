@@ -167,7 +167,7 @@ export function mountSetup(app: Hono, options: SetupOptions): void {
     if (!publicUrl) {
       return page(
         "Set PULLCAST_PUBLIC_URL first",
-        "<p>The App's webhook, setup and sign-in URLs come from <code>PULLCAST_PUBLIC_URL</code>, the https address GitHub and your browser use for this server, for example <code>https://pullcast.example.com</code>. Set it and restart, then open this link again.</p>",
+        "<p>The App's webhook, setup and sign-in URLs come from <code>PULLCAST_PUBLIC_URL</code>, the https address GitHub and your browser use for this server, for example <code>https://pullcast.example.com</code>. Set it and restart, then reload this page.</p>",
         503,
       )
     }
@@ -215,7 +215,7 @@ ${
     // Checked before the code is spent: GitHub hands the credentials out once, and without a public URL they can't be stored.
     const publicUrl = options.envPublicUrl
     if (!publicUrl)
-      return page("Set PULLCAST_PUBLIC_URL first", "<p>Set it and restart, then open this link again.</p>", 503)
+      return page("Set PULLCAST_PUBLIC_URL first", "<p>Set it and restart, then reload this page.</p>", 503)
 
     let res: Response
     try {
