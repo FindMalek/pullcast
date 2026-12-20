@@ -7,6 +7,10 @@ import { isForbiddenAddress, type SafeFetchOptions, type SafeFetchResponse, safe
 import type { Logger } from "./log.ts"
 import type { SecretStore } from "./secrets.ts"
 import {
+  type AllowEntry,
+  type Allowlist,
+  type AllowNames,
+  allowlistText,
   clearRefused,
   deleteRepoSecret,
   isRepoAllowed,
@@ -17,6 +21,7 @@ import {
   parseServerId,
   readRefused,
   readRepoNames,
+  readSeenNames,
   readSettings,
   repoScope,
   SECRET_NAME,
@@ -45,6 +50,8 @@ const SESSION_MS = 12 * 60 * 60 * 1000
 const PROVIDER = "provider:dokploy"
 const TEST_TIMEOUT_MS = 10_000
 const MAX_INSTALLATION_PAGES = 20
+/** New allowlist names are looked up on GitHub in parallel; this keeps one save inside the request timeout. */
+const MAX_NEW_ENTRIES = 20
 const NOTICES: Record<string, string> = {
   provider: "Dokploy connection saved.",
   previews: "Preview settings saved.",
@@ -494,7 +501,7 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     config: AppConfig,
     owner: string,
     name: string,
-  ): Promise<{ id: number; fullName: string }> {
+  ): Promise<{ id: number; ownerId: number; fullName: string }> {
     const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
     const res = await githubGet(
       `${GITHUB_API}${path}/installation`,
@@ -503,9 +510,13 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     const installation = (await res.json().catch(() => undefined)) as { id?: unknown } | undefined
     if (res.status !== 200 || typeof installation?.id !== "number") throw new Error("the App is not installed there")
     const app = createGitHubApp({ appId: config.id, privateKey: config.privateKey, fetch: options.fetch, now })
-    const repo = await app.installation(installation.id).request<{ id?: unknown; full_name?: unknown }>("GET", path)
-    if (typeof repo.id !== "number" || typeof repo.full_name !== "string") throw new Error("GitHub sent no repo id")
-    return { id: repo.id, fullName: repo.full_name }
+    const repo = await app
+      .installation(installation.id)
+      .request<{ id?: unknown; full_name?: unknown; owner?: { id?: unknown } }>("GET", path)
+    if (typeof repo.id !== "number" || typeof repo.full_name !== "string" || typeof repo.owner?.id !== "number") {
+      throw new Error("GitHub sent no repo id")
+    }
+    return { id: repo.id, ownerId: repo.owner.id, fullName: repo.full_name }
   }
 
   function refusedHint(): string {
@@ -515,9 +526,82 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     return `<p class="err">${refused.count} event${refused.count === 1 ? "" : "s"} dropped (repo not allowed)${repos ? `, latest from ${repos}` : ""}. Add the repo below, then redeliver the event from the App's advanced settings on GitHub, push a commit, or comment <code>/pullcast deploy</code> on the pull request.</p>`
   }
 
+  function allowTable(allow: Allowlist): string {
+    const seen = readSeenNames(db)
+    const rows = allow.entries
+      .map((e) => {
+        const now = seen[`${e.kind}:${e.id}`]
+        const note = now && now !== e.name ? `renamed to <code>${escapeHtml(now)}</code>` : ""
+        return `<tr><td><code>${escapeHtml(e.name)}</code></td><td>${e.kind}</td><td>${e.id}</td><td>${note}</td></tr>`
+      })
+      .join("")
+    const legacy = allow.legacy.length
+      ? `<p class="err">Saved before entries were pinned to GitHub ids, so these allow nothing until you save the list again: ${allow.legacy
+          .slice(0, 20)
+          .map((n) => `<code>${escapeHtml(n)}</code>`)
+          .join(", ")}.</p>`
+      : ""
+    return `${legacy}${rows ? `<table><tr><th>Entry</th><th>Kind</th><th>GitHub id</th><th></th></tr>${rows}</table>` : ""}`
+  }
+
+  /** The account's GitHub id, through the App's installation on it. */
+  async function resolveAccount(config: AppConfig, login: string): Promise<number> {
+    const res = await githubGet(
+      `${GITHUB_API}/users/${encodeURIComponent(login)}/installation`,
+      `Bearer ${createAppJwt(config.id, config.privateKey, now())}`,
+    )
+    const body = (await res.json().catch(() => undefined)) as { account?: { id?: unknown } } | undefined
+    const id = body?.account?.id
+    if (res.status !== 200 || typeof id !== "number") throw new Error("the App is not installed there")
+    return id
+  }
+
+  /** Pins each name to its GitHub id; names already pinned keep their id, so a save never re-points them. */
+  async function resolveAllowlist(
+    config: AppConfig,
+    names: AllowNames,
+    current: Allowlist,
+  ): Promise<{ ok: true; allow: Allowlist } | { ok: false; message: string }> {
+    const wanted: { kind: AllowEntry["kind"]; name: string }[] = [
+      ...names.accounts.map((name) => ({ kind: "account" as const, name })),
+      ...names.repos.map((name) => ({ kind: "repo" as const, name })),
+    ]
+    const known = new Map(current.entries.map((e) => [`${e.kind}:${e.name}`, e]))
+    const fresh = wanted.filter((w) => !known.has(`${w.kind}:${w.name}`))
+    if (fresh.length > MAX_NEW_ENTRIES) {
+      return {
+        ok: false,
+        message: `Add at most ${MAX_NEW_ENTRIES} new entries at a time; each is looked up on GitHub.`,
+      }
+    }
+    const resolved = await Promise.all(
+      fresh.map(async (w): Promise<AllowEntry | string> => {
+        try {
+          if (w.kind === "account") return { ...w, id: await resolveAccount(config, w.name) }
+          const [owner, repo] = w.name.split("/") as [string, string]
+          return { ...w, id: (await resolveRepo(config, owner, repo)).id }
+        } catch (error) {
+          log.warn("allowlist entry not found", { entry: w.name, error })
+          return w.name
+        }
+      }),
+    )
+    const missing = resolved.filter((r) => typeof r === "string")
+    if (missing.length > 0) {
+      const list = missing
+        .slice(0, 5)
+        .map((n) => `<code>${escapeHtml(n)}</code>`)
+        .join(", ")
+      return { ok: false, message: `Could not find ${list} through the App. Install the App there first.` }
+    }
+    const added = new Map(resolved.map((e) => [`${(e as AllowEntry).kind}:${(e as AllowEntry).name}`, e as AllowEntry]))
+    const entries = wanted.map((w) => known.get(`${w.kind}:${w.name}`) ?? added.get(`${w.kind}:${w.name}`)!)
+    return { ok: true, allow: { entries, legacy: [] } }
+  }
+
   function settingsSections(csrf: string): string {
     const settings = readSettings(secrets)
-    const allow = [...settings.allow.accounts, ...settings.allow.repos].join("\n")
+    const allow = allowlistText(settings.allow)
     const repoNames = readRepoNames(secrets)
     const secretRows = Object.entries(repoNames)
       .flatMap(([id, fullName]) =>
@@ -539,7 +623,8 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
 </form>
 <h2>Allowed repos</h2>
 ${refusedHint()}
-<p class="note">Only these build previews. One per line: <code>owner</code> for every repo of an account, or <code>owner/repo</code>. Empty allows nothing.</p>
+<p class="note">Only these build previews. One per line: <code>owner</code> for every repo of an account, or <code>owner/repo</code>. Empty allows nothing. Each entry is pinned to its GitHub id when saved, so a repo renamed or transferred onto a listed name gets nothing.</p>
+${allowTable(settings.allow)}
 <form method="post" action="/admin/allowlist">${csrf}
 <label>Allowed <textarea name="allow" rows="6">${escapeHtml(allow)}</textarea></label>
 <button type="submit">Save</button>
@@ -594,13 +679,11 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
         .join(", ")
       return dashboard(config, checked.session, `<p class="err">Not an owner or owner/repo: ${bad}.</p>`)
     }
-    saveSettings(secrets, { allow: parsed.allow })
+    const pinned = await resolveAllowlist(config, parsed.allow, readSettings(secrets).allow)
+    if (!pinned.ok) return dashboard(config, checked.session, `<p class="err">${pinned.message}</p>`)
+    saveSettings(secrets, { allow: pinned.allow })
     clearRefused(db)
-    log.info("allowed repos saved", {
-      login: checked.session.login,
-      accounts: parsed.allow.accounts.length,
-      repos: parsed.allow.repos.length,
-    })
+    log.info("allowed repos saved", { login: checked.session.login, entries: pinned.allow.entries.length })
     return redirect("/admin?saved=allowlist")
   })
 
@@ -614,16 +697,19 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     const value = checked.form.get("value") ?? ""
     const fail = (message: string) => dashboard(config, checked.session, `<p class="err">${message}</p>`)
     if (!owner || !repo || rest.length > 0 || !isRepoName(owner, repo)) return fail("Give the repo as owner/repo.")
-    if (!isRepoAllowed(readSettings(secrets).allow, owner, repo))
-      return fail("Add the repo to the allowed repos first.")
     if (!SECRET_NAME.test(name)) return fail("Secret names use letters, digits and _, and do not start with a digit.")
     if (value === "" || Buffer.byteLength(value) > MAX_SECRET_BYTES) return fail("The value must be 1 byte to 8 KB.")
-    let resolved: { id: number; fullName: string }
+    let resolved: { id: number; ownerId: number; fullName: string }
     try {
       resolved = await resolveRepo(config, owner, repo)
     } catch (error) {
       log.warn("repo lookup for a secret failed", { repo: `${owner}/${repo}`.slice(0, 200), error })
       return fail("Could not find that repo through the App. Is the App installed on it?")
+    }
+    if (
+      !isRepoAllowed(readSettings(secrets).allow, { id: resolved.id, ownerId: resolved.ownerId, owner, name: repo })
+    ) {
+      return fail("Add the repo to the allowed repos first.")
     }
     setRepoSecret(secrets, resolved, name, value)
     log.info("repo secret set", { login: checked.session.login, repo: resolved.fullName, name })

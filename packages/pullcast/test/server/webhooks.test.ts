@@ -5,6 +5,8 @@ import { createApp } from "../../src/server/app.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createJobStore } from "../../src/server/jobs.ts"
 import { createLogger } from "../../src/server/log.ts"
+import type { RepoRef } from "../../src/server/settings.ts"
+import { eventRepos } from "../../src/server/webhooks.ts"
 
 const SECRET = "webhook-secret"
 
@@ -26,7 +28,7 @@ function setup(
     log: createLogger((line) => lines.push(line)),
     webhookSecret: () => secret,
     maxBodyBytes: options.maxBodyBytes,
-    ...(options.isRepoAllowed ? { isRepoAllowed: options.isRepoAllowed } : {}),
+    ...(options.isRepoAllowed ? { isRepoAllowed: (r: RepoRef) => options.isRepoAllowed!(r.owner, r.name) } : {}),
   })
   const jobCount = () => (db.prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }).n
   return { app, db, jobs, lines, jobCount }
@@ -338,4 +340,23 @@ test("an unsuspend or new permissions event that names an allowed repo goes thro
   const nested = { action: "added", repositories_added: [{ full_name: "acme/shop/evil" }] }
   assert.equal((await deliver(app, "installation_repositories", nested, { "x-github-delivery": "u-9" })).status, 204)
   assert.equal(jobCount(), 2)
+})
+
+test("events name repos by their GitHub ids", () => {
+  assert.deepEqual(
+    eventRepos("installation_repositories", {
+      action: "added",
+      installation: { account: { id: 1001, login: "acme" } },
+      repositories_added: [{ id: 77, full_name: "acme/shop" }, { full_name: "acme/no-id" }],
+    }),
+    [
+      { id: 77, ownerId: 1001, owner: "acme", name: "shop" },
+      { ownerId: 1001, owner: "acme", name: "no-id" },
+    ],
+  )
+  assert.deepEqual(
+    eventRepos("pull_request", { repository: { id: 77, name: "shop", owner: { id: "1001", login: "acme" } } }),
+    [{ id: 77, owner: "acme", name: "shop" }],
+    "a non-numeric id is no id",
+  )
 })

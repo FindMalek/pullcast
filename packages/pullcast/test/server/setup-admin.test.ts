@@ -7,9 +7,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
-import { createLogger, startServer } from "../../src/server/index.ts"
+import { createLogger, createSecretStore, openDatabase, startServer } from "../../src/server/index.ts"
 
 const PUBLIC = "https://pullcast.example.test"
+const ACCOUNT_IDS: Record<string, number> = { acme: 1001, evil: 2002, friend: 3003 }
 const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" })
 const CONVERSION = {
   id: 4242,
@@ -63,6 +64,13 @@ async function boot(
       return new Response(null, { status: 204 })
     }
     if (url.pathname === "/app/installations") return json([{ id: 1, account: { login: "owner", type: "User" } }])
+    const account = /^\/users\/([^/]+)\/installation$/.exec(url.pathname)?.[1]
+    if (account && ACCOUNT_IDS[account]) return json({ id: 5, account: { id: ACCOUNT_IDS[account], login: account } })
+    if (url.pathname === "/repos/friend/shop/installation") return json({ id: 6 })
+    if (url.pathname === "/app/installations/6/access_tokens" && init?.method === "POST") {
+      return json({ token: "ghs_friend", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201)
+    }
+    if (url.pathname === "/repos/friend/shop") return json({ id: 90, full_name: "friend/shop", owner: { id: 3003 } })
     return json({ message: "unexpected" }, 500)
   }) as typeof fetch
 
@@ -396,15 +404,18 @@ async function adminSession(env: Awaited<ReturnType<typeof boot>>) {
 
 const githubRepo: Route = (url, init) => {
   if (/^\/repos\/acme\/(shop|tagged)\/installation$/.test(url.pathname)) return json({ id: 5 })
-  if (url.pathname === "/repos/acme/tagged") return json({ id: 78, full_name: "acme/<i>tagged</i>" })
+  if (url.pathname === "/repos/acme/tagged")
+    return json({ id: 78, full_name: "acme/<i>tagged</i>", owner: { id: 1001 } })
   if (url.pathname === "/repos/acme/stringy/installation") return json({ id: 5 })
-  if (url.pathname === "/repos/acme/stringy") return json({ id: "80", full_name: "acme/stringy" })
+  if (url.pathname === "/repos/acme/stringy") return json({ id: "80", full_name: "acme/stringy", owner: { id: 1001 } })
+  if (url.pathname === "/repos/acme/moved/installation") return json({ id: 5 })
+  if (url.pathname === "/repos/acme/moved") return json({ id: 81, full_name: "acme/moved", owner: { id: 2002 } })
   if (url.pathname === "/repos/acme/weird/installation") return json({ id: "5" })
-  if (url.pathname === "/repos/acme/weird") return json({ id: 79, full_name: "acme/weird" })
+  if (url.pathname === "/repos/acme/weird") return json({ id: 79, full_name: "acme/weird", owner: { id: 1001 } })
   if (url.pathname === "/app/installations/5/access_tokens" && init?.method === "POST") {
     return json({ token: "ghs_installation", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201)
   }
-  if (url.pathname === "/repos/acme/shop") return json({ id: 77, full_name: "acme/shop" })
+  if (url.pathname === "/repos/acme/shop") return json({ id: 77, full_name: "acme/shop", owner: { id: 1001 } })
   if (url.pathname.startsWith("/repos/")) return json({ message: "Not Found" }, 404)
   return undefined
 }
@@ -649,6 +660,7 @@ test("repo names, delete ids and GitHub's repo name are all checked before use",
   )
   assert.match(await (await set("acme/weird")).text(), /Is the App installed/, "a non-numeric installation id")
   assert.match(await (await set("acme/stringy")).text(), /Is the App installed/, "a non-numeric repo id")
+  assert.match(await (await set("acme/moved")).text(), /allowed repos first/, "matched on the owner id, not the name")
   const lookups = env.calls.filter((c) => c.url.pathname.endsWith("/installation"))
   assert.ok(
     lookups.length > 0 && lookups.every((c) => c.init?.redirect === "manual"),
@@ -686,4 +698,75 @@ test("admin says how many events the allowlist dropped, until the list changes",
   assert.match(html, /redeliver/)
   await env.post("/admin/allowlist", { csrf, allow: "evil" }, sameOrigin)
   assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/)
+})
+
+const signedPush = (env: Awaited<ReturnType<typeof boot>>, delivery: string, repository: unknown) => {
+  const body = JSON.stringify({ action: "opened", number: 3, repository })
+  return fetch(`${env.base}/webhooks/github`, {
+    method: "POST",
+    body,
+    headers: {
+      "x-github-event": "pull_request",
+      "x-github-delivery": delivery,
+      "x-hub-signature-256": `sha256=${createHmac("sha256", CONVERSION.webhook_secret).update(body).digest("hex")}`,
+    },
+  })
+}
+
+test("allowlist entries are pinned to GitHub ids when saved, and a renamed one is flagged", async (t) => {
+  const env = await boot(t)
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  const save = (allow: string) => env.post("/admin/allowlist", { csrf, allow }, sameOrigin)
+
+  assert.match(await (await save("acme\nghost")).text(), /Could not find <code>ghost<\/code> through the App/)
+  assert.doesNotMatch(await (await env.get("/admin", session)).text(), /<td>1001<\/td>/, "nothing saved")
+  const many = Array.from({ length: 21 }, (_, i) => `org${i}`).join("\n")
+  assert.match(await (await save(many)).text(), /at most 20 new entries/)
+
+  assert.equal((await save("acme\nfriend/shop")).status, 303)
+  let html = await (await env.get("/admin", session)).text()
+  assert.match(html, /<code>acme<\/code><\/td><td>account<\/td><td>1001<\/td>/)
+  assert.match(html, /<code>friend\/shop<\/code><\/td><td>repo<\/td><td>90<\/td>/)
+
+  const lookups = () => env.calls.filter((c) => c.url.pathname.endsWith("/installation")).length
+  const before = lookups()
+  assert.equal((await save("acme\nfriend/shop\nevil")).status, 303)
+  assert.equal(lookups() - before, 1, "entries already pinned are not looked up again")
+
+  const renamed = await signedPush(env, "rn-1", { id: 90, name: "store", owner: { login: "friend", id: 3003 } })
+  assert.equal(renamed.status, 202, "matched by id under its new name")
+  const squatter = await signedPush(env, "rn-2", { id: 91, name: "shop", owner: { login: "friend", id: 3003 } })
+  assert.equal(squatter.status, 204, "a new repo on the old name gets nothing")
+  html = await (await env.get("/admin", session)).text()
+  assert.match(html, /renamed to <code>friend\/store<\/code>/)
+})
+
+test("a list saved before ids allows nothing and asks to be saved again", async (t) => {
+  const first = await boot(t)
+  await setUp(first)
+  await first.close()
+  const db = openDatabase(join(first.dataDir, "pullcast.db"))
+  createSecretStore(db, Buffer.from(first.key, "base64")).set(
+    "settings",
+    "allowlist",
+    JSON.stringify({ accounts: ["acme"], repos: [] }),
+  )
+  db.close()
+
+  const env = await boot(t, {}, [], { dataDir: first.dataDir, key: first.key })
+  const session = cookiePair(await signIn(env, "owner"), "pullcast_session")?.pair ?? ""
+  const html = await (await env.get("/admin", session)).text()
+  assert.match(html, /allow nothing until you save the list again: <code>acme<\/code>/)
+  assert.match(html, /<textarea name="allow" rows="6">acme<\/textarea>/)
+  const push = await signedPush(env, "lg-1", { id: 77, name: "shop", owner: { login: "acme", id: 1001 } })
+  assert.equal(push.status, 204)
+
+  const csrf = decodeEntities(/name="csrf" value="([^"]+)"/.exec(html)?.[1] ?? "")
+  const sameOrigin = { cookie: session, "sec-fetch-site": "same-origin" }
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)).status, 303)
+  assert.doesNotMatch(await (await env.get("/admin", session)).text(), /save the list again/)
+  assert.equal(
+    (await signedPush(env, "lg-1", { id: 77, name: "shop", owner: { login: "acme", id: 1001 } })).status,
+    202,
+  )
 })

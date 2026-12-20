@@ -15,10 +15,31 @@ const SERVER_ID = /^[A-Za-z0-9_-]{1,64}$/
 /** The secret store scope `{ secret }` config values and log masking read for one repo. */
 export const repoScope = (repoId: number): string => `repo:${repoId}`
 
-/** Owners (every repo they have) and `owner/name` repos that may build previews; lowercase. */
-export interface Allowlist {
+/** Owner logins (every repo they have) and `owner/name` repos, lowercase, as typed on the admin page. */
+export interface AllowNames {
   accounts: string[]
   repos: string[]
+}
+
+/** One allowed account or repo, pinned to its GitHub id when it was saved; `name` is what the admin typed. */
+export interface AllowEntry {
+  kind: "account" | "repo"
+  id: number
+  name: string
+}
+
+export interface Allowlist {
+  entries: AllowEntry[]
+  /** Names saved before entries carried ids. They allow nothing until the list is saved again. */
+  legacy: string[]
+}
+
+/** A repo as an event names it; the ids are what the allowlist matches, the names are only for logs. */
+export interface RepoRef {
+  id?: number
+  ownerId?: number
+  owner: string
+  name: string
 }
 
 export interface Settings {
@@ -33,14 +54,35 @@ export function readSettings(secrets: SecretStore): Settings {
   const domain = secrets.get(SETTINGS, "domain")
   const serverId = secrets.get(PROVIDER, "server_id")
   const raw = secrets.get(SETTINGS, "allowlist")
-  const allow = raw ? (JSON.parse(raw) as Allowlist) : { accounts: [], repos: [] }
+  const allow = readAllowlist(raw)
   return { ...(domain ? { domain } : {}), ...(serverId ? { serverId } : {}), allow }
 }
 
-/** An empty allowlist allows nothing: installing the App never starts builds on its own. */
-export function isRepoAllowed(allow: Allowlist, owner: string, name: string): boolean {
-  const account = owner.toLowerCase()
-  return allow.accounts.includes(account) || allow.repos.includes(`${account}/${name.toLowerCase()}`)
+function readAllowlist(raw: string | undefined): Allowlist {
+  if (!raw) return { entries: [], legacy: [] }
+  const stored = JSON.parse(raw) as Partial<Allowlist & AllowNames>
+  if (Array.isArray(stored.entries)) return { entries: stored.entries, legacy: [] }
+  // Saved by name only, before ids: a name can be renamed or transferred onto, so none of these count any more.
+  return { entries: [], legacy: [...(stored.accounts ?? []), ...(stored.repos ?? [])] }
+}
+
+/**
+ * The entry that lets this repo build, matched on GitHub ids only: a repo renamed or transferred onto an allowed
+ * name does not match. An empty allowlist allows nothing, so installing the App never starts builds on its own.
+ */
+export function allowedBy(allow: Allowlist, repo: RepoRef): AllowEntry | undefined {
+  return allow.entries.find((e) =>
+    e.kind === "repo" ? repo.id !== undefined && e.id === repo.id : repo.ownerId !== undefined && e.id === repo.ownerId,
+  )
+}
+
+export function isRepoAllowed(allow: Allowlist, repo: RepoRef): boolean {
+  return allowedBy(allow, repo) !== undefined
+}
+
+/** The admin-facing list: the names each entry was saved under, then any legacy names still to be saved again. */
+export function allowlistText(allow: Allowlist): string {
+  return [...allow.entries.map((e) => e.name), ...allow.legacy].join("\n")
 }
 
 export function parseDomain(raw: string): string | undefined {
@@ -60,7 +102,7 @@ export function parseServerId(raw: string): string | undefined | null {
 }
 
 /** One entry per line: `owner` or `owner/repo`. Returns the bad lines when any are invalid. */
-export function parseAllowlist(raw: string): { ok: true; allow: Allowlist } | { ok: false; bad: string[] } {
+export function parseAllowlist(raw: string): { ok: true; allow: AllowNames } | { ok: false; bad: string[] } {
   const accounts = new Set<string>()
   const repos = new Set<string>()
   const bad: string[] = []
@@ -154,4 +196,32 @@ export function readRefused(db: DatabaseSync): RefusedEvents {
 
 export function clearRefused(db: DatabaseSync): void {
   db.prepare("DELETE FROM meta WHERE key = ?").run(REFUSED_KEY)
+}
+
+const SEEN_KEY = "allow_seen_names"
+
+/** Records the name GitHub now uses for an allowed entry, when it differs from the saved one. */
+export function recordSeenName(db: DatabaseSync, entry: AllowEntry, current: string): void {
+  const seen = readSeenNames(db)
+  const key = `${entry.kind}:${entry.id}`
+  if (seen[key] === current) return
+  seen[key] = current
+  db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(
+    SEEN_KEY,
+    JSON.stringify(seen),
+  )
+}
+
+export function readSeenNames(db: DatabaseSync): Record<string, string> {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(SEEN_KEY) as { value: unknown } | undefined
+  return row ? (JSON.parse(String(row.value)) as Record<string, string>) : {}
+}
+
+/** The gate the webhook route uses: match by id, and note when an allowed entry now goes by another name. */
+export function checkRepo(db: DatabaseSync, allow: Allowlist, repo: RepoRef): boolean {
+  const entry = allowedBy(allow, repo)
+  if (!entry) return false
+  const current = (entry.kind === "repo" ? `${repo.owner}/${repo.name}` : repo.owner).toLowerCase()
+  if (current !== entry.name) recordSeenName(db, entry, current)
+  return true
 }

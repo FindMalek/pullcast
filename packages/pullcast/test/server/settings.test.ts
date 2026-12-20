@@ -4,25 +4,62 @@ import { test } from "node:test"
 import { openDatabase } from "../../src/server/db.ts"
 import { createSecretStore } from "../../src/server/secrets.ts"
 import {
+  checkRepo,
   deleteRepoSecret,
   isRepoAllowed,
   parseAllowlist,
   parseDomain,
   readRepoNames,
+  readSeenNames,
   readSettings,
   repoSecret,
   saveSettings,
   setRepoSecret,
 } from "../../src/server/settings.ts"
 
+test("the allowlist matches on GitHub ids, never on names", () => {
+  const allow = {
+    entries: [
+      { kind: "account" as const, id: 1001, name: "acme" },
+      { kind: "repo" as const, id: 90, name: "friend/shop" },
+    ],
+    legacy: [],
+  }
+  assert.ok(isRepoAllowed(allow, { id: 5, ownerId: 1001, owner: "renamed-acme", name: "anything" }))
+  assert.ok(isRepoAllowed(allow, { id: 90, ownerId: 3003, owner: "friend", name: "renamed-shop" }))
+  assert.ok(
+    !isRepoAllowed(allow, { id: 91, ownerId: 3003, owner: "friend", name: "shop" }),
+    "a new repo on the old name",
+  )
+  assert.ok(
+    !isRepoAllowed(allow, { id: 92, ownerId: 2002, owner: "acme", name: "shop" }),
+    "an account on the old login",
+  )
+  assert.ok(!isRepoAllowed(allow, { owner: "acme", name: "shop" }), "no ids, no match")
+  assert.ok(!isRepoAllowed({ entries: [], legacy: [] }, { id: 90, ownerId: 1001, owner: "acme", name: "shop" }))
+})
+
+test("a list saved by name only allows nothing until it is saved again", () => {
+  const secrets = createSecretStore(openDatabase(":memory:"), randomBytes(32))
+  secrets.set("settings", "allowlist", JSON.stringify({ accounts: ["acme"], repos: ["friend/shop"] }))
+  const { allow } = readSettings(secrets)
+  assert.deepEqual(allow, { entries: [], legacy: ["acme", "friend/shop"] })
+  assert.ok(!isRepoAllowed(allow, { id: 90, ownerId: 1001, owner: "acme", name: "shop" }))
+})
+
+test("an allowed entry seen under a new name is recorded for the admin page", () => {
+  const db = openDatabase(":memory:")
+  const allow = { entries: [{ kind: "repo" as const, id: 90, name: "friend/shop" }], legacy: [] }
+  assert.ok(checkRepo(db, allow, { id: 90, ownerId: 3003, owner: "friend", name: "shop" }))
+  assert.deepEqual(readSeenNames(db), {})
+  assert.ok(checkRepo(db, allow, { id: 90, ownerId: 3003, owner: "Friend", name: "Store" }))
+  assert.deepEqual(readSeenNames(db), { "repo:90": "friend/store" })
+  assert.ok(!checkRepo(db, allow, { id: 91, ownerId: 3003, owner: "friend", name: "shop" }))
+})
+
 test("the allowlist takes owners and owner/repo, refuses anything else, and an empty one allows nothing", () => {
   const parsed = parseAllowlist("Acme\nfriend/Shop, friend/shop\n\n")
   assert.deepEqual(parsed, { ok: true, allow: { accounts: ["acme"], repos: ["friend/shop"] } })
-  if (!parsed.ok) return
-  assert.ok(isRepoAllowed(parsed.allow, "ACME", "anything"))
-  assert.ok(isRepoAllowed(parsed.allow, "Friend", "SHOP"))
-  assert.ok(!isRepoAllowed(parsed.allow, "friend", "other"))
-  assert.ok(!isRepoAllowed({ accounts: [], repos: [] }, "acme", "shop"))
   assert.equal(parseAllowlist(Array.from({ length: 501 }, (_, i) => `org${i}`).join("\n")).ok, false, "over 500")
   assert.equal(parseAllowlist(Array.from({ length: 500 }, (_, i) => `org${i}`).join("\n")).ok, true)
   for (const bad of ["a/b/c", "-acme", "acme/..", "ac me", "acme/", "acme/sh op", "<script>"]) {

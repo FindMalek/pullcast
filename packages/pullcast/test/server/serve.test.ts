@@ -21,7 +21,9 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
   })
   const key = randomBytes(32)
   const seed = openDatabase(join(dataDir, "pullcast.db"))
-  saveSettings(createSecretStore(seed, key), { allow: { accounts: ["acme"], repos: [] } })
+  saveSettings(createSecretStore(seed, key), {
+    allow: { entries: [{ kind: "account", id: 1001, name: "acme" }], legacy: [] },
+  })
   seed.close()
   const server = await startServer({
     dataDir,
@@ -36,11 +38,11 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
 
   assert.equal((await fetch(`${base}/healthz`)).status, 200)
 
-  const push = (owner: string, delivery: string) => {
+  const push = (owner: string, delivery: string, ownerId = 1001) => {
     const body = JSON.stringify({
       action: "synchronize",
       number: 4,
-      repository: { id: 7, name: "shop", owner: { login: owner } },
+      repository: { id: 7, name: "shop", owner: { login: owner, id: ownerId } },
     })
     return fetch(`${base}/webhooks/github`, {
       method: "POST",
@@ -52,7 +54,8 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
       },
     })
   }
-  assert.equal((await push("evil", "replay-0")).status, 204, "outside the stored allowlist")
+  assert.equal((await push("evil", "replay-0", 2002)).status, 204, "outside the stored allowlist")
+  assert.equal((await push("acme", "replay-00", 2002)).status, 204, "an account renamed onto an allowed login")
   assert.equal((await push("acme", "replay-1")).status, 202)
   const job = await handled
   assert.equal(job.kind, "github.pull_request")
