@@ -49,6 +49,7 @@ const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const MAX_FAILURES = 5
 const MAX_STATUS_FAILURES = 30
 const SYNC_RETRY_MS = 30_000
+const RESYNC_GAP_MS = 1_000
 const MAX_BACKOFF_MS = 30 * 60_000
 const BUSY_RETRY_MS = 30_000
 /** Tries for a GitHub write that keeps failing: a refusal (403, 422) is not going to change, a 5xx may. */
@@ -125,9 +126,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
   const tickSoon = (connection: string, delay = 0) =>
     schedule(`tick:${connection}`, TICK_JOB, { connection }, now() + delay)
-  function syncSoon(repoId: number, pr: number): void {
+  function syncSoon(repoId: number, pr: number, delay = 0): void {
     const key = `sync:${repoId}:${pr}`
-    schedule(key, SYNC_JOB, { repoId, pr }, Math.max(now() + debounceMs, syncHold.get(key) ?? 0))
+    schedule(key, SYNC_JOB, { repoId, pr }, Math.max(now() + debounceMs + delay, syncHold.get(key) ?? 0))
   }
 
   const coords = (pr: PrRow): RepoCoords => ({
@@ -1031,11 +1032,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
 
   /**
-   * Comments carry log links, so every open PR of the repo is rewritten. The syncs are debounced jobs, which run after
+   * Comments carry log links, so every open PR of the repo with a build log is rewritten. The syncs are debounced jobs, which run after
    * this one has written the final flag, or with links off if GitHub can't confirm the repo is private.
    */
   function resync(repoId: number): void {
-    for (const { repo_id, pr_number } of store.openPrsOf(repoId)) syncSoon(repo_id, pr_number)
+    // One a second keeps a repo with hundreds of PRs under GitHub's 80 content writes a minute.
+    for (const [i, { repo_id, pr_number }] of store.openPrsOf(repoId).entries())
+      syncSoon(repo_id, pr_number, i * RESYNC_GAP_MS)
   }
 
   async function currentPullRequest(repo: RepoCoords, number: number, signal: AbortSignal): Promise<PullRequestView> {

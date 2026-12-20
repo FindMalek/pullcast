@@ -157,8 +157,15 @@ export function createStore(db: DatabaseSync, now: () => number) {
     setRepoPrivate(repoId: number, isPrivate: boolean): void {
       run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
     },
+    /** Open PRs of the repo with a stored build log: only their comments can carry a log link. */
     openPrsOf(repoId: number): { repo_id: number; pr_number: number }[] {
-      return all("SELECT repo_id, pr_number FROM pull_requests WHERE repo_id = ? AND open = 1", repoId)
+      return all(
+        `SELECT p.repo_id, p.pr_number FROM pull_requests p
+         WHERE p.repo_id = ? AND p.open = 1
+           AND EXISTS (SELECT 1 FROM build_logs b WHERE b.repo_id = p.repo_id AND b.pr_number = p.pr_number)
+         ORDER BY p.pr_number`,
+        repoId,
+      )
     },
     /** Forgets the last handled event so the next one for the PR is evaluated again. */
     forget(repoId: number, pr: number): void {

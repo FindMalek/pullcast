@@ -824,3 +824,13 @@ test("the hourly prune is a full one, and closing before the startup prune cance
   t.mock.timers.tick(60 * 60 * 1000)
   assert.equal(state.vacuums, before + 1)
 })
+
+test("a legacy database with nothing to drop sees no VACUUM at startup or hourly", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setImmediate"] })
+  const { db, state } = diskFull(t)
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  t.mock.timers.tick(1)
+  t.mock.timers.tick(60 * 60 * 1000)
+  assert.equal(state.vacuums, 0)
+})
