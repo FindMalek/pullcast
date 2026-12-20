@@ -46,7 +46,7 @@ Functions are valid TypeScript, for example a function [field](/docs/fields), bu
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | `string` | required | Name of a provider connection on your server that allows this repo. |
+| `provider` | `string` | required | Name of a provider connection on your server. Whether this repo may deploy at all is the server's [allowlist](/docs/security#connection-allowlist). |
 | `apps` | `Record<string, App>` | required | The apps to preview. See [Apps](/docs/apps). |
 | `skip.drafts` | `boolean` | `true` | Skip draft PRs until they are marked ready. |
 | `skip.bots` | `boolean` | `true` | Skip PRs opened by bots (Dependabot, Renovate). |
