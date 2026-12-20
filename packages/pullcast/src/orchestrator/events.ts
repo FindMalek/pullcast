@@ -83,13 +83,16 @@ export type OrchestratorEvent =
   | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string; createdAt: number }
   | { kind: "ignore"; reason: string }
 
-const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
+const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft", "edited"])
 
 export function readEvent(event: string, value: unknown): OrchestratorEvent {
   const payload = obj(value, "payload")
   if (event === "pull_request") {
     const action = str(payload.action, "action")
     if (!OPEN_ACTIONS.has(action) && action !== "closed") return { kind: "ignore", reason: `action ${action}` }
+    // Of the edits only a retarget matters: the base branch is what git-building providers clone.
+    if (action === "edited" && !(payload.changes && typeof payload.changes === "object" && "base" in payload.changes))
+      return { kind: "ignore", reason: "edited without a new base" }
     const repo = repoCoords(payload)
     const pr = readPullRequest(repo, payload.pull_request)
     if (id(payload.number, "number") !== pr.number) throw new PayloadError("number does not match pull_request")

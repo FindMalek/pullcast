@@ -106,7 +106,7 @@ export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full
 export function pullRequest(
   number: number,
   head: string,
-  opts: { fork?: boolean; draft?: boolean; bot?: boolean; state?: "open" | "closed" } = {},
+  opts: { fork?: boolean; draft?: boolean; bot?: boolean; state?: "open" | "closed"; base?: string } = {},
 ) {
   return {
     number,
@@ -118,7 +118,7 @@ export function pullRequest(
       ref: "feature/x",
       repo: opts.fork ? { id: 900, full_name: "evil/shop" } : { id: repository.id, full_name: "acme/shop" },
     },
-    base: { sha: sha(0xba5e), ref: "main", repo: { id: repository.id, full_name: "acme/shop" } },
+    base: { sha: sha(0xba5e), ref: opts.base ?? "main", repo: { id: repository.id, full_name: "acme/shop" } },
   }
 }
 
@@ -230,7 +230,16 @@ export function setup(
     pr(action: string, number: number, head: string, opts: Parameters<typeof pullRequest>[2] = {}) {
       const pr = pullRequest(number, head, { ...opts, ...(action === "closed" ? { state: "closed" } : {}) })
       gh.pulls.set(number, pr)
-      this.deliver("pull_request", { action, number, pull_request: pr, repository, installation: { id: 5 } })
+      // A retarget is the only edit the orchestrator reads.
+      const changes = action === "edited" ? { changes: { base: { ref: { from: "main" } } } } : {}
+      this.deliver("pull_request", {
+        action,
+        number,
+        pull_request: pr,
+        repository,
+        installation: { id: 5 },
+        ...changes,
+      })
     },
     /** Runs due jobs, moving the clock to the next scheduled one, until nothing is queued or `steps` run out. */
     async run(steps = 40) {

@@ -1,7 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
-import { type AppRef, BusyError, type DeployRef, type SourceRef } from "../../src/providers/index.ts"
+import {
+  type AppRef,
+  type AppSpec,
+  BusyError,
+  type DeployRef,
+  type SourceRef,
+  SpecRejectedError,
+} from "../../src/providers/index.ts"
 import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
@@ -339,4 +346,69 @@ test("the app spec names the base repo and branch, for providers that build from
   await h.run()
   const [app] = [...h.fake.apps.values()]
   assert.deepEqual(app?.spec.git, { repository: "acme/shop", branch: "main" })
+})
+
+const baseBranch = (h: ReturnType<typeof setup>) =>
+  (h.db.prepare("SELECT base_branch FROM pull_requests WHERE pr_number = 12").get() as { base_branch: string | null })
+    .base_branch
+
+test("a new head on another base updates the stored base branch", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.pr("synchronize", 12, sha(2), { base: "release" })
+  await h.run()
+  assert.equal(baseBranch(h), "release")
+})
+
+test("a pr row without a base branch, saved before it was kept, gives a spec without git", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1))
+  assert.equal(await h.runner.runOnce(), true)
+  h.db.prepare("UPDATE pull_requests SET base_branch = NULL").run()
+  await h.run()
+  const [app] = [...h.fake.apps.values()]
+  assert.ok(app, "the app was created")
+  assert.equal(app.spec.git, undefined)
+})
+
+test("a retarget is kept, so the next resubmit clones the new base branch", async () => {
+  const fake = new FakeProvider()
+  const branches: (string | undefined)[] = []
+  let lose = true
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async ensureApp(spec: AppSpec) {
+      branches.push(spec.git?.branch)
+      return fake.ensureApp(spec)
+    },
+    async status(ref: DeployRef) {
+      return lose ? { state: "lost" as const } : fake.status(ref)
+    },
+  })
+  const h = setup({ provider, lostAfterMs: 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.run(3)
+  h.pr("edited", 12, sha(1), { base: "release" })
+  await h.run(3)
+  assert.equal(baseBranch(h), "release")
+  await h.run(60)
+  lose = false
+  assert.deepEqual(branches, ["main", "release"])
+})
+
+test("a spec the provider can never build fails the app with the provider's reason, without retries", async () => {
+  const fake = new FakeProvider()
+  let tries = 0
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async ensureApp(spec: AppSpec): Promise<AppRef> {
+      tries++
+      throw new SpecRejectedError(`branch ${spec.git?.branch} is not a name this provider clones`)
+    },
+  })
+  const h = setup({ provider })
+  h.pr("opened", 12, sha(1), { base: "release+1" })
+  await h.run(40)
+  assert.equal(tries, 1)
+  assert.match(h.comment(), /\| web \| Failed \|/)
+  assert.match(JSON.stringify(h.gh.check("web", sha(1))), /release\+1 is not a name this provider clones/)
 })

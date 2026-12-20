@@ -32,6 +32,12 @@ export class ArchiveTooLargeError extends ProviderError {
 /** The app already has a build queued or running; retry once it settles. */
 export class BusyError extends ProviderError {}
 
+/**
+ * The provider can never build this spec as given, such as a git branch name it refuses; the app fails with this
+ * message instead of retrying.
+ */
+export class SpecRejectedError extends ProviderError {}
+
 /** The provider refused the archive's contents, such as symlink entries. */
 export class ArchiveRejectedError extends ProviderError {}
 

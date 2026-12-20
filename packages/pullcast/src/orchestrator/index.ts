@@ -27,6 +27,7 @@ import {
   HostConflictError,
   NotFoundError,
   type ProviderAdapter,
+  SpecRejectedError,
   TERMINAL_STATES,
 } from "../providers/index.ts"
 import { transaction } from "../server/db.ts"
@@ -212,7 +213,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const key = [pr.repo.id, pr.number] as const
     const previous = store.pr(...key)
     const approved = approvedSha ?? (previous?.approved_sha === pr.headSha ? pr.headSha : null)
-    const seen = JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+    const seen = JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha, pr.baseBranch])
     if (handled(pr, seen)) {
       log.info("pull request event already handled", { repo: pr.repo.id, pr: pr.number, sha: pr.headSha })
       return
@@ -562,7 +563,12 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
 
   function isPermanent(error: unknown): boolean {
-    return error instanceof SpecError || error instanceof HostConflictError || error instanceof ArchiveTooLargeError
+    return (
+      error instanceof SpecError ||
+      error instanceof SpecRejectedError ||
+      error instanceof HostConflictError ||
+      error instanceof ArchiveTooLargeError
+    )
   }
 
   function fail(row: AppRow, flight: Flight, error: unknown): undefined {
