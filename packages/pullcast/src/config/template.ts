@@ -117,7 +117,8 @@ function fill(key: string, ctx: TemplateContext): string {
 export function hookPathProblem(path: string): string | undefined {
   if (path.includes("#")) return "can't carry a fragment"
   if (/%[0-9A-Fa-f]?\{\{/.test(path)) return "has a % right before a {{...}} template"
-  if (/%(?:2f|5c)\{\{|\}\}%(?:2f|5c)/i.test(path)) return "has an encoded / or \\ next to a {{...}} template"
+  if (/%(?:2f|5c)\{\{|\}\}%(?:2f|5c)/i.test(path.split("?")[0] ?? ""))
+    return "has an encoded / or \\ next to a {{...}} template"
   if (/[{}]/.test(path.replace(PLACEHOLDER, SENTINEL))) return "has a { or } outside a {{...}} template"
   return undefined
 }

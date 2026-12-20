@@ -87,6 +87,11 @@ test("an encoded / or \\ right next to a template is refused", () => {
     assert.throws(() => renderHookUrl(path, ctx("..")), /encoded \/ or \\/, path)
 })
 
+test("an encoded / or \\ next to a template in the query is allowed", () => {
+  for (const path of ["/redirect?to=%2F{{branch}}", "/redirect?to={{branch}}%2Fsub", "/seed?path=%5C{{branch}}"])
+    assert.doesNotThrow(() => renderHookUrl(path, ctx("main")), path)
+})
+
 test("a % with either case of one hex digit right before a template is refused", () => {
   for (const path of ["/a/%A{{branch}}", "/a/%e{{branch}}"])
     assert.throws(() => renderHookUrl(path, ctx("1")), /% right before/, path)
