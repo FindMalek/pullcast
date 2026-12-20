@@ -1,0 +1,17 @@
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/out
+**/coverage
+**/data
+**/.env
+**/.env.*
+**/*.db
+**/*.sqlite
+.git
+.claude
+**/*.db-*
+**/*.pem
+**/secret.key
+.worktrees

@@ -194,3 +194,19 @@ test("healthz answers and no route sends CORS headers", async () => {
     assert.equal([...r.headers.keys()].filter((k) => k.startsWith("access-control-")).length, 0)
   }
 })
+
+test("secure headers also land on responses with immutable headers", async () => {
+  const db = openDatabase(":memory:")
+  const app = createApp({
+    db,
+    jobs: createJobStore(db),
+    log: createLogger(() => {}),
+    webhookSecret: () => SECRET,
+    routes: (routes) => {
+      routes.get("/elsewhere", () => Response.redirect("https://example.test/", 302))
+    },
+  })
+  const res = await app.request("/elsewhere")
+  assert.equal(res.status, 302)
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff")
+})

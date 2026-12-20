@@ -3,9 +3,10 @@ title: Self-hosting
 description: Run the Pullcast server as one Docker container next to your provider.
 ---
 
-<Callout title="Ships in M1">
-  The image is published to `ghcr.io/findmalek/pullcast` from `main` once the server lands. The variables below match
-  the server code; anything not listed here may still change before M1.
+<Callout title="Preview image">
+  `ghcr.io/findmalek/pullcast:edge` is built from `main` on every server change, for linux/amd64 and linux/arm64.
+  Versioned tags come with the first release. The variables below match the server code; anything not listed here may
+  still change before then.
 </Callout>
 
 Pullcast is one container: webhook receiver, queue, orchestrator, admin page and, from M2, the live log page. Every operator runs their own, with their own GitHub App. There is no hosted multi-tenant version.
@@ -22,19 +23,52 @@ Pullcast is one container: webhook receiver, queue, orchestrator, admin page and
 ```yaml title="compose.yaml"
 services:
   pullcast:
-    image: ghcr.io/findmalek/pullcast:latest
+    image: ghcr.io/findmalek/pullcast:edge
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - pullcast-data:/data
     environment:
       PULLCAST_DATA_DIR: /data
       PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
+      PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
+      PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
 
 volumes:
   pullcast-data:
 ```
+
+The port is published on `127.0.0.1` only: put a TLS-terminating reverse proxy on the same host in front of it (Caddy, nginx, Traefik), and point `PULLCAST_PUBLIC_URL` at the proxy's https address. Publish it on all interfaces only if the proxy runs elsewhere, and then firewall it.
+
+The container speaks plain HTTP on port 3000: TLS belongs in front of it, in a reverse proxy such as Traefik, Caddy or nginx, and GitHub only delivers webhooks to the HTTPS address. The root filesystem is read-only and only `/data` and a `/tmp` tmpfs are writable; on `docker stop` the server finishes in-flight requests and drops any still open after 8 seconds, inside the 15 second grace period. Other orchestrators need the same headroom: Docker Swarm, which Dokploy uses, stops services after 10 seconds by default, so set the stop grace period to 15 seconds there too.
+
+The same file is [`apps/server/compose.yaml`](https://github.com/FindMalek/pullcast/blob/main/apps/server/compose.yaml). Pull the image:
+
+```bash
+docker pull ghcr.io/findmalek/pullcast:edge
+```
+
+`edge` follows `main`. Every publish is also tagged `sha-<short commit>`, which keeps pointing at that build; there are no stability promises before the first release. Until the maintainer makes the package public once, pulls fail with "denied".
+
+Every published image carries a signed build provenance attestation. With the GitHub CLI signed in (`gh auth login`), check that an image was built from `main` by this repo's publish workflow:
+
+```bash
+gh attestation verify oci://ghcr.io/findmalek/pullcast:edge --repo FindMalek/pullcast \
+  --source-ref refs/heads/main --signer-workflow FindMalek/pullcast/.github/workflows/server-image.yml
+```
+
+To build it yourself instead, from the repo root: `docker build -f apps/server/Dockerfile -t pullcast .`
+
+The image runs as the unprivileged `node` user (uid 1000), keeps its database in the `/data` volume, and has a Docker health check on `GET /healthz`, which needs no auth and returns `{"ok":true}`. A named volume picks up the right owner from the image; a bind mount must be writable by uid 1000.
 
 ## Environment
 
@@ -42,9 +76,11 @@ volumes:
 | --- | --- | --- |
 | `PORT` | `3000` | Port the server listens on. |
 | `HOST` | `0.0.0.0` | Interface to bind. |
-| `PULLCAST_DATA_DIR` | `./data` | Where the SQLite database lives. Use `/data` in the image and mount a volume there. |
+| `PULLCAST_DATA_DIR` | `./data` | Where the SQLite database lives. The image sets `/data`; mount a volume there. |
 | `PULLCAST_SECRET_KEY` | generated | 32 bytes, base64. Encrypts secrets at rest. |
 | `PULLCAST_WEBHOOK_SECRET` | none | Webhook secret used until setup stores the App's own. |
+| `PULLCAST_PUBLIC_URL` | required | The server's public https origin, like `https://pullcast.example.com`. Goes into the App manifest (webhook, setup and sign-in URLs). `/setup` refuses to start without it; the server never takes this from the request's `Host` header. |
+| `PULLCAST_ADMINS` | none | Comma-separated GitHub user ids or logins allowed into the admin page besides the App owner. Required when an organization owns the App. An all-digit entry is always a user id. Prefer ids: a login can be renamed and claimed by someone else, so the server warns at startup about login entries. Removing an entry signs that person out on their next request. |
 
 `PULLCAST_SECRET_KEY` encrypts everything sensitive at rest (App private key, webhook secret, provider keys, repo secrets) with AES-256-GCM. Generate it with `openssl rand -base64 32`; it must decode to exactly 32 bytes. If it is unset, the server creates a random key in `secret.key` inside the data directory (mode `0600`) and reuses it on later boots, so the volume alone is enough. Either way, keep it: losing the key means re-creating the App and re-entering every secret.
 
@@ -57,12 +93,13 @@ volumes:
 
 ## First boot
 
-1. The container prints a one-time setup token to its log.
-2. Open `/setup?token=<token>`. Without the token, `/setup` refuses.
-3. Create the [GitHub App](/docs/self-hosting/github-app) from the manifest, in one click.
-4. Add a provider connection: URL, API key, optional `serverId`, wildcard domain, and the installations or repos allowed to use it.
+1. The container prints a setup link with a one-time token to its log (`setup required: open …/setup?token=…`). The token is also in `setup-token` in the data directory.
+2. Open `/setup?token=<token>`. Without the token, `/setup` refuses. To create the App under an organization, enter its login on that page.
+3. Click **Create the GitHub App**, then confirm on GitHub. The [GitHub App](/docs/self-hosting/github-app) is created in one click and its credentials come back to the server, encrypted at rest. `/setup` is closed for good after that.
+4. Install the App on your repos from the link on the next page.
+5. Sign in at `/admin` with GitHub and add the Dokploy connection: URL and API key, then **Test connection**. The optional `serverId`, the wildcard domain and the repo allowlist come with the orchestrator.
 
-From then on the admin page needs GitHub sign-in as the App owner.
+From then on the admin page needs GitHub sign-in as the App owner, or a login in `PULLCAST_ADMINS`.
 
 ## Domains
 
