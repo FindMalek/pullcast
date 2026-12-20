@@ -111,10 +111,13 @@ function fill(key: string, ctx: TemplateContext): string {
 
 /**
  * What is wrong with a hook's `request` path outside its templates, or undefined. A `%` or `%X` right before a template
- * would join the filled value into a percent escape, and a lone `{` or `}` would be escaped by the URL parser.
+ * would join the filled value into a percent escape; an encoded `/` or `\` next to one makes a `..` value a traversal
+ * on servers that decode them; a lone `{` or `}` would be escaped by the URL parser.
  */
 export function hookPathProblem(path: string): string | undefined {
+  if (path.includes("#")) return "can't carry a fragment"
   if (/%[0-9A-Fa-f]?\{\{/.test(path)) return "has a % right before a {{...}} template"
+  if (/%(?:2f|5c)\{\{|\}\}%(?:2f|5c)/i.test(path)) return "has an encoded / or \\ next to a {{...}} template"
   if (/[{}]/.test(path.replace(PLACEHOLDER, SENTINEL))) return "has a { or } outside a {{...}} template"
   return undefined
 }

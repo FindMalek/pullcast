@@ -332,6 +332,8 @@ test("hook, health and screenshot paths stay on the app's own host", () => {
     "POST /seed/%{{branch}}",
     "POST /seed/%2{{branch}}",
     "POST /seed?x=%{{pr}}",
+    "POST /seed%2F{{branch}}",
+    "POST /seed/{{branch}}%5Cx",
     "POST /a{b",
     "POST /a}b",
   ]) {
