@@ -72,8 +72,9 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
   const user = obj(pr.user, "pull_request.user")
   const state = str(pr.state, "pull_request.state")
   if (state !== "open" && state !== "closed") throw new PayloadError("pull_request.state is unknown")
+  const ownerId = (baseRepo.owner as { id?: unknown } | undefined)?.id
   return {
-    repo,
+    repo: Number.isSafeInteger(ownerId) && (ownerId as number) > 0 ? { ...repo, ownerId: ownerId as number } : repo,
     number: id(pr.number, "pull_request.number"),
     headSha: str(head.sha, "pull_request.head.sha", SHA),
     baseSha: str(base.sha, "pull_request.base.sha", SHA),

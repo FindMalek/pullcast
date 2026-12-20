@@ -16,6 +16,7 @@ import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
 import type { JobHandler } from "./runner.ts"
 import type { SecretStore } from "./secrets.ts"
+import { isRepoAllowed, readSettings, repoSecret } from "./settings.ts"
 import { instanceId, readAppConfig } from "./setup.ts"
 
 /** Orchestrator options a caller may set or replace: test fakes, and #97's `logs`. */
@@ -121,7 +122,13 @@ async function dokployProject(client: DokployClient, name: string, signal: Abort
 export function createPreviewService(options: PreviewServiceOptions): PreviewService {
   const { secrets, env, log } = options
   const doFetch = options.fetch ?? fetch
-  const { connection: connectionName, domain, serverId } = previewEnv(env)
+  const fromEnv = previewEnv(env)
+  const connectionName = fromEnv.connection
+  // What /admin saved wins over the env, read per job like the Dokploy key.
+  const target = () => {
+    const settings = readSettings(secrets)
+    return { domain: settings.domain ?? fromEnv.domain, serverId: settings.serverId ?? fromEnv.serverId }
+  }
 
   let github: { key: string; app: GitHubApp } | undefined
   function githubApp(): GitHubApp {
@@ -143,6 +150,7 @@ export function createPreviewService(options: PreviewServiceOptions): PreviewSer
    */
   async function refreshDokploy(signal: AbortSignal): Promise<void> {
     const { url, apiKey } = readProvider(secrets)
+    const { domain, serverId } = target()
     if (!url || !apiKey || !domain) return
     const key = [url, apiKey, serverId ?? ""].join("\n")
     if (dokploy?.key === key) return
@@ -161,7 +169,7 @@ export function createPreviewService(options: PreviewServiceOptions): PreviewSer
   }
 
   function adapter(name: string): ProviderAdapter | undefined {
-    return name === connectionName && domain ? dokploy?.adapter : undefined
+    return name === connectionName && target().domain ? dokploy?.adapter : undefined
   }
 
   const instance = instanceId(secrets)
@@ -188,8 +196,12 @@ export function createPreviewService(options: PreviewServiceOptions): PreviewSer
     source: noSource,
     connection: (name): Connection | undefined => {
       const found = adapter(name)
+      const { domain } = target()
       return found && domain ? { adapter: found, domain } : undefined
     },
+    // Checked again when each job runs: a repo taken off the list after its webhook was queued builds nothing.
+    allowConnection: (_name, repo) => isRepoAllowed(readSettings(secrets).allow, repo),
+    secret: (repoId, name) => repoSecret(secrets, repoId, name),
     ...options.orchestrator,
   })
 

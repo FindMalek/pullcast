@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { createLogger, createSecretStore, openDatabase, startServer } from "../../src/server/index.ts"
+import { createJobStore, createLogger, createSecretStore, openDatabase, startServer } from "../../src/server/index.ts"
 import { privateKey } from "../github/fake.ts"
 import { githubState, pullRequest, repository, sha } from "../orchestrator/harness.ts"
 import { FakeDokploy } from "../providers/dokploy/fake-server.ts"
@@ -17,6 +17,8 @@ export default definePreview({
   apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, health: "/health" } },
 })
 `
+
+const ALLOW_SHOP = JSON.stringify({ entries: [{ kind: "repo", id: repository.id, name: "acme/shop" }] })
 
 test("signed opened, synchronize and closed webhooks deploy, redeploy and tear down through Dokploy", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-previews-"))
@@ -33,6 +35,7 @@ test("signed opened, synchronize and closed webhooks deploy, redeploy and tear d
   secrets.set("provider:dokploy", "url", dokploy.url)
   secrets.set("provider:dokploy", "api_key", dokploy.apiKey)
   secrets.set("instance", "id", "abc123")
+  secrets.set("settings", "allowlist", ALLOW_SHOP)
   seed.close()
 
   const gh = githubState()
@@ -139,7 +142,7 @@ test("signed opened, synchronize and closed webhooks deploy, redeploy and tear d
   assert.match(gh.comments[0]!.body, /\| web \| Torn down \|/)
 })
 
-async function rig(t: { after(fn: () => unknown): void }, opts: { config?: string } = {}) {
+async function rig(t: { after(fn: () => unknown): void }, opts: { config?: string; envDomain?: false } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-previews-"))
   t.after(() => rmSync(dataDir, { recursive: true, force: true }))
   const dokploy = await FakeDokploy.start()
@@ -156,6 +159,7 @@ async function rig(t: { after(fn: () => unknown): void }, opts: { config?: strin
   seed.secrets.set("provider:dokploy", "url", dokploy.url)
   seed.secrets.set("provider:dokploy", "api_key", dokploy.apiKey)
   seed.secrets.set("instance", "id", "abc123")
+  seed.secrets.set("settings", "allowlist", ALLOW_SHOP)
   seed.db.close()
   const gh = githubState()
   gh.pulls.set(12, pullRequest(12, sha(1)))
@@ -178,10 +182,10 @@ async function rig(t: { after(fn: () => unknown): void }, opts: { config?: strin
     return Response.json(reply.body ?? null, { status: reply.status ?? 200 })
   }) as typeof fetch
   const lines: string[] = []
-  const env = {
+  const env: Record<string, string> = {
     PULLCAST_SECRET_KEY: key,
     PULLCAST_PUBLIC_URL: "https://pullcast.test",
-    PULLCAST_PREVIEW_DOMAIN: "preview.test",
+    ...(opts.envDomain === false ? {} : { PULLCAST_PREVIEW_DOMAIN: "preview.test" }),
   }
   const start = (extra: Record<string, string> = {}) =>
     startServer({
@@ -203,9 +207,14 @@ async function rig(t: { after(fn: () => unknown): void }, opts: { config?: strin
       },
     })
   let deliveries = 0
-  const deliver = async (port: number, action: string, pr: ReturnType<typeof pullRequest>) => {
+  const deliver = async (
+    port: number,
+    action: string,
+    pr: ReturnType<typeof pullRequest>,
+    repo: object = repository,
+  ) => {
     gh.pulls.set(12, pr)
-    const payload = JSON.stringify({ action, number: 12, pull_request: pr, repository, installation: { id: 5 } })
+    const payload = JSON.stringify({ action, number: 12, pull_request: pr, repository: repo, installation: { id: 5 } })
     const res = await fetch(`http://127.0.0.1:${port}/webhooks/github`, {
       method: "POST",
       headers: {
@@ -323,4 +332,70 @@ test("protect is refused on the pr instead of deploying the app in public", asyn
   assert.equal(r.apps(), 0)
   assert.ok(await r.until(() => /was refused: apps\.web\.protect/.test(r.gh.comments[0]?.body ?? "")))
   assert.equal(r.failedJobs(), 0, "not retried")
+})
+
+test("a repo removed from the allowlist while its job is queued does not deploy", async (t) => {
+  const r = await rig(t)
+  const { db, secrets } = r.store()
+  const payload = {
+    action: "opened",
+    number: 12,
+    pull_request: pullRequest(12, sha(1)),
+    repository,
+    installation: { id: 5 },
+  }
+  createJobStore(db).enqueue("github.pull_request", { delivery: "queued-1", event: "pull_request", payload })
+  secrets.set("settings", "allowlist", JSON.stringify({ entries: [] }))
+  db.close()
+  const server = await r.start()
+  t.after(() => server.close())
+  await r.until(() => false, 400)
+  assert.equal(r.dokploy.called("application.create").length, 0)
+  assert.equal(r.gh.check("web", sha(1)), undefined)
+  assert.equal(r.failedJobs(), 0)
+})
+
+test("an account entry lets its repos build at job time too", async (t) => {
+  const r = await rig(t)
+  const { db, secrets } = r.store()
+  secrets.set("settings", "allowlist", JSON.stringify({ entries: [{ kind: "account", id: 1001, name: "acme" }] }))
+  db.close()
+  const server = await r.start()
+  t.after(() => server.close())
+  const owned = { ...repository, owner: { login: "acme", id: 1001 } }
+  const pr = pullRequest(12, sha(1))
+  await r.deliver(server.address.port, "opened", { ...pr, base: { ...pr.base, repo: owned } }, owned)
+  assert.ok(await r.until(() => r.gh.check("web", sha(1))?.conclusion === "success"), r.lines.slice(-5).join("\n"))
+})
+
+test("a repo secret reaches the app env and never the comment", async (t) => {
+  const r = await rig(t, {
+    config: CONFIG.replace('health: "/health"', 'health: "/health", env: { DB_URL: { secret: "DB_URL" } }'),
+  })
+  const value = "postgres://user:hunter2-secret@db/app"
+  const { db, secrets } = r.store()
+  secrets.set(`repo:${repository.id}`, "DB_URL", value)
+  db.close()
+  const server = await r.start()
+  t.after(() => server.close())
+  await r.deliver(server.address.port, "opened", pullRequest(12, sha(1)))
+  assert.ok(await r.until(() => r.gh.check("web", sha(1))?.conclusion === "success"), r.lines.slice(-5).join("\n"))
+  const [app] = r.dokploy.appsOf(r.dokploy.environmentId)
+  assert.equal(app?.settings.env, `DB_URL='${value}'`)
+  assert.ok(await r.until(() => /\| web \| Ready \|/.test(r.gh.comments[0]?.body ?? "")))
+  assert.ok(!JSON.stringify([r.gh.comments, r.gh.checkRuns]).includes("hunter2"))
+})
+
+test("the preview domain and dokploy server saved in admin are used without a restart", async (t) => {
+  const r = await rig(t, { envDomain: false })
+  const server = await r.start()
+  t.after(() => server.close())
+  const { db, secrets } = r.store()
+  secrets.set("settings", "domain", "admin.test")
+  secrets.set("provider:dokploy", "server_id", "srv-1")
+  db.close()
+  await r.deliver(server.address.port, "opened", pullRequest(12, sha(1)))
+  assert.ok(await r.until(() => r.gh.check("web", sha(1))?.conclusion === "success"), r.lines.slice(-5).join("\n"))
+  assert.equal(r.dokploy.appsOf(r.dokploy.environmentId)[0]?.serverId, "srv-1")
+  assert.ok(await r.until(() => /\[web-shop-pr12\.admin\.test\]/.test(r.gh.comments[0]?.body ?? "")))
 })

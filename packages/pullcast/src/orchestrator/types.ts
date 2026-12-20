@@ -7,6 +7,8 @@ import type { Logger } from "../server/log.ts"
 
 export interface RepoCoords {
   id: number
+  /** The owning account's id, which account entries of the allowlist match on. */
+  ownerId?: number
   owner: string
   name: string
   installationId: number
