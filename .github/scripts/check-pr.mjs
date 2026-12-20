@@ -19,8 +19,9 @@ function aiTextProblems(text) {
   return AI_TEXT_PATTERNS.filter(({ re }) => re.test(text)).map(({ name }) => name)
 }
 
-function subjectProblem(subject) {
-  const match = COMMIT_RE.exec(subject)
+// A squash merge into a stacked branch appends " (#N)" to the PR title; that suffix is GitHub's, not the author's.
+export function subjectProblem(subject) {
+  const match = COMMIT_RE.exec(subject.replace(/ \(#\d+\)$/, ""))
   if (!match) return "expected `type(scope): subject`"
   const words = match[1].trim().split(/\s+/)
   if (words.length > MAX_SUBJECT_WORDS) return `subject has ${words.length} words, ${MAX_SUBJECT_WORDS} at most`
