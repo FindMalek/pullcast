@@ -250,3 +250,52 @@ test("fails with keys_unavailable once cached keys are a day stale", async () =>
   clock.now += 23 * 60 * 60 * 1000
   await assert.rejects(verifyActionToken(fresh(), options), { code: "keys_unavailable" })
 })
+
+test("an unknown kid while GitHub's keys can't be fetched is keys_unavailable, not a bad token", async () => {
+  const clock = { now: NOW }
+  const now = () => clock.now
+  let up = true
+  const fetch = (async () => {
+    if (!up) throw new Error("down")
+    return new Response(JSON.stringify({ keys: [keyA.jwk] }))
+  }) as typeof globalThis.fetch
+  const options = {
+    audience: AUDIENCE,
+    jwks: new JwksCache({ fetch, now }),
+    now,
+    lookup,
+    replay: new MemoryReplayStore(now),
+  }
+  await verifyActionToken(`Bearer ${mint()}`, options)
+  up = false
+  await assert.rejects(verifyActionToken(`Bearer ${mint({}, keyB)}`, options), { code: "keys_unavailable" })
+  up = true
+  clock.now += 61_000
+  const later = { iat: clock.now / 1000, exp: clock.now / 1000 + 300 }
+  await assert.rejects(verifyActionToken(`Bearer ${mint(later, keyB)}`, options), { code: "invalid_token" })
+})
+
+test("a repository_id past the safe integer range is refused, not rounded", async () => {
+  const { options } = setup()
+  const claims = await verifyActionToken(`Bearer ${mint({ repository_id: "9007199254740993" })}`, options)
+  await assert.rejects(checkActionClaims(claims, { ...options, lookup: { ...lookup, isInstalled: () => true } }), {
+    code: "claims_mismatch",
+  })
+})
+
+test("the pull_request_target opt-in must be exactly true, and a failing lookup is a contract error", async () => {
+  const { options } = setup()
+  const claims = await verifyActionToken(`Bearer ${mint({ ...PRT_CLAIMS, ...OPTED_IN })}`, options)
+  const opt = (allowsPullRequestTarget: (id: number) => boolean) =>
+    checkActionClaims(claims, { ...options, lookup: { ...lookup, allowsPullRequestTarget } })
+  await assert.rejects(
+    opt(() => 1 as unknown as boolean),
+    { code: "claims_mismatch" },
+  )
+  await assert.rejects(
+    opt(() => {
+      throw new Error("db locked")
+    }),
+    { name: "ActionContractError", code: "claims_mismatch" },
+  )
+})
