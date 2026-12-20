@@ -13,8 +13,8 @@ import {
   type AllowNames,
   allowlistText,
   clearIdChanges,
-  clearRefused,
   deleteRepoSecret,
+  forgetAllowedRefused,
   isRepoAllowed,
   isRepoName,
   MAX_SECRET_BYTES,
@@ -734,7 +734,11 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     const pinned = await resolveAllowlist(config, parsed.allow, readSettings(secrets).allow)
     if (!pinned.ok) return dashboard(config, checked.session, `<p class="err">${pinned.message}</p>`, typed)
     saveSettings(secrets, { allow: pinned.allow })
-    clearRefused(db)
+    forgetAllowedRefused(db, (repo) => {
+      const full = repo.toLowerCase()
+      const owner = full.split("/")[0]
+      return pinned.allow.entries.some((e) => (e.kind === "repo" ? e.name === full : e.name === owner))
+    })
     clearIdChanges(db, pinned.allow)
     log.info("allowed repos saved", { login: checked.session.login, entries: pinned.allow.entries.length })
     return redirect("/admin?saved=allowlist")
