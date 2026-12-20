@@ -24,7 +24,10 @@ export const LOG_LIMITS = {
   /** Lines read from the store per step of a stream, and the most the HTML page renders inline. */
   pageLines: 500,
   pageBytes: 256 * 1024,
+  /** How long GitHub's "private" for a repo is trusted, how long a failed read refuses without asking again, and the read's own limit. */
   visibilityMs: 5 * 60 * 1000,
+  visibilityRetryMs: 20 * 1000,
+  visibilityTimeoutMs: 10 * 1000,
 }
 
 export interface BuildKey {
@@ -322,33 +325,87 @@ export function createLogService(options: LogServiceOptions): LogService {
     return `${publicUrl}/logs?t=${token}`
   }
 
-  type Access = { ok: true; build: BuildRow; grant: LogGrant } | { ok: false; status: 403 | 404; message: string }
+  type Access = { ok: true; build: BuildRow; grant: LogGrant } | { ok: false; status: 403 | 404 | 503; message: string }
 
+  type Verdict = "private" | "public" | "moved" | "unknown"
   const confirmed = new Map<number, number>()
+  const failed = new Map<number, number>()
+  const reads = new Map<number, Promise<Verdict>>()
 
   /** Only a fresh "private" from GitHub for the same repo id keeps a link open; anything else closes it. */
-  async function stillPrivate(repoId: number, pr: number, signal: AbortSignal): Promise<boolean> {
-    if (!options.github) return true
+  async function verdict(repoId: number, pr: number, signal: AbortSignal): Promise<Verdict> {
+    const github = options.github
+    if (!github) return "private"
     const at = confirmed.get(repoId)
-    if (at !== undefined && now() - at < limits.visibilityMs) return true
+    if (at !== undefined && now() - at < limits.visibilityMs) return "private"
+    const failedAt = failed.get(repoId)
+    if (failedAt !== undefined && now() - failedAt < limits.visibilityRetryMs) return "unknown"
+    // One read per repo however many opens wait on it; it runs on its own timeout so no one client's leaving aborts it.
+    let read = reads.get(repoId)
+    if (!read) {
+      read = readVisibility(github, repoId, pr).finally(() => reads.delete(repoId))
+      reads.set(repoId, read)
+    }
+    if (signal.aborted) return "unknown"
+    let leave = () => {}
+    const left = new Promise<Verdict>((resolve) => {
+      leave = () => resolve("unknown")
+      signal.addEventListener("abort", leave, { once: true })
+    })
+    try {
+      return await Promise.race([read, left])
+    } finally {
+      signal.removeEventListener("abort", leave)
+    }
+  }
+
+  async function readVisibility(
+    github: NonNullable<LogServiceOptions["github"]>,
+    repoId: number,
+    pr: number,
+  ): Promise<Verdict> {
     const where = q.repoOf.get(repoId, pr) as { owner: string; repo: string; installation_id: number } | undefined
-    if (!where) return false
+    if (!where) return "unknown"
     let current: { id?: unknown; private?: unknown }
     try {
-      current = await options
-        .github(where.installation_id, AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
-        .request("GET", `/repos/${encodeURIComponent(where.owner)}/${encodeURIComponent(where.repo)}`)
+      current = await github(where.installation_id, AbortSignal.timeout(limits.visibilityTimeoutMs)).request(
+        "GET",
+        `/repos/${encodeURIComponent(where.owner)}/${encodeURIComponent(where.repo)}`,
+      )
     } catch (error) {
-      log.warn("repo visibility check failed; log link refused", { repo: repoId, error: String(error) })
-      return false
+      failed.set(repoId, now())
+      log.warn("repo visibility check failed; log links refused for now", { repo: repoId, error: String(error) })
+      return "unknown"
     }
-    if (current.id === repoId && current.private === true) {
-      confirmed.set(repoId, now())
-      return true
+    failed.delete(repoId)
+    if (current.id !== repoId) {
+      // The stored name now points at another repo; a rename or transfer event refreshes it.
+      confirmed.delete(repoId)
+      q.goPublic.run(repoId)
+      return "moved"
     }
-    confirmed.delete(repoId)
-    q.goPublic.run(repoId)
-    return false
+    if (current.private !== true) {
+      confirmed.delete(repoId)
+      q.goPublic.run(repoId)
+      return "public"
+    }
+    // A publicized event may have closed the repo while this read was out; its flag wins over a late "private".
+    if (!isPrivate(repoId, pr)) return "public"
+    confirmed.set(repoId, now())
+    return "private"
+  }
+
+  const REFUSALS: Record<Exclude<Verdict, "private">, { status: 403 | 503; message: string }> = {
+    public: { status: 403, message: "Logs of public repos need GitHub sign-in, which is not available yet." },
+    moved: {
+      status: 403,
+      message:
+        "This repo was renamed or moved, so Pullcast can't confirm it is still private. Open the log from the PR again later.",
+    },
+    unknown: {
+      status: 503,
+      message: "Pullcast couldn't check with GitHub that this repo is still private. Try again in a minute.",
+    },
   }
 
   async function access(token: string | undefined, signal: AbortSignal): Promise<Access> {
@@ -366,13 +423,10 @@ export function createLogService(options: LogServiceOptions): LogService {
     if (!build || build.repo_id !== grant.repoId || build.pr_number !== grant.pr || build.app !== grant.app) {
       return { ok: false, status: 404, message: "This log is gone." }
     }
-    if (!isPrivate(build.repo_id, build.pr_number) || !(await stillPrivate(build.repo_id, build.pr_number, signal))) {
-      return {
-        ok: false,
-        status: 403,
-        message: "Logs of public repos need GitHub sign-in, which is not available yet.",
-      }
-    }
+    const seen = isPrivate(build.repo_id, build.pr_number)
+      ? await verdict(build.repo_id, build.pr_number, signal)
+      : "public"
+    if (seen !== "private") return { ok: false, ...REFUSALS[seen] }
     return { ok: true, build, grant }
   }
 
@@ -499,6 +553,13 @@ export function createLogService(options: LogServiceOptions): LogService {
         },
         async pull(controller) {
           while (open) {
+            // A repo gone public ends the stream; the flag is one indexed read, so it is checked every step.
+            if (!isPrivate(build.repo_id, build.pr_number)) {
+              controller.enqueue(
+                encoder.encode("event: end\ndata: This repo is public now; its logs need sign-in.\n\n"),
+              )
+              break
+            }
             const rows = readPage(build, sent)
             if (rows.length > 0) {
               let text = ""

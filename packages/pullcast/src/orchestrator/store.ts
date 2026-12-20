@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite"
 import type { AppStatus, SkipReason } from "../comment/index.ts"
 import type { AppRef, DeployRef } from "../providers/index.ts"
-import type { AppConfig } from "./types.ts"
+import type { AppConfig, RepoCoords } from "./types.ts"
 
 export interface PrRow {
   repo_id: number
@@ -154,6 +154,16 @@ export function createStore(db: DatabaseSync, now: () => number) {
       )
     },
     /** Log links follow the repo's visibility, so every PR of the repo takes the new value at once. */
+    /** A renamed or transferred repo is read under its new name, through the installation that now holds it. */
+    moveRepo(repo: RepoCoords): void {
+      run(
+        "UPDATE pull_requests SET owner = ?, repo = ?, installation_id = ? WHERE repo_id = ?",
+        repo.owner,
+        repo.name,
+        repo.installationId,
+        repo.id,
+      )
+    },
     setRepoPrivate(repoId: number, isPrivate: boolean): void {
       run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
     },

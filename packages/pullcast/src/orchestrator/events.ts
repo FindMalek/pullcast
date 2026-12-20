@@ -128,7 +128,9 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
   }
   if (event === "repository") {
     const action = str(payload.action, "action")
-    if (action !== "publicized" && action !== "privatized") return { kind: "ignore", reason: `action ${action}` }
+    if (!["publicized", "privatized", "renamed", "transferred"].includes(action)) {
+      return { kind: "ignore", reason: `action ${action}` }
+    }
     // Only a trigger: deliveries arrive out of order, so the handler asks GitHub for the visibility.
     return { kind: "visibility", repo: repoCoords(payload) }
   }

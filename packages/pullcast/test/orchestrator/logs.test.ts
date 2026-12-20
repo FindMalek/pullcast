@@ -245,6 +245,19 @@ for (const [what, answer] of [
   })
 }
 
+for (const action of ["renamed", "transferred"]) {
+  test(`a ${action} repo refreshes its stored name and installation, then its visibility`, async () => {
+    const h = setup({ private: true, logs: realLogs })
+    h.pr("opened", 12, sha(1))
+    await h.run()
+    h.db.exec("UPDATE pull_requests SET owner = 'old-owner', repo = 'old-name', installation_id = 4, private = 0")
+    h.deliver("repository", { action, repository: { ...repository, private: true }, installation: { id: 5 } })
+    await h.run()
+    const row = h.db.prepare("SELECT owner, repo, installation_id, private FROM pull_requests").get()
+    assert.deepEqual({ ...row }, { owner: "acme", repo: "shop", installation_id: 5, private: 1 })
+  })
+}
+
 test("a visibility flip rewrites the comment of every open pr of the repo", async () => {
   const h = setup({ private: true, logs: realLogs })
   h.pr("opened", 12, sha(1))

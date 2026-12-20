@@ -10,7 +10,8 @@ export function verifySignature(secret: string, body: Uint8Array, header: string
 
 const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review", "converted_to_draft"])
 const DEPLOY_COMMAND = /^\/pullcast deploy(\s|$)/
-const VISIBILITY_ACTIONS = new Set(["publicized", "privatized"])
+/** Visibility changes, and the moves that change the name the repo is read under. */
+const VISIBILITY_ACTIONS = new Set(["publicized", "privatized", "renamed", "transferred"])
 
 type Payload = Record<string, unknown>
 export const asObject = (value: unknown): Payload | undefined =>

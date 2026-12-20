@@ -1021,6 +1021,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
 
   async function onVisibility(repo: RepoCoords, signal: AbortSignal): Promise<void> {
+    // The payload carries the repo's current name; a rename or transfer would otherwise leave reads on the old one.
+    store.moveRepo(repo)
     // Links go first, so a GitHub that keeps failing leaves a repo gone public closed rather than open.
     store.setRepoPrivate(repo.id, false)
     resync(repo.id)
