@@ -44,6 +44,7 @@ export type * from "./types.ts"
 export const TICK_JOB = "orchestrator.tick"
 export const SYNC_JOB = "orchestrator.sync"
 export const RECHECK_JOB = "orchestrator.recheck"
+export const RECONCILE_JOB = "orchestrator.reconcile"
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const MAX_FAILURES = 5
@@ -112,6 +113,10 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   const debounceMs = options.commentDebounceMs ?? 2_000
   const lostAfterMs = options.lostAfterMs ?? 30 * 60_000
   const stuckAfterMs = options.stuckAfterMs ?? 60 * 60_000
+  const reconcileMs = options.reconcileMs ?? 10 * 60_000
+  const reconcileBatch = options.reconcileBatch ?? 20
+  /** The last PR the reconcile read; the next run starts after it. */
+  let reconciled: [number, number] = [0, 0]
   const probe = options.probe ?? probeHealth
   const store = createStore(db, now)
   const tag = { instance: options.instance }
@@ -200,6 +205,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
   }
 
+  const seenOf = (pr: PullRequestView, approved: string | null): string =>
+    JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+
   /** The event was handled already, unless it redelivers a commit whose build failed: that builds it again. */
   function handled(pr: PullRequestView, seen: string): boolean {
     if (store.pr(pr.repo.id, pr.number)?.seen !== seen) return false
@@ -212,7 +220,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const key = [pr.repo.id, pr.number] as const
     const previous = store.pr(...key)
     const approved = approvedSha ?? (previous?.approved_sha === pr.headSha ? pr.headSha : null)
-    const seen = JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+    const seen = seenOf(pr, approved)
     if (handled(pr, seen)) {
       log.info("pull request event already handled", { repo: pr.repo.id, pr: pr.number, sha: pr.headSha })
       return
@@ -844,6 +852,47 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
   }
 
+  /**
+   * Compares a bounded batch of open PRs with GitHub and handles any that moved without us hearing of it: a webhook
+   * job that failed for good, or a `GET /pulls` that was stale right after a push.
+   */
+  async function reconcile(signal: AbortSignal): Promise<void> {
+    try {
+      let batch = store.openPrsAfter(...reconciled, reconcileBatch)
+      if (batch.length < reconcileBatch) {
+        const seen = new Set(batch.map((pr) => `${pr.repo_id}:${pr.pr_number}`))
+        const wrapped = store.openPrsAfter(0, 0, reconcileBatch - batch.length)
+        batch = [...batch, ...wrapped.filter((pr) => !seen.has(`${pr.repo_id}:${pr.pr_number}`))]
+      }
+      for (const stored of batch) {
+        reconciled = [stored.repo_id, stored.pr_number]
+        try {
+          const current = await currentPullRequest(coords(stored), stored.pr_number, signal)
+          const approved = stored.approved_sha === current.headSha ? current.headSha : null
+          if (stored.seen !== "" && stored.seen === seenOf(current, approved)) continue
+          log.info("reconcile found a change", { repo: stored.repo_id, pr: stored.pr_number, sha: current.headSha })
+          await onPullRequest(current, signal)
+        } catch (error) {
+          if (signal.aborted || error instanceof GitHubRateLimitError) throw error
+          log.warn("reconcile failed for a pull request", {
+            repo: stored.repo_id,
+            pr: stored.pr_number,
+            error: String(error),
+          })
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) throw error
+      log.warn("reconcile stopped early", { error: String(error) })
+    } finally {
+      reconcileLater()
+    }
+  }
+
+  function reconcileLater(): void {
+    if (reconcileMs > 0) schedule("reconcile", RECONCILE_JOB, {}, now() + reconcileMs)
+  }
+
   async function recheck(repoId: number, number: number, signal: AbortSignal): Promise<void> {
     const pr = store.pr(repoId, number)
     if (pr?.open) await onPullRequest(await currentPullRequest(coords(pr), number, signal), signal)
@@ -870,6 +919,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (caught instanceof GitHubNotFoundError) {
         log.warn("pull request gone from github; its writes are dropped", { repo: repoId, pr: number })
         store.dropOutbox(repoId, number)
+        syncHold.delete(key)
         return
       }
       error = caught
@@ -889,6 +939,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         pr: number,
         error: String(error),
       })
+      syncHold.delete(key)
       return
     }
     if (error !== undefined)
@@ -993,6 +1044,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     if (job.kind === TICK_JOB) return tick(String(payload.connection), signal)
     if (job.kind === SYNC_JOB) return sync(Number(payload.repoId), Number(payload.pr), signal)
     if (job.kind === RECHECK_JOB) return recheck(Number(payload.repoId), Number(payload.pr), signal)
+    if (job.kind === RECONCILE_JOB) return reconcile(signal)
     if (!job.kind.startsWith("github.")) {
       log.warn("unknown job kind", { jobId: job.id, kind: job.kind })
       return
@@ -1022,6 +1074,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   function resume(): void {
     for (const connection of store.pendingConnections()) tickSoon(connection)
     for (const { repo_id, pr_number } of store.outboxPrs()) syncSoon(repo_id, pr_number)
+    reconcileLater()
   }
   resume()
 
