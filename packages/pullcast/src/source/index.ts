@@ -13,7 +13,11 @@ export { SourceError } from "./errors.ts"
 export interface SourceLimits {
   /** Compressed tarball bytes; spec: Dokploy buffers the whole upload, so 200 MB. */
   maxDownloadBytes: number
-  /** Every file is held in memory, symlink copies included, so this bounds the fetcher's footprint. */
+  /**
+   * Every file is held in memory, so this bounds the file bodies (symlink copies share them). The real per-fetch peak
+   * is higher: these bodies, plus the zip's parts and their final concatenated copy (2 x `maxZipBytes`), plus per-file
+   * overhead. At the defaults the worst measured case, 38k random 5000-byte files, peaks near 1 GB RSS.
+   */
   maxUnpackedBytes: number
   /** Files and symlinks; directories are not counted. */
   maxEntries: number
@@ -186,7 +190,6 @@ const TOO_DEEP = Symbol("too deep")
  */
 function resolver(root: Node): (link: Node) => Found {
   const memo = new Map<Node, Resolved>()
-  const tooDeepFrom = new Map<Node, number>()
   const active = new Set<Node>()
   const lookup = (path: string, depth: number): Resolved | typeof TOO_DEEP => {
     let node = root
@@ -209,16 +212,13 @@ function resolver(root: Node): (link: Node) => Found {
   const follow = (link: Node, depth: number): Resolved | typeof TOO_DEEP => {
     const known = memo.get(link)
     if (known) return depth + known.hops > MAX_LINK_HOPS ? TOO_DEEP : known
-    if (depth >= MAX_LINK_HOPS || depth >= (tooDeepFrom.get(link) ?? Number.POSITIVE_INFINITY)) return TOO_DEEP
+    if (depth >= MAX_LINK_HOPS) return TOO_DEEP
     if (active.has(link)) return { found: null, hops: 0 }
     active.add(link)
     const joined = joinLink(link.path, link.link!)
     const inner = joined === null ? { found: null, hops: 0 } : lookup(joined, depth + 1)
     active.delete(link)
-    if (inner === TOO_DEEP) {
-      tooDeepFrom.set(link, depth)
-      return TOO_DEEP
-    }
+    if (inner === TOO_DEEP) return TOO_DEEP
     const resolved = { found: inner.found, hops: inner.hops + 1 }
     memo.set(link, resolved)
     return resolved
