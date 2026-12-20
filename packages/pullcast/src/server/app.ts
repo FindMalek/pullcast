@@ -3,6 +3,7 @@ import { Hono } from "hono"
 import { transaction } from "./db.ts"
 import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
+import type { RepoRef } from "./settings.ts"
 import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
 import { asObject, classifyEvent, eventRepos, isRemoval, pruneRefused, verifySignature } from "./webhooks.ts"
 
@@ -23,7 +24,7 @@ export interface AppOptions {
   /** The server's own origin for the cross-site check; defaults to the request's. */
   publicOrigin?: (request: Request) => string
   /** The repo allowlist; events for repos outside it are dropped before they become jobs. */
-  isRepoAllowed?: (owner: string, name: string) => boolean
+  isRepoAllowed?: (repo: RepoRef) => boolean
   /** Called for each event dropped by the allowlist, with the repos it named. */
   onRefused?: (event: string, repos: string[]) => void
   /** Extra routes (setup, admin), mounted behind the cross-site check and before the 404 handler. */
@@ -104,11 +105,11 @@ export function createApp(options: AppOptions): Hono {
     const allowed = options.isRepoAllowed
     if (decision === "enqueue" && allowed && !isRemoval(event, payload)) {
       const repos = eventRepos(event, payload)
-      const refused = repos.filter((r) => !allowed(r.owner, r.name))
+      const refused = repos.filter((r) => !allowed(r))
       refusedNames = refused.slice(0, 20).map((r) => `${r.owner}/${r.name}`.slice(0, 200))
       if (refused.length > 0) log.warn("repos outside the allowlist ignored", { event, repos: refusedNames })
       if (refused.length === repos.length) decision = "not_allowed"
-      else payload = pruneRefused(event, payload, (r) => allowed(r.owner, r.name))
+      else payload = pruneRefused(event, payload, allowed)
     }
     const action = typeof payload.action === "string" ? payload.action.slice(0, 64) : null
 

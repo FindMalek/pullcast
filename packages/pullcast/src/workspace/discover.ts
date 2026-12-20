@@ -315,12 +315,20 @@ async function classify(
   const healthcheck = healthcheckPath(dockerText, port)
   if (healthcheck) return { ...app, health: healthcheck }
 
+  const basePath = framework === "next" ? await nextBasePath(fs, dir) : ""
+  if (basePath === undefined) {
+    const healthReason =
+      "this Next app sets basePath in a way discovery can't read; set health to a route that returns 2xx, basePath included"
+    return { ...app, health: null, healthReason }
+  }
+  const under = (path: string) => (basePath && path === "/" ? basePath : basePath + path)
+
   const pages = framework === "next" ? await nextPages(fs, dir) : "/"
   const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework))
-  if (isWeb && pages.startsWith("/")) return { ...app, health: pages }
+  if (isWeb && pages.startsWith("/")) return { ...app, health: under(pages) }
 
   const route = await findHealthRoute(fs, dir)
-  if (route) return { ...app, health: route }
+  if (route) return { ...app, health: under(route) }
   const why =
     pages === "unknown"
       ? "this Next app is too big to tell whether it renders pages"
@@ -371,26 +379,82 @@ async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
   return NEXT_CONFIG_EXTENSIONS.some((ext) => names.has(`next.config.${ext}`))
 }
 
+/** The source with line and block comments blanked; strings and templates are kept as they are. */
+function stripComments(text: string): string {
+  let out = ""
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote) {
+      out += ch
+      if (ch === "\\") out += text[++i] ?? ""
+      else if (ch === quote) quote = undefined
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i)
+      i = end === -1 ? text.length : end - 1
+      out += " "
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end === -1 ? text.length : end + 1
+      out += " "
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch
+    out += ch
+  }
+  return out
+}
+
+/** The first next.config with comments blanked; null when there is none, undefined when it can't be read. */
+async function nextConfigCode(fs: WorkspaceFs, dir: string): Promise<string | null | undefined> {
+  const names = new Set((await fs.list(dir))?.map((e) => e.name))
+  const name = NEXT_CONFIG_EXTENSIONS.map((ext) => `next.config.${ext}`).find((n) => names.has(n))
+  if (name === undefined) return null
+  const text = await fs.readFile(posix.join(dir, name))
+  return text === undefined ? undefined : stripComments(text)
+}
+
 /**
- * `pageExtensions` when next.config sets it to a literal list of strings, longest first; undefined when it sets
- * it some other way, so the real list is unknown.
+ * `basePath` when the first next.config sets it once to a literal string ("" without one); undefined when it is set
+ * some other way, more than once, to something Next would refuse, or the file can't be read. Every route, `/`
+ * included, is served under it.
+ */
+async function nextBasePath(fs: WorkspaceFs, dir: string): Promise<string | undefined> {
+  const code = await nextConfigCode(fs, dir)
+  if (code === null) return ""
+  if (code === undefined) return undefined
+  const mentions = code.match(/\bbasePath\b/g)?.length ?? 0
+  if (mentions === 0) return ""
+  if (mentions > 1) return undefined
+  const value = /\bbasePath\s*:\s*(["'`])([^"'`\\$]{0,200})\1/.exec(code)?.[2]
+  if (value === undefined) return undefined
+  return value === "" || (HEALTH_PATH.test(value) && !value.endsWith("/")) ? value : undefined
+}
+
+/**
+ * `pageExtensions` when the first next.config sets it once, to a literal list of strings, longest first; undefined
+ * when it sets it some other way, more than once, or the file is there but can't be read (too big, a symlink out of
+ * the repo), so the real list is unknown.
  */
 async function pageExtensions(fs: WorkspaceFs, dir: string): Promise<string[] | undefined> {
-  for (const ext of NEXT_CONFIG_EXTENSIONS) {
-    const text = await fs.readFile(posix.join(dir, `next.config.${ext}`))
-    if (text === undefined) continue
-    const list = /\bpageExtensions\s*:\s*\[([^\]]{0,1000})\]/.exec(text)?.[1]
-    const items = list
-      ?.split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((item) => /^(["'])([A-Za-z0-9.]{1,32})\1$/.exec(item)?.[2])
-    if (items?.length && items.every((item) => item !== undefined))
-      return (items as string[]).sort((a, b) => b.length - a.length)
-    if (/\bpageExtensions\b/.test(text)) return undefined
-    break
-  }
-  return DEFAULT_PAGE_EXTENSIONS
+  const code = await nextConfigCode(fs, dir)
+  if (code === null) return DEFAULT_PAGE_EXTENSIONS
+  if (code === undefined) return undefined
+  const mentions = code.match(/\bpageExtensions\b/g)?.length ?? 0
+  if (mentions === 0) return DEFAULT_PAGE_EXTENSIONS
+  if (mentions > 1) return undefined
+  const items = /\bpageExtensions\s*:\s*\[([^\]]{0,1000})\]/
+    .exec(code)?.[1]
+    ?.split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => /^(["'])([A-Za-z0-9.]{1,32})\1$/.exec(item)?.[2])
+  if (!items?.length || items.some((item) => item === undefined)) return undefined
+  return (items as string[]).sort((a, b) => b.length - a.length)
 }
 
 /**

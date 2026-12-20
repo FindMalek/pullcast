@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto"
+import type { RepoRef } from "./settings.ts"
 
 const SIGNATURE = /^sha256=[0-9a-f]{64}$/
 
@@ -31,15 +32,17 @@ export function classifyEvent(event: string, payload: Payload): EventDecision {
   return "ignore"
 }
 
-export interface EventRepo {
-  owner: string
-  name: string
-}
+const numericId = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
-const splitFullName = (value: unknown): EventRepo | undefined => {
-  if (typeof value !== "string") return undefined
-  const [owner, name, ...rest] = value.split("/")
-  return owner && name && rest.length === 0 ? { owner, name } : undefined
+/** A repo from an installation event's list; its owner is the installation's account. */
+function listedRepo(value: unknown, ownerId: number | undefined): RepoRef | undefined {
+  const item = asObject(value)
+  if (typeof item?.full_name !== "string") return undefined
+  const [owner, name, ...rest] = item.full_name.split("/")
+  if (!owner || !name || rest.length > 0) return undefined
+  const id = numericId(item.id)
+  return { ...(id ? { id } : {}), ...(ownerId ? { ownerId } : {}), owner, name }
 }
 
 /** Events that only take access away. They pass ungated, so cleanup runs for every repo; nothing else does. */
@@ -64,27 +67,32 @@ function grantedList(event: string): "repositories" | "repositories_added" | und
  * The repos a non-removal event would make Pullcast act on: a PR's or comment's repo, or the repos an installation
  * adds. Any other event names none, so the gate drops it: a new event type has to be taught its repos first.
  */
-export function eventRepos(event: string, payload: Payload): EventRepo[] {
+export function eventRepos(event: string, payload: Payload): RepoRef[] {
   if (event === "pull_request" || event === "issue_comment") {
     const repo = asObject(payload.repository)
-    const owner = asObject(repo?.owner)?.login
-    return typeof owner === "string" && typeof repo?.name === "string" ? [{ owner, name: repo.name }] : []
+    const owner = asObject(repo?.owner)
+    if (typeof owner?.login !== "string" || typeof repo?.name !== "string") return []
+    const id = numericId(repo.id)
+    const ownerId = numericId(owner.id)
+    return [{ ...(id ? { id } : {}), ...(ownerId ? { ownerId } : {}), owner: owner.login, name: repo.name }]
   }
   const key = grantedList(event)
   const list = key ? payload[key] : undefined
   if (!Array.isArray(list)) return []
-  return list.flatMap((r) => splitFullName(asObject(r)?.full_name) ?? [])
+  const ownerId = numericId(asObject(asObject(payload.installation)?.account)?.id)
+  return list.flatMap((r) => listedRepo(r, ownerId) ?? [])
 }
 
 /** The payload with every repo outside the allowlist taken out of the list the event grants. */
-export function pruneRefused(event: string, payload: Payload, allowed: (repo: EventRepo) => boolean): Payload {
+export function pruneRefused(event: string, payload: Payload, allowed: (repo: RepoRef) => boolean): Payload {
   const key = grantedList(event)
   const list = key ? payload[key] : undefined
   if (!key || !Array.isArray(list)) return payload
+  const ownerId = numericId(asObject(asObject(payload.installation)?.account)?.id)
   return {
     ...payload,
     [key]: list.filter((r) => {
-      const repo = splitFullName(asObject(r)?.full_name)
+      const repo = listedRepo(r, ownerId)
       return repo !== undefined && allowed(repo)
     }),
   }
