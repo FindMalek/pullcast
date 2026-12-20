@@ -83,7 +83,8 @@ jobs:
           curl -fsS $B/docs/quickstart | has 'property="og:image" content="[^"]*/og/docs/quickstart.png"'
           pages=$(curl -fsS $B/llms.txt | grep -oE '\]\(https?://[^/)]+/docs[^)#]*\)' | sed -E 's|^\]\(https?://[^/)]+||; s|\)$||')
           cards="/og/site.png $(printf '/og%s.png\n' $pages)"
-          test "$(echo $cards | wc -w)" -eq 19
+          # one card for the site plus one per docs page in the source, so llms.txt must list every page
+          test "$(echo $cards | wc -w)" -eq "$(( $(find apps/docs/content/docs -name '*.mdx' | wc -l) + 1 ))"
           for card in $cards; do
             curl -fsSI "$B$card" | has -i '^content-type: image/png'
             curl -fsS -o card.png "$B$card"

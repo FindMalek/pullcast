@@ -5,8 +5,15 @@ description: pullcast init, pullcast doctor and pullcast serve.
 
 <Callout title="Local build until M3">
   The CLI is on `main` but not on npm yet: `npx pullcast` works from the first release in M3. Until then, build it from
-  a clone with `pnpm install && pnpm --filter pullcast build` and run `node <clone>/packages/pullcast/dist/cli/index.js
-  <command>` from your repo root.
+  a clone and run it from your repo root:
+
+```bash
+# in the pullcast clone
+pnpm install && pnpm --filter pullcast build
+# in your repo root
+node <clone>/packages/pullcast/dist/cli/index.js <command>
+```
+
 </Callout>
 
 ```text
@@ -52,4 +59,4 @@ It exits 1 when any check fails. It doesn't talk to your server: checking the co
 
 ## serve
 
-Runs the Pullcast server; this is what the [Docker image](/docs/self-hosting) starts. It needs Node 26 or newer (for `node:sqlite`) and takes no flags, only environment variables: `PORT` (default `3000`), `HOST` (default `0.0.0.0`), `PULLCAST_DATA_DIR` (default `./data`), `PULLCAST_SECRET_KEY`, `PULLCAST_PUBLIC_URL` and `PULLCAST_ADMINS`. See [Self-hosting](/docs/self-hosting#environment) for what each one does. On `SIGTERM` or `SIGINT` it closes the server and exits.
+Runs the Pullcast server; this is what the [Docker image](/docs/self-hosting) starts. It needs Node 26 or newer (for `node:sqlite`) and takes no flags, only environment variables: `PORT` (default `3000`), `HOST` (default `0.0.0.0`), `PULLCAST_DATA_DIR` (default `./data`), `PULLCAST_SECRET_KEY`, `PULLCAST_PUBLIC_URL` and `PULLCAST_ADMINS`, plus `PULLCAST_WEBHOOK_SECRET`, the webhook secret used until setup stores the App's own. See [Self-hosting](/docs/self-hosting#environment) for the full list and what each one does. On `SIGTERM` or `SIGINT` it closes the server and exits.
