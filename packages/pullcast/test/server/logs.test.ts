@@ -788,3 +788,39 @@ test("serve wires trusted proxies, repo secrets and server secrets into the log 
   for (const controller of viewers) controller.abort()
   assert.deepEqual(statuses, [200, 200, 200, 200, 200], "five viewers behind one proxy are five ips")
 })
+
+test("a failed full VACUUM is retried by a full prune that has nothing to drop", (t) => {
+  const { db, state } = diskFull(t)
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  h.service.finished(h.build("web"))
+  h.clock.now += LINK_LIFETIME_MS + 1
+  h.service.finished(h.build("api"))
+  assert.equal(state.vacuums, 1)
+  assert.throws(() => h.service.prune(), /disk is full/)
+  assert.equal(state.vacuums, 2)
+})
+
+test("the hourly prune is a full one, and closing before the startup prune cancels it", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setImmediate"] })
+  const { db, state } = diskFull(t)
+  const seed = setup({ db, adapter: () => () => undefined })
+  seed.service.finished(seed.build("old"))
+  seed.service.close()
+  t.mock.timers.tick(1)
+  db.prepare("UPDATE build_logs SET created_at = 0").run()
+  const first = setup({ db, adapter: () => () => undefined })
+  first.service.close()
+  t.mock.timers.tick(1)
+  assert.equal(state.vacuums, 0, "the closed service's startup prune never ran")
+
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  h.service.finished(h.build("web"))
+  h.clock.now += LINK_LIFETIME_MS + 1
+  h.service.finished(h.build("api"))
+  t.mock.timers.tick(1)
+  const before = state.vacuums
+  t.mock.timers.tick(60 * 60 * 1000)
+  assert.equal(state.vacuums, before + 1)
+})

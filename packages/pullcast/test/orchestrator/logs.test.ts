@@ -211,11 +211,16 @@ test("a repo going public loses its log links even while GitHub can't confirm it
   h.pr("opened", 12, sha(1))
   await h.run()
   assert.deepEqual(privateFlags(h), [1])
+  h.fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\/logs\?t=/)
   down = true
   h.gh.repo.private = false
   visibility(h, "publicized")
   await h.run(3)
   assert.deepEqual(privateFlags(h), [0])
+  await h.advance(60_000)
+  assert.doesNotMatch(h.comment(), /\/logs\?t=/, "the comment drops its link too")
 })
 
 for (const [what, answer] of [
@@ -239,3 +244,28 @@ for (const [what, answer] of [
     assert.deepEqual(privateFlags(h), [0])
   })
 }
+
+test("a visibility flip rewrites the comment of every open pr of the repo", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(2))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  const bodies = () => [12, 13].map((n) => h.gh.comments.find((c) => c.issue === n)?.body ?? "")
+  assert.ok(bodies().every((body) => /\/logs\?t=/.test(body)))
+  h.gh.repo.private = false
+  visibility(h, "publicized")
+  await h.run()
+  assert.ok(
+    bodies().every((body) => body !== "" && !/\/logs\?t=/.test(body)),
+    "no dead links left",
+  )
+  h.gh.repo.private = true
+  visibility(h, "privatized")
+  await h.run()
+  assert.ok(
+    bodies().every((body) => /\/logs\?t=/.test(body)),
+    "links come back without a pr event",
+  )
+})
