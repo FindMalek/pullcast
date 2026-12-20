@@ -140,6 +140,9 @@ const MIGRATIONS: readonly string[] = [
   );
   `,
   "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
+  `
+  ALTER TABLE preview_apps ADD COLUMN fields TEXT;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
