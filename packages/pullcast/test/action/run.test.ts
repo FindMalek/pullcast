@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { test } from "node:test"
 import { runAction } from "../../src/action/run.ts"
 import type { ActionResultsRequest } from "../../src/action-contract/index.ts"
@@ -176,6 +179,55 @@ test("a bad field is normalized so it never sinks the good one next to it", asyn
     { label: "Field error", value: "first second" },
     { label: "(no label)", value: "no label" },
   ])
+})
+
+test("a thrown value with no usable text is a field error, not a crashed run", async (t) => {
+  const fields = await postedFields(
+    t,
+    `() => { throw Object.create(null) },
+    () => { throw { toString() { throw new Error("nope") } } }`,
+  )
+  assert.deepEqual(fields, [
+    { label: "Field error", value: "unknown error" },
+    { label: "Field error", value: "unknown error" },
+  ])
+})
+
+test("run as the action's entry, the process exits even when a field leaves an interval running", async (t) => {
+  const posted: string[] = []
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://x")
+    let body = ""
+    req.on("data", (chunk: Buffer) => {
+      body += chunk
+    })
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json")
+      if (url.pathname === "/token") return res.end(JSON.stringify({ value: `token-${Math.random()}` }))
+      if (url.pathname === "/api/action/preview")
+        return res.end(JSON.stringify({ pr: 7, sha: SHA, apps: { web: { status: "ready", url: "https://web.test" } } }))
+      posted.push(body)
+      res.end(JSON.stringify({ accepted: true, apps: ["web"] }))
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => server.close())
+  const { port } = server.address() as { port: number }
+  const env = {
+    ...process.env,
+    ...workspace(t, withFields(`() => { setInterval(() => {}, 1000); return [{ label: "Live", value: "handle" }] }`)),
+    PULLCAST_SERVER_URL: `http://127.0.0.1:${port}`,
+    ACTIONS_ID_TOKEN_REQUEST_URL: `http://127.0.0.1:${port}/token?x=1`,
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: "runner",
+  }
+  const entry = fileURLToPath(new URL("../../src/action/run.ts", import.meta.url))
+  const result = await new Promise<{ code: number | null; killed: boolean }>((resolve) => {
+    const child = execFile(process.execPath, [entry], { env, timeout: 20_000 }, () =>
+      resolve({ code: child.exitCode, killed: child.killed }),
+    )
+  })
+  assert.deepEqual(result, { code: 0, killed: false })
+  assert.equal(posted.length, 1)
 })
 
 test("fields are clipped by UTF-16 length without splitting a surrogate pair", async (t) => {

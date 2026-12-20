@@ -46,7 +46,7 @@ function pluginItems(name: string, url: string): ActionPluginItem[] {
       {
         label: "QR error",
         text: safeText(
-          error instanceof Error ? error.message : String(error),
+          describe(error),
           LIMITS.itemText,
           "the QR code could not be made",
         ),
@@ -62,13 +62,15 @@ const OWN_MODULES: Record<string, string> = {
   pullcast: new URL(`../index${ext}`, import.meta.url).href,
   "pullcast/plugins": new URL(`../plugins/index${ext}`, import.meta.url).href,
 }
+// Pinned at load: config code runs before later imports resolve, and could replace Object.hasOwn.
+const hasOwn = Object.hasOwn
 let hooked = false
 function resolveOwnModules(): void {
   if (hooked) return
   hooked = true
   registerHooks({
     resolve: (specifier, context, next) =>
-      Object.hasOwn(OWN_MODULES, specifier)
+      hasOwn(OWN_MODULES, specifier)
         ? { url: OWN_MODULES[specifier]!, shortCircuit: true }
         : next(specifier, context),
   })
@@ -102,6 +104,15 @@ function required(env: Record<string, string | undefined>, name: string, input: 
 }
 
 const FIELD_ERROR = "Field error"
+
+/** A thrown value's text; a null-prototype object or a throwing `toString` must not crash the run. */
+function describe(error: unknown): string {
+  try {
+    return error instanceof Error ? String(error.message) : String(error)
+  } catch {
+    return "unknown error"
+  }
+}
 
 async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined
@@ -144,7 +155,7 @@ async function runFields(fns: unknown[], ctx: FieldContext, timeoutMs: number): 
         })
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = describe(error)
       fields.push({ label: FIELD_ERROR, value: safeText(message, LIMITS.fieldValue, "the field function threw") })
     }
   }
@@ -240,8 +251,12 @@ export async function runAction(env: Record<string, string | undefined>, deps: R
 }
 
 if (import.meta.main) {
-  runAction(process.env).catch((error: unknown) => {
-    console.error(`::error::${error instanceof Error ? error.message : String(error)}`)
+  try {
+    await runAction(process.env)
+  } catch (error) {
+    console.error(`::error::${describe(error)}`)
     process.exitCode = 1
-  })
+  }
+  // A field may leave a live handle (an interval, an open client) that would keep the step running forever.
+  process.exit(process.exitCode ?? 0)
 }
