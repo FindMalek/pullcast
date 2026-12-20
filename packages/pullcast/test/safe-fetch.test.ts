@@ -91,8 +91,8 @@ before(async () => {
 
 after(() => {
   for (const s of [server, tlsServer]) {
-    s.closeAllConnections()
-    s.close()
+    s?.closeAllConnections()
+    s?.close()
   }
 })
 
@@ -409,6 +409,9 @@ describe("safeFetch", () => {
     await rejectsWith(safeFetch({ ...base, url: `http://${HOST}:443/ok` }), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, url: `https://${HOST}/ok`, allowedPort: 80 }), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, url: `http://${HOST}/ok`, allowedPort: 443 }), "host_mismatch")
+    const open = { allowedHost: HOST, resolve: local }
+    await rejectsWith(safeFetch({ ...open, url: `https://${HOST}/ok` }), "forbidden_address")
+    await rejectsWith(safeFetch({ ...open, url: `http://${HOST}/ok` }), "forbidden_address")
   })
 
   test("never replays a request after the connection was established", async () => {
