@@ -432,6 +432,16 @@ export class DokployProvider implements ProviderAdapter {
     }))
   }
 
+  /**
+   * Every build is tagged `<appName>:latest`, so after Swarm rolls a crashing build back the old container serves an
+   * image the tag no longer names, and a reboot or OOM restart boots the broken one. Dokploy can't retag, so the preview
+   * is stopped (scaled to 0) until the next build, whose service update scales it back up.
+   */
+  async afterUnhealthy(ref: AppRef, signal?: AbortSignal): Promise<"stopped"> {
+    await this.client.post("application.stop", { applicationId: ref.id }, signal)
+    return "stopped"
+  }
+
   private containers(appName: string, signal?: AbortSignal): Promise<DockerContainer[]> {
     return this.client.get<DockerContainer[]>(
       "docker.getContainersByAppNameMatch",

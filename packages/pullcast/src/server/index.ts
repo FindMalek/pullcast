@@ -11,6 +11,7 @@ import { createJobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
+import { isRepoAllowed, readSettings, recordRefused } from "./settings.ts"
 import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
@@ -20,6 +21,7 @@ export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
+export { type Allowlist, isRepoAllowed, readSettings, repoScope, repoSecret, type Settings } from "./settings.ts"
 
 export interface ServeOptions {
   dataDir: string
@@ -41,20 +43,33 @@ function openDataDir(dataDir: string): DatabaseSync {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     return openDatabase(join(dataDir, "pullcast.db"))
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    const message = error instanceof Error ? error.message : ""
-    if (code === "EROFS") {
-      throw new Error(
-        `the data directory ${dataDir} is on a read-only filesystem (EROFS). Mount a writable volume there; with a read-only root filesystem, /data must still be a volume.`,
-      )
-    }
-    const readonlyDb = code === "ERR_SQLITE_ERROR" && /readonly database|unable to open database/i.test(message)
-    if (code !== "EACCES" && code !== "EPERM" && !readonlyDb) throw error
-    const uid = process.getuid?.()
-    throw new Error(
-      `cannot write to the data directory ${dataDir} (${readonlyDb ? message : code}). The server runs as uid ${uid ?? "?"}; make the directory and pullcast.db writable by it (the image runs as uid 1000: chown -R 1000:1000 on a bind mount, or use a named volume).`,
+    throw dataDirError(error, dataDir)
+  }
+}
+
+const SQLITE_READONLY = 8
+const SQLITE_CANTOPEN = 14
+
+/** What to tell the operator when the data directory or its database can't be opened for writing. */
+export function dataDirError(error: unknown, dataDir: string): unknown {
+  const { code, errcode } = error as NodeJS.ErrnoException & { errcode?: unknown }
+  const message = error instanceof Error ? error.message : ""
+  const sqlite = code === "ERR_SQLITE_ERROR" && typeof errcode === "number" ? errcode & 0xff : undefined
+  if (code === "EROFS") {
+    return new Error(
+      `the data directory ${dataDir} is on a read-only filesystem (EROFS). Mount a writable volume there; with a read-only root filesystem, /data must still be a volume.`,
     )
   }
+  if (sqlite === SQLITE_CANTOPEN) {
+    return new Error(
+      `cannot open ${join(dataDir, "pullcast.db")} (${message}). Check that the directory exists and is on a local filesystem SQLite can lock.`,
+    )
+  }
+  if (code !== "EACCES" && code !== "EPERM" && sqlite !== SQLITE_READONLY) return error
+  const uid = process.getuid?.()
+  return new Error(
+    `cannot write to the data directory ${dataDir} (${sqlite === SQLITE_READONLY ? message : code}). The server runs as uid ${uid ?? "?"}; make the directory and pullcast.db writable by it (the image runs as uid 1000: chown -R 1000:1000 on a bind mount, or use a named volume).`,
+  )
 }
 
 export interface RunningServer {
@@ -107,6 +122,8 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       log,
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
+      isRepoAllowed: (owner, name) => isRepoAllowed(readSettings(secrets).allow, owner, name),
+      onRefused: (_event, repos) => recordRefused(db, repos),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {
@@ -160,7 +177,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
         const closed = new Promise<void>((resolve) => (http ? http.close(() => resolve()) : resolve()))
         http?.closeIdleConnections()
         // A request that finishes during the grace period leaves a keep-alive socket idle; close those as they appear.
-        const sweep = setInterval(() => http?.closeIdleConnections(), IDLE_SWEEP_MS)
+        const sweep = setInterval(() => http?.closeIdleConnections(), IDLE_SWEEP_MS).unref()
         const hardClose = setTimeout(() => {
           log.warn("closing connections still open after the shutdown grace period")
           http?.closeAllConnections()

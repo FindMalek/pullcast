@@ -1,7 +1,15 @@
 // Fails a pull request that carries AI attribution, skips its issue link, or has commits off the house format.
 // Env: BASE_SHA, HEAD_SHA, PR_TITLE, PR_BODY, PR_AUTHOR.
 import { execFileSync } from "node:child_process"
-import { AI_IDENTITY, AI_TEXT_PATTERNS, COMMIT_RE, ISSUE_LINK_RE, isBot, MAX_SUBJECT_WORDS } from "./policy.mjs"
+import {
+  AI_IDENTITY,
+  AI_TEXT_PATTERNS,
+  BOT_SUMMARY_PATTERNS,
+  COMMIT_RE,
+  ISSUE_LINK_RE,
+  isBot,
+  MAX_SUBJECT_WORDS,
+} from "./policy.mjs"
 
 const { BASE_SHA, HEAD_SHA, PR_TITLE = "", PR_BODY = "", PR_AUTHOR = "" } = process.env
 const problems = []
@@ -11,8 +19,9 @@ function aiTextProblems(text) {
   return AI_TEXT_PATTERNS.filter(({ re }) => re.test(text)).map(({ name }) => name)
 }
 
-function subjectProblem(subject) {
-  const match = COMMIT_RE.exec(subject)
+// A squash merge into a stacked branch appends " (#N)" to the PR title; that suffix is GitHub's, not the author's.
+export function subjectProblem(subject) {
+  const match = COMMIT_RE.exec(subject.replace(/ \(#\d+\)$/, ""))
   if (!match) return "expected `type(scope): subject`"
   const words = match[1].trim().split(/\s+/)
   if (words.length > MAX_SUBJECT_WORDS) return `subject has ${words.length} words, ${MAX_SUBJECT_WORDS} at most`
@@ -46,6 +55,7 @@ function main() {
   ]) {
     for (const name of aiTextProblems(text)) fail(`${label}: ${name}`)
   }
+  for (const { name, re } of BOT_SUMMARY_PATTERNS) if (re.test(PR_BODY)) fail(`PR body: ${name}`)
 
   if (!bot && !ISSUE_LINK_RE.test(`${PR_TITLE}\n${PR_BODY}`)) {
     fail("PR body needs an issue link like `closes #12`")

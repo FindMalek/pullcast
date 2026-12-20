@@ -21,6 +21,8 @@ interface App {
   serverId?: string
   settings: Record<string, unknown>
   code?: Uint8Array
+  /** Scaled to 0 by `application.stop`; the next finished build's service update scales it back up. */
+  stopped?: boolean
 }
 
 interface Domain {
@@ -216,6 +218,8 @@ export class FakeDokploy {
       const row = this.rows.find((r) => r.applicationId === active.data.applicationId && r.status === "running")!
       const failed = new TextDecoder().decode(active.code).includes(FAIL_MARKER)
       row.status = failed ? "error" : "done"
+      const built = this.apps.get(active.data.applicationId)
+      if (built && !failed) built.stopped = false
       // Dokploy writes the failure to the log; errorMessage stays null unless writing the log itself fails.
       this.appendLog(row.logPath, failed ? "\x1b[31merror: build failed\x1b[0m\n" : "Docker Deployed: done\n")
       if (!this.apps.has(active.data.applicationId)) this.orphans.push(active.data.applicationId)
@@ -412,6 +416,10 @@ export class FakeDokploy {
             this.queue.splice(i, 1)
         return true
       }
+      case "application.stop":
+        required(body, ["applicationId"])
+        this.app(body.applicationId).stopped = true
+        return {}
       case "application.cleanQueues":
         for (let i = this.queue.length - 1; i >= 0; i--)
           if (this.queue[i]!.data.applicationId === body.applicationId && this.queue[i]!.state === "waiting")
@@ -483,6 +491,7 @@ export class FakeDokploy {
         const found: unknown[] = []
         for (const app of this.apps.values()) {
           if (!app.appName.includes(wanted) || (app.serverId ?? undefined) !== (query.serverId ?? undefined)) continue
+          if (app.stopped) continue
           const done = this.rows.filter((r) => r.applicationId === app.applicationId && r.status === "done").length
           if (done > 0)
             found.push({

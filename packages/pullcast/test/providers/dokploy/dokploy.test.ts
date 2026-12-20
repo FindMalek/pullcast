@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { after, test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { parseEnv } from "node:util"
 import {
   type DokployOptions,
   DokployProvider,
@@ -88,8 +89,25 @@ async function dokployHarness(): Promise<ContractHarness> {
     spec,
     describe: async (ref) => {
       const domain = fake.domainOf(ref.id)
-      if (!domain) throw new NotFoundError(ref.name)
-      return { port: domain.port ?? 0, host: domain.host }
+      const app = fake.apps.get(ref.id)
+      if (!domain || !app) throw new NotFoundError(ref.name)
+      const s = app.settings as {
+        env?: string
+        memoryLimit?: string
+        buildType?: string
+        dockerfile?: string | null
+        publishDirectory?: string
+        healthCheckSwarm?: { Test: string[] } | null
+      }
+      return {
+        port: domain.port ?? 0,
+        host: domain.host,
+        env: { ...parseEnv(s.env ?? "") } as Record<string, string>,
+        memoryMb: Number(s.memoryLimit) / 1024 / 1024,
+        build: [s.buildType, s.dockerfile ?? s.publishDirectory].filter(Boolean).join(":"),
+        healthCheck: s.healthCheckSwarm?.Test[1] ?? null,
+        protect: null,
+      }
     },
     names: async () => fake.appsOf(fake.environmentId).map((a) => a.name),
   }
@@ -1166,4 +1184,23 @@ test("bytes of an unfinished character at the end of the log come out as a repla
   const lines: string[] = []
   for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
   assert.deepEqual(lines, ["ok", "\uFFFD"])
+})
+
+test("an unhealthy build stops the preview, so a restart can't boot the broken latest image, until a good build", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+  await adapter.deploy(app, { sha: sha("b"), archive: zip("crashes on boot") })
+  fake.drain()
+  assert.equal(await adapter.afterUnhealthy(app), "stopped")
+  assert.deepEqual(
+    fake.called("application.stop").map((c) => c.body),
+    [{ applicationId: app.id }],
+  )
+  assert.deepEqual(await adapter.snapshotContainers(app), [])
+  await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
 })
