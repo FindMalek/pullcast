@@ -19,8 +19,8 @@ import {
   verifyActionToken,
 } from "../action-contract/index.ts"
 import type { AppStatus } from "../comment/index.ts"
-import { type GitHubClient, GitHubNotFoundError } from "../github/index.ts"
-import { createStore, type PrRow } from "../orchestrator/store.ts"
+import { type GitHubClient, GitHubNotFoundError, GitHubPermissionError } from "../github/index.ts"
+import { type AppRow, createStore, type PrRow } from "../orchestrator/store.ts"
 import { readCapped } from "./web.ts"
 
 export interface ActionRoutesOptions {
@@ -31,7 +31,12 @@ export interface ActionRoutesOptions {
   github: (installationId: number) => GitHubClient | undefined
   jwks?: JwksCache
   now?: () => number
+  /** Result bodies read at once, each up to 12 MiB; past it a post gets a retryable 503. */
+  maxBodies?: number
 }
+
+const DEFAULT_MAX_BODIES = 4
+const live = (row: AppRow) => row.teardown === 0 && row.status !== "torn-down"
 
 const SHA = /^[0-9a-f]{40}$/
 const ID = /^[1-9]\d{0,15}$/
@@ -74,6 +79,10 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
   const store = createStore(options.db, now)
   const jwks = options.jwks ?? new JwksCache()
   const replay = createReplayStore(options.db, now)
+  const maxBodies = options.maxBodies ?? DEFAULT_MAX_BODIES
+  /** Tokens with a post in progress: a second use waits for nothing, it is a replay. */
+  const posting = new Set<string>()
+  let bodies = 0
 
   /** One per request: `isMergeCommitOf` reads the PR row `findPreview` just loaded. */
   function authOptions(): ActionAuthOptions {
@@ -83,7 +92,9 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
       findPreview(repoId, number) {
         pr = store.pr(repoId, number)
         if (pr?.open !== 1) return null
-        const apps = store.apps(repoId, number).filter((a) => a.teardown === 0 && a.status !== "torn-down")
+        // A fork PR builds nothing until someone with write access approves its head, so it has no preview yet.
+        if (pr.fork === 1 && pr.approved_sha !== pr.head_sha) return null
+        const apps = store.apps(repoId, number).filter(live)
         return {
           headSha: pr.head_sha,
           headRef: pr.branch,
@@ -103,7 +114,8 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
           return (commit.parents ?? []).some((parent) => parent.sha === headSha)
         } catch (error) {
           if (error instanceof GitHubNotFoundError) return false
-          throw error
+          if (error instanceof GitHubPermissionError) throw error
+          throw new ActionContractError("unavailable", "GitHub could not be reached to check the merge commit; retry")
         }
       },
     }
@@ -112,7 +124,9 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
 
   const fail = (c: Context, error: unknown) => {
     if (!(error instanceof ActionContractError)) throw error
-    return c.json(error.toResponse(), error.status as ContentfulStatusCode)
+    // The rest of a body too large is never read, so the connection can't carry another request.
+    const headers = error.code === "payload_too_large" ? { connection: "close" } : undefined
+    return c.json(error.toResponse(), error.status as ContentfulStatusCode, headers)
   }
 
   app.get(ACTION_PREVIEW_PATH, async (c) => {
@@ -125,7 +139,9 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
       if (!SHA.test(sha)) throw new ActionContractError("invalid_request", "sha must be 40 lowercase hex")
       await authorizeAction(claims, { repo, pr, sha }, auth)
       const apps: ActionPreviewResponse["apps"] = {}
-      for (const row of store.apps(repo.id, pr)) apps[row.app] = { status: STATUS[row.status], url: row.url }
+      for (const row of store.apps(repo.id, pr).filter(live)) {
+        apps[row.app] = { status: STATUS[row.status], url: row.url }
+      }
       return c.json({ pr, sha, apps } satisfies ActionPreviewResponse)
     } catch (error) {
       return fail(c, error)
@@ -133,22 +149,39 @@ export function mountAction(app: Hono, options: ActionRoutesOptions): void {
   })
 
   app.post(ACTION_RESULTS_PATH, async (c) => {
+    let jti: string | undefined
     try {
       checkContentLength(c.req.header("content-length"))
       const auth = authOptions()
       const claims = await verifyActionToken(c.req.header("authorization"), auth)
       await checkActionClaims(claims, auth)
-      const body = await readCapped(c.req.raw, LIMITS.bodyBytes)
+      if (posting.has(claims.jti)) throw new ActionContractError("replayed_token", "token is already in use")
+      if (bodies >= maxBodies) throw new ActionContractError("unavailable", "too many uploads at once; retry")
+      jti = claims.jti
+      posting.add(jti)
+      bodies++
+      let body: Uint8Array | undefined
+      try {
+        body = await readCapped(c.req.raw, LIMITS.bodyBytes)
+      } finally {
+        bodies--
+      }
       if (!body) throw new ActionContractError("payload_too_large", `body over ${LIMITS.bodyBytes} bytes`)
       const request = parseActionResultsJson(Buffer.from(body).toString("utf8"))
       const apps = Object.keys(request.apps)
       await authorizeAction(claims, { repo: request.repo, pr: request.pr, sha: request.sha, apps }, auth)
-      if (!store.saveActionResults(request.repo.id, request.pr, request.sha, request.apps)) {
+      const saved = store.saveActionResults(request.repo.id, request.pr, request.sha, request.apps)
+      if (saved === "stale") {
         throw new ActionContractError("stale_sha", "a newer commit was pushed while the results were checked")
+      }
+      if (saved === "gone") {
+        throw new ActionContractError("preview_not_found", "the PR closed or an app was torn down meanwhile")
       }
       return c.json({ accepted: true, apps })
     } catch (error) {
       return fail(c, error)
+    } finally {
+      if (jti !== undefined) posting.delete(jti)
     }
   })
 }

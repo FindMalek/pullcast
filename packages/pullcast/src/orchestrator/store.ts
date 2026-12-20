@@ -346,16 +346,34 @@ export function createStore(db: DatabaseSync, now: () => number) {
     hasOpenPr(repoId: number): boolean {
       return one("SELECT 1 AS ok FROM pull_requests WHERE repo_id = ? AND open = 1 LIMIT 1", repoId) !== undefined
     },
-    /** Stores the Action's results only while `sha` is still the open PR's head; false once a push moved it on. */
-    saveActionResults(repoId: number, pr: number, sha: string, results: Record<string, unknown>): boolean {
+    /**
+     * Stores the Action's results only while `sha` is still the open PR's head and every app is still live, in one
+     * transaction: `stale` once a push moved the head on, `gone` once the PR closed or an app was torn down.
+     */
+    saveActionResults(
+      repoId: number,
+      pr: number,
+      sha: string,
+      results: Record<string, unknown>,
+    ): "saved" | "stale" | "gone" {
       return transaction(db, () => {
-        const current = one(
-          "SELECT 1 AS ok FROM pull_requests WHERE repo_id = ? AND pr_number = ? AND head_sha = ? AND open = 1",
+        const current = one<{ head_sha: string }>(
+          "SELECT head_sha FROM pull_requests WHERE repo_id = ? AND pr_number = ? AND open = 1",
           repoId,
           pr,
-          sha,
         )
-        if (!current) return false
+        if (!current) return "gone"
+        if (current.head_sha !== sha) return "stale"
+        for (const app of Object.keys(results)) {
+          const live = one(
+            `SELECT 1 AS ok FROM preview_apps WHERE repo_id = ? AND pr_number = ? AND app = ?
+               AND teardown = 0 AND status != 'torn-down'`,
+            repoId,
+            pr,
+            app,
+          )
+          if (!live) return "gone"
+        }
         for (const [app, result] of Object.entries(results)) {
           run(
             `INSERT INTO action_results (repo_id, pr_number, app, sha, result, received_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -369,7 +387,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
             now(),
           )
         }
-        return true
+        return "saved"
       })
     },
     timer(key: string): number | undefined {
