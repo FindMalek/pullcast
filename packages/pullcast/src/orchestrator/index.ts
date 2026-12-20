@@ -305,7 +305,10 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     found: AppRow | undefined,
     skip: SkipReason | null,
   ): string | undefined {
-    const spec = { config, host: previewHost(name, pr.repo.name, pr.number, domain), connection }
+    // Always the base repo: a fork's head commit is fetched from it by SHA, and the provider's own GitHub App (never a
+    // token in a URL) is what grants access to it.
+    const git = { repository: `${pr.repo.owner}/${pr.repo.name}`, branch: pr.baseBranch }
+    const spec = { config, host: previewHost(name, pr.repo.name, pr.number, domain), connection, git }
     if (!found) {
       store.insertApp({ repo_id: pr.repo.id, pr_number: pr.number, app: name, connection, spec, status: "queued" })
     }
@@ -540,6 +543,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         config: row.spec.config,
         ctx: { host: row.spec.host, pr: row.pr_number, sha, branch: pr.branch, hosts },
         secret: (secretName) => options.secret?.(row.repo_id, secretName),
+        ...(row.spec.git ? { git: row.spec.git } : {}),
       })
       ref = await adapter.ensureApp(spec, signal)
       store.updateFlight(row, flight.id, { app_ref: ref })
