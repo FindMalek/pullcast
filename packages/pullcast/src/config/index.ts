@@ -1,4 +1,4 @@
-export { type AppSpecInput, toAppSpec } from "./app-spec.ts"
+export { type AppSpecInput, appUrls, toAppSpec } from "./app-spec.ts"
 export * from "./define.ts"
 export {
   ConfigError,
@@ -17,4 +17,11 @@ export {
   createConfigLoader,
 } from "./loader.ts"
 export * from "./schema.ts"
-export { checkTemplate, hookPathProblem, renderHookUrl, renderTemplate, type TemplateContext } from "./template.ts"
+export {
+  checkTemplate,
+  hookPathProblem,
+  renderHookUrl,
+  renderTemplate,
+  type TemplateContext,
+  templateApps,
+} from "./template.ts"
