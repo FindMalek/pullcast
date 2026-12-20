@@ -17,7 +17,8 @@ export type EnvValue = string | { secret: string; buildArg?: boolean }
 export interface AppConfig {
   build: { dockerfile: string; context?: string } | { static: string }
   port: number
-  health?: string
+  /** False: Ready as soon as the provider is done, with no probe. */
+  health?: string | false
   memory?: string
   env?: Record<string, EnvValue>
   dependsOn?: string[]

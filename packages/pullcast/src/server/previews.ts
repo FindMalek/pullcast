@@ -71,7 +71,7 @@ export function orchestratorConfig(config: SchemaConfig): PreviewConfig {
           ? { static: app.build.dir }
           : { dockerfile: app.build.dockerfile, ...(app.build.context ? { context: app.build.context } : {}) },
       port: app.port,
-      ...(typeof app.health === "string" ? { health: app.health } : {}),
+      ...(app.health === undefined ? {} : { health: app.health }),
       memory: `${app.memoryMb}m`,
       env,
       dependsOn: app.dependsOn,
