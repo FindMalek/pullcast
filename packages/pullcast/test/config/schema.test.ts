@@ -13,7 +13,14 @@ import { definePreview as fromPackage } from "../../src/index.ts"
 import { qr, screenshot } from "../../src/plugins/index.ts"
 
 const DOCS = join(import.meta.dirname, "../../../../apps/docs/content/docs")
-const CONFIG_DOCS = ["apps", "configuration", "env-and-secrets", "fields", "hooks", "quickstart", "plugins/index"]
+/** Pages whose `ts` blocks are not config examples. */
+const NON_CONFIG_TS = new Set(["providers/index"])
+const FENCE_LANGUAGES = new Set(["ts", "bash", "yaml", "json", "text"])
+const PAGES = readdirSync(DOCS, { recursive: true })
+  .map(String)
+  .filter((f) => f.endsWith(".mdx"))
+  .map((f) => f.slice(0, -".mdx".length))
+  .sort()
 
 type Obj = { [key: string]: ConfigValue }
 const app = (extra: Obj = {}): Obj => ({ build: { dockerfile: "Dockerfile" }, port: 3000, ...extra })
@@ -29,9 +36,31 @@ function issues(value: ConfigValue): Array<[string, string]> {
   return []
 }
 
+interface Fence {
+  info: string
+  body: string
+}
+
+function fences(text: string): Fence[] {
+  const out: Fence[] = []
+  let open: { info: string; lines: string[] } | undefined
+  for (const line of text.split("\n")) {
+    const fence = /^\s*```(.*)$/.exec(line)
+    if (!fence) open?.lines.push(line)
+    else if (open) {
+      out.push({ info: open.info, body: `${open.lines.join("\n")}\n` })
+      open = undefined
+    } else open = { info: fence[1]!.trim(), lines: [] }
+  }
+  assert.equal(open, undefined, "unclosed code fence")
+  return out
+}
+
 function codeBlocks(file: string): string[] {
   const text = readFileSync(join(DOCS, `${file}.mdx`), "utf8")
-  return [...text.matchAll(/```ts[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]!)
+  return fences(text)
+    .filter((f) => f.info.split(/\s/)[0] === "ts")
+    .map((f) => f.body)
 }
 
 const APP_KEYS = new Set([
@@ -66,8 +95,20 @@ async function docsConfig(block: string): Promise<ConfigValue> {
   return config({ api: app(), ...apps })
 }
 
+const unknownFences = (text: string): string[] =>
+  fences(text)
+    .map((f) => f.info)
+    .filter((info) => !FENCE_LANGUAGES.has(info.split(/\s/)[0]!))
+
+test("every docs code fence names a known language", () => {
+  assert.deepEqual(unknownFences("```typescript\na\n```\n```js\nb\n```\n```ts\nc\n```\n"), ["typescript", "js"])
+  for (const page of PAGES) assert.deepEqual(unknownFences(readFileSync(join(DOCS, `${page}.mdx`), "utf8")), [], page)
+})
+
 test("every config example in the docs validates", async () => {
-  const blocks = CONFIG_DOCS.flatMap((file) => codeBlocks(file).map((block) => ({ file, block })))
+  const configPages = PAGES.filter((page) => !NON_CONFIG_TS.has(page))
+  assert.ok(configPages.includes("plugins/index") && configPages.includes("apps"))
+  const blocks = configPages.flatMap((file) => codeBlocks(file).map((block) => ({ file, block })))
   for (const { file, block } of blocks) {
     const value = await docsConfig(block)
     assert.doesNotThrow(() => validateConfig(value), `${file}.mdx:\n${block}`)
@@ -78,7 +119,7 @@ test("every config example in the docs validates", async () => {
     const value = await evaluateConfig(block!)
     assert.doesNotThrow(() => validateConfig(value), `SPEC.md:\n${block}`)
   }
-  const ts = CONFIG_DOCS.map((f) => readFileSync(join(DOCS, `${f}.mdx`), "utf8").split("```ts").length - 1)
+  const ts = configPages.map((f) => readFileSync(join(DOCS, `${f}.mdx`), "utf8").split("```ts").length - 1)
   assert.equal(
     blocks.length,
     ts.reduce((a, b) => a + b, 0),
@@ -104,7 +145,12 @@ test("errors name the exact path", () => {
     [config({ web: app({ port: 70000 }) }), "apps.web.port", /port number/],
     [config({ web: app({ build: { dockerfile: "../Dockerfile" } }) }), "apps.web.build.dockerfile", /inside the repo/],
     [config({ web: app({ build: { dockerfile: "D", static: "dist" } }) }), "apps.web.build", /exactly one/],
-    [config({ web: app({ env: { API: "{{apps.nope.url}}" } }) }), "apps.web.env.API", /dependsOn/],
+    [config({ web: app({ env: { API: "{{apps.nope.url}}" } }) }), "apps.web.env.API", /not in this config/],
+    [
+      config({ web: app({ fields: [{ label: "L", value: "{{hooks.beforeTeardown.x}}" }] }) }),
+      "apps.web.fields[0].value",
+      /not a known template/,
+    ],
     [config({ web: app({ env: { API: "{{pr" } }) }), "apps.web.env.API", /malformed/],
     [config({ web: app({ env: { API: "{{hooks.afterDeploy.x}}" } }) }), "apps.web.env.API", /only available in fields/],
     [config({ web: app({ env: { K: { secret: "S", buildArgs: true } } }) }), "apps.web.env.K.buildArgs", /unknown key/],
@@ -253,16 +299,14 @@ test("the loader reads the config at a sha, and a repo without one gets null", a
   const loaded = (await loader(file).load(repo, "c".repeat(40), signal)) as PreviewConfig
   assert.equal(loaded.apps.web!.port, 3000)
   assert.equal(paths[0], `/repos/o/r/contents/pullcast.config.ts?ref=${"c".repeat(40)}`)
-  assert.equal(
-    await loader(new GitHubNotFoundError(404, "GET", "/x", "Not Found")).load(repo, "c".repeat(40), signal),
-    null,
-  )
   await assert.rejects(loader([]).load(repo, "c".repeat(40), signal), /not a file/)
 })
 
-test("docs pages listed for the example check exist", () => {
-  const files = readdirSync(DOCS, { recursive: true }).map(String)
-  for (const f of CONFIG_DOCS) assert.ok(files.includes(`${f}.mdx`), f)
+test("pages skipped by the example check exist and hold only non-config ts", () => {
+  for (const page of NON_CONFIG_TS) {
+    assert.ok(PAGES.includes(page), page)
+    for (const block of codeBlocks(page)) assert.ok(!/\b(apps|definePreview)\b/.test(block), `${page}.mdx`)
+  }
 })
 
 test("a config full of unclosed placeholders validates in linear time", () => {
@@ -284,6 +328,11 @@ test("hook, health and screenshot paths stay on the app's own host", () => {
     "GET /\u0001x",
     "GET /a\\b",
     "GET /a@b:2375",
+    "POST /seed/%{{branch}}",
+    "POST /seed/%2{{branch}}",
+    "POST /seed?x=%{{pr}}",
+    "POST /a{b",
+    "POST /a}b",
   ]) {
     assert.ok(
       issues(config({ web: hook(request) })).some(([p]) => p === "apps.web.hooks.afterDeploy.request"),
@@ -320,19 +369,28 @@ test("stray braces around a placeholder are rejected", () => {
   // biome-ignore lint/suspicious/noTemplateCurlyInString: Dokploy's literal ${{...}} syntax
   for (const value of ["{{{pr}}}", "${{{branch}}}", "{{pr}}}", "{{{pr}}"])
     assert.ok(issues(config({ web: app({ env: { A: value } }) })).length > 0, value)
+  assert.ok(issues(config({ web: app({ env: { A: '{"a":{{pr}}}' } }) })).some(([, m]) => m.includes('{"a": {{pr}} }')))
   for (const value of ['{"a":"{{pr}}"}', "{ {{pr}} }", "{{ pr }}"])
     assert.deepEqual(issues(config({ web: app({ env: { A: value } }) })), [], value)
 })
 
 test("hook headers keep odd names, refuse duplicates and proxy headers", () => {
   const hooks = (headers: Obj) => ({ hooks: { afterDeploy: { request: "POST /seed", headers } } })
-  const parsed = validateConfig(config({ web: app(hooks({ __PROTO__: { secret: "S" }, Authorization: "x" })) }))
+  const parsed = validateConfig(config({ web: app(hooks({ "X-Seed": { secret: "S" }, Authorization: "x" })) }))
   const headers = parsed.apps.web!.hooks.afterDeploy!.headers
-  assert.deepEqual(Object.keys(headers), ["__proto__", "authorization"])
+  assert.deepEqual(Object.keys(headers), ["x-seed", "authorization"])
   assert.equal(Object.getPrototypeOf(headers), null)
+  for (const name of ["__PROTO__", "constructor", "Prototype"])
+    assert.ok(
+      issues(config({ web: app(hooks({ [name]: "1" })) })).some(
+        ([p]) => p === `apps.web.hooks.afterDeploy.headers.${name}`,
+      ),
+      name,
+    )
   assert.ok(issues(config({ web: app(hooks({ "X-A": "1", "x-a": "2" })) })).some(([, m]) => /twice/.test(m)))
-  for (const name of ["Upgrade", "Cookie", "X-Forwarded-For", "Forwarded", "Proxy-Authorization", "TE", "Expect"])
-    assert.ok(issues(config({ web: app(hooks({ [name]: "1" })) })).length > 0, name)
+  const refused = ["Upgrade", "Cookie", "X-Forwarded-For", "Forwarded", "Proxy-Authorization", "TE", "Expect"]
+  refused.push("Content-Length", "Transfer-Encoding", "Connection", "Trailer")
+  for (const name of refused) assert.ok(issues(config({ web: app(hooks({ [name]: "1" })) })).length > 0, name)
 })
 
 test("commands take no templates", () => {
@@ -349,7 +407,7 @@ test("commands take no templates", () => {
     )
 })
 
-test("renderTemplate reads only own hook keys and refuses line breaks", () => {
+test("renderTemplate reads only own hook keys, escapes line breaks in hook values and refuses others", () => {
   const ctx = {
     url: "https://w",
     pr: 1,
@@ -361,28 +419,61 @@ test("renderTemplate reads only own hook keys and refuses line breaks", () => {
   assert.equal(renderTemplate("{{hooks.afterDeploy.constructor}}", ctx), "")
   assert.equal(renderTemplate("{{hooks.afterDeploy.email}}", ctx), "e@x")
   assert.throws(() => renderTemplate("{{branch}}", { ...ctx, branch: "a\nb" }), /line break/)
-  assert.throws(() => renderTemplate("{{hooks.afterDeploy.x}}", { ...ctx, hooks: { afterDeploy: { x: "a\0" } } }))
+  const hooks = { afterDeploy: { x: "a\r\nb\0" } }
+  assert.equal(renderTemplate("{{hooks.afterDeploy.x}}", { ...ctx, hooks }), "a\\r\\nb\\0")
 })
 
-test("the loader throws when GitHub can't find the commit", async () => {
-  const loader = createConfigLoader({
-    github: () => ({
-      appId: 1,
-      request: async () => {
-        throw new GitHubNotFoundError(404, "GET", "/x", "No commit found for the ref cccc")
-      },
-      paginate: async () => [],
-    }),
-  })
+test("the loader returns null only for a missing config file, not other not-found answers", async () => {
+  const sha = "c".repeat(40)
+  const contents = `/repos/o/r/contents/pullcast.config.ts?ref=${sha}`
+  const load = (error: Error) =>
+    createConfigLoader({
+      github: () => ({
+        appId: 1,
+        request: async () => {
+          throw error
+        },
+        paginate: async () => [],
+      }),
+    }).load({ owner: "o", name: "r", installationId: 1 }, sha, new AbortController().signal)
+  assert.equal(await load(new GitHubNotFoundError(404, "GET", contents, "Not Found")), null)
   await assert.rejects(
-    loader.load({ owner: "o", name: "r", installationId: 1 }, "c".repeat(40), new AbortController().signal),
+    load(new GitHubNotFoundError(404, "GET", contents, "No commit found for the ref")),
     ConfigFetchError,
   )
+  await assert.rejects(load(new GitHubNotFoundError(410, "GET", contents, "Not Found")), ConfigFetchError)
+  const exchange = new GitHubNotFoundError(404, "POST", "/app/installations/1/access_tokens", "Not Found")
+  await assert.rejects(load(exchange), (e: unknown) => e === exchange)
 })
 
-test("app urls in templates must be dependencies", () => {
-  const found = issues(config({ api: app(), web: app({ env: { API: "{{apps.api.url}}" } }) }))
-  assert.ok(found.some(([p, m]) => p === "apps.web.env.API" && /dependsOn/.test(m)))
+test("app urls work for any app in the config, without dependsOn", () => {
+  const parsed = validateConfig(
+    config({
+      api: app({ env: { CORS_ORIGIN: "{{apps.web.url}}" } }),
+      web: app({
+        env: { API: "{{apps.api.url}}" },
+        hooks: { afterDeploy: { request: "POST /x", headers: { a: "{{apps.api.url}}" } } },
+      }),
+    }),
+  )
+  const base = {
+    instance: "abc123",
+    repoId: 1,
+    pr: 2,
+    sha: "b".repeat(40),
+    branch: "main",
+    hosts: { web: "web.preview.test", api: "api.preview.test" },
+    secret: () => undefined,
+  }
+  assert.equal(
+    toAppSpec({ ...base, app: "api", config: parsed.apps.api! }).env.CORS_ORIGIN!.value,
+    "https://web.preview.test",
+  )
+  assert.equal(toAppSpec({ ...base, app: "web", config: parsed.apps.web! }).env.API!.value, "https://api.preview.test")
+  assert.throws(
+    () => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: { web: "web.preview.test" } }),
+    (e: unknown) => e instanceof ConfigSchemaError && e.issues[0]!.path === "apps.web.env.API",
+  )
 })
 
 test("field values are capped at 200 characters", () => {
@@ -434,8 +525,6 @@ test("toAppSpec checks the config is the app's and that hosts exist", () => {
   }
   assert.throws(() => toAppSpec({ ...base, app: "web", config: parsed.apps.api! }), /not the config of app web/)
   assert.throws(() => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: {} }), ConfigSchemaError)
-  assert.throws(
-    () => toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: { web: "web.preview.test" } }),
-    ConfigSchemaError,
-  )
+  const spec = toAppSpec({ ...base, app: "web", config: parsed.apps.web!, hosts: { web: "web.preview.test" } })
+  assert.equal(spec.host, "web.preview.test")
 })

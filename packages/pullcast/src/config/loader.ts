@@ -49,8 +49,8 @@ export function createConfigLoader(options: {
       try {
         file = await options.github(repo.installationId, signal).request<ContentsFile | ContentsFile[]>("GET", path)
       } catch (error) {
-        if (!(error instanceof GitHubNotFoundError)) throw error
-        if (error.status === 404 && error.message.endsWith(": Not Found")) return null
+        if (!(error instanceof GitHubNotFoundError) || error.method !== "GET" || error.path !== path) throw error
+        if (error.status === 404 && error.apiMessage === "Not Found") return null
         throw new ConfigFetchError(error)
       }
       if (Array.isArray(file) || file.type !== "file") throw new ConfigError(`${CONFIG_FILE} is not a file`, "", 1)

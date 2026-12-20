@@ -1,6 +1,6 @@
 import type { AppSpec, BuildSpec, EnvVar } from "../providers/types.ts"
 import { type AppConfig, ConfigSchemaError } from "./schema.ts"
-import { renderTemplate, type TemplateContext } from "./template.ts"
+import { renderTemplate, type TemplateContext, templateApps } from "./template.ts"
 
 export interface AppSpecInput {
   /** The app's entry in a validated `PreviewConfig`. */
@@ -11,7 +11,7 @@ export interface AppSpecInput {
   pr: number
   sha: string
   branch: string
-  /** Preview hosts by app name: this app and its dependencies at least. */
+  /** Preview hosts by app name: this app and every app its env templates name, at least. */
   hosts: Record<string, string>
   /** Reads a secret from the repo's store. */
   secret: (name: string) => string | undefined
@@ -48,7 +48,11 @@ export function toAppSpec(input: AppSpecInput): AppSpec {
   if (app.name !== input.app) throw new Error(`apps.${app.name} is not the config of app ${input.app}`)
   const host = hostOf(input, input.app, `apps.${input.app}`)
   const apps: Record<string, string> = {}
-  for (const dep of app.dependsOn) apps[dep] = `https://${hostOf(input, dep, `apps.${input.app}.dependsOn`)}`
+  for (const [name, value] of Object.entries(app.env)) {
+    if (value.kind !== "plain") continue
+    for (const other of templateApps(value.template))
+      apps[other] = `https://${hostOf(input, other, `apps.${input.app}.env.${name}`)}`
+  }
   const ctx: TemplateContext = { url: `https://${host}`, pr: input.pr, sha: input.sha, branch: input.branch, apps }
 
   const env: Record<string, EnvVar> = {}
