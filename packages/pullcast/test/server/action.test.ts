@@ -82,7 +82,7 @@ function github(parents: string[], onCall: () => void = () => {}): (id: number) 
         return { parents: parents.map((sha) => ({ sha })) } as T
       },
       async paginate() {
-        return []
+        return { items: [], complete: true }
       },
     }) as GitHubClient
 }

@@ -19,6 +19,8 @@ export interface PrRow {
   /** When this server first saw the current head; a deploy command older than this never approves it. */
   head_at: number
   sync_failures: number
+  /** This App's sticky comment on the PR, once posted. */
+  comment_id: number | null
   updated_at: number
 }
 
@@ -134,7 +136,7 @@ export function createStore(db: DatabaseSync, now: () => number) {
     pr(repoId: number, pr: number): PrRow | undefined {
       return one<PrRow>("SELECT * FROM pull_requests WHERE repo_id = ? AND pr_number = ?", repoId, pr)
     },
-    savePr(row: Omit<PrRow, "updated_at" | "sync_failures">): void {
+    savePr(row: Omit<PrRow, "updated_at" | "sync_failures" | "comment_id">): void {
       run(
         `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
            approved_sha, seen, head_at, updated_at)
@@ -157,6 +159,9 @@ export function createStore(db: DatabaseSync, now: () => number) {
         row.head_at,
         now(),
       )
+    },
+    saveCommentId(repoId: number, pr: number, commentId: number): void {
+      run("UPDATE pull_requests SET comment_id = ? WHERE repo_id = ? AND pr_number = ?", commentId, repoId, pr)
     },
     /** Forgets the last handled event so the next one for the PR is evaluated again. */
     forget(repoId: number, pr: number): void {
