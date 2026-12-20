@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
-import { HostConflictError, NotFoundError } from "../../src/providers/errors.ts"
+import { BusyError, HostConflictError, NotFoundError, ProviderError } from "../../src/providers/errors.ts"
 import {
   type AppKey,
   type AppRef,
@@ -9,6 +9,7 @@ import {
   type DeployRef,
   MAX_APP_NAME_LENGTH,
   type ProviderAdapter,
+  TERMINAL_STATES,
 } from "../../src/providers/types.ts"
 
 export interface ContractHarness {
@@ -23,8 +24,8 @@ export interface ContractHarness {
   untilBuilding(deploy: DeployRef): Promise<void>
   /** Creates an app outside Pullcast's naming that serves `host`; returns its cleanup. */
   createForeignApp(host: string): Promise<() => Promise<void>>
-  /** Whether an upload replaces the code of a job still queued for the same app (Dokploy does). */
-  overwritesQueuedUpload: boolean
+  /** What a deploy does while the app already has one queued: refuse with `BusyError`, or replace the queued job's code. */
+  queuedDeploy: "refuses" | "overwrites"
   /** A zip that builds into an app answering on `spec.port`. */
   archive: Uint8Array
   /** A zip whose build fails. */
@@ -32,9 +33,24 @@ export interface ContractHarness {
   /** A spec with a host derived from its key, so specs for different keys never collide. */
   spec(overrides?: Partial<AppSpec>): AppSpec
   /** The app's settings as the provider stores them. */
-  describe(ref: AppRef): Promise<{ port: number; host: string }>
+  describe(ref: AppRef): Promise<AppSettings>
   /** Every app name the provider holds in the instance's scope, Pullcast's or not. */
   names(): Promise<string[]>
+}
+
+/** Provider-neutral view of what an app runs with. */
+export interface AppSettings {
+  port: number
+  host: string
+  /** Runtime env, name to value. */
+  env: Record<string, string>
+  memoryMb: number
+  /** `kind:file` for a dockerfile, `kind:dir` for static, `kind` for railpack. */
+  build: string
+  /** The health check command the provider runs, or null for none. */
+  healthCheck: string | null
+  /** The basic auth username in front of the host, or null for none. */
+  protect: string | null
 }
 
 const sha = (c: string): string => c.repeat(40)
@@ -83,7 +99,8 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
 
   test(`${name}: cancel is offered exactly when the capability says so`, async () => {
     const h = await make()
-    assert.equal(typeof h.adapter.cancel === "function", h.adapter.capabilities.cancel)
+    const { cancelQueued, cancelRunning } = h.adapter.capabilities
+    assert.equal(typeof h.adapter.cancel === "function", cancelQueued || cancelRunning)
   })
 
   contract("ensureApp is idempotent by name and applies spec updates", async (h, track) => {
@@ -94,6 +111,50 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     await h.adapter.ensureApp(h.spec({ host: "moved.preview.test" }))
     assert.equal((await h.describe(first)).host, "moved.preview.test")
     assert.equal((await h.adapter.list(h.spec())).filter((r) => r.name === first.name).length, 1)
+  })
+
+  contract("ensureApp applies env, memory, build and health check updates", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    await h.adapter.ensureApp(
+      h.spec({
+        env: { API_URL: { value: "https://api.preview.test", buildArg: false } },
+        memoryMb: 1024,
+        build: { kind: "dockerfile", dockerfile: "apps/web/Dockerfile.preview" },
+        healthCheck: "test -f /tmp/ready",
+      }),
+    )
+    const updated = await h.describe(app)
+    assert.deepEqual(
+      { env: updated.env, memoryMb: updated.memoryMb, build: updated.build, healthCheck: updated.healthCheck },
+      {
+        env: { API_URL: "https://api.preview.test" },
+        memoryMb: 1024,
+        build: "dockerfile:apps/web/Dockerfile.preview",
+        healthCheck: "test -f /tmp/ready",
+      },
+    )
+    await h.adapter.ensureApp(h.spec({ healthCheck: false }))
+    const reset = await h.describe(app)
+    assert.deepEqual(reset.env, {})
+    assert.equal(reset.memoryMb, 512)
+    assert.equal(reset.build, "dockerfile:apps/web/Dockerfile")
+    assert.equal(reset.healthCheck, null)
+  })
+
+  contract("ensureApp applies protect, or refuses it with a ProviderError, never drops it", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const applied = await h.adapter.ensureApp(h.spec({ protect: { username: "team", password: "s3cret" } })).then(
+      () => true,
+      (error: unknown) => {
+        assert.ok(error instanceof ProviderError, String(error))
+        return false
+      },
+    )
+    if (applied) {
+      assert.equal((await h.describe(app)).protect, "team")
+      await h.adapter.ensureApp(h.spec())
+    }
+    assert.equal((await h.describe(app)).protect, null)
   })
 
   contract("ensureApp after a restart finds the app instead of duplicating it", async (h, track) => {
@@ -202,14 +263,22 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     await assert.rejects(h.adapter.deploy(app, { sha: sha("a"), archive: h.archive }), NotFoundError)
   })
 
-  contract("status reports the sha actually built when an upload overwrote a queued job", async (h, track) => {
-    const app = track(await h.adapter.ensureApp(h.spec()))
-    const first = await h.adapter.deploy(app, { sha: sha("1"), archive: h.archive })
-    await h.adapter.deploy(app, { sha: sha("2"), archive: h.archive })
-    await h.settle()
-    const built = (await h.adapter.status(first)).sha
-    if (built !== undefined) assert.equal(built, h.overwritesQueuedUpload ? sha("2") : sha("1"))
-  })
+  contract(
+    "a deploy while one is queued is refused, or the status reports the sha actually built",
+    async (h, track) => {
+      const app = track(await h.adapter.ensureApp(h.spec()))
+      const first = await h.adapter.deploy(app, { sha: sha("1"), archive: h.archive })
+      const second = h.adapter.deploy(app, { sha: sha("2"), archive: h.archive })
+      if (h.queuedDeploy === "refuses") {
+        await assert.rejects(second, BusyError)
+        return
+      }
+      await second
+      await h.settle()
+      const built = (await h.adapter.status(first)).sha
+      if (built !== undefined) assert.equal(built, sha("2"))
+    },
+  )
 
   contract("a failing build reaches failed", async (h, track) => {
     const app = track(await h.adapter.ensureApp(h.spec()))
@@ -281,6 +350,67 @@ export function providerContract(name: string, make: () => Promise<ContractHarne
     )
     await h.settle()
     await within(timeoutMs, teardown, "teardown")
+    assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
+  })
+
+  contract("teardown waits for a second build queued behind a running one", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const first = await h.adapter.deploy(app, { sha: sha("h"), archive: h.archive })
+    await h.untilBuilding(first)
+    const second = h.adapter.deploy(app, { sha: sha("i"), archive: h.archive })
+    if (h.queuedDeploy === "refuses") {
+      await assert.rejects(second, BusyError)
+      return
+    }
+    const queued = await second
+    let done = false
+    const teardown = h.adapter.teardown(app).then(() => {
+      done = true
+    })
+    await h.untilBuilding(queued)
+    await sleep(20)
+    assert.equal(done, false, "teardown returned while the second build was running")
+    await h.settle()
+    await within(timeoutMs, teardown, "teardown")
+    assert.ok(TERMINAL_STATES.has((await h.adapter.status(queued)).state))
+    assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
+  })
+
+  contract("a deploy submitted while teardown waits is refused, or teardown waits for it too", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const first = await h.adapter.deploy(app, { sha: sha("j"), archive: h.archive })
+    await h.untilBuilding(first)
+    let done = false
+    const teardown = h.adapter.teardown(app).then(() => {
+      done = true
+    })
+    await sleep(20)
+    const late = await h.adapter.deploy(app, { sha: sha("k"), archive: h.archive }).then(
+      (ref) => ref,
+      (error: unknown) => {
+        assert.ok(error instanceof BusyError || error instanceof NotFoundError, String(error))
+        return undefined
+      },
+    )
+    if (late) {
+      await h.untilBuilding(late)
+      await sleep(20)
+      assert.equal(done, false, "teardown returned while a deploy submitted during it was running")
+    }
+    await h.settle()
+    await within(timeoutMs, teardown, "teardown")
+    if (late) assert.ok(TERMINAL_STATES.has((await h.adapter.status(late)).state))
+    assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
+  })
+
+  contract("concurrent teardowns of one app both succeed", async (h, track) => {
+    const app = track(await h.adapter.ensureApp(h.spec()))
+    const deploy = await h.adapter.deploy(app, { sha: sha("l"), archive: h.archive })
+    await h.untilBuilding(deploy)
+    const both = Promise.all([h.adapter.teardown(app), h.adapter.teardown(app)])
+    await sleep(20)
+    await h.settle()
+    await within(timeoutMs, both, "concurrent teardowns")
     assert.ok(!(await h.adapter.list(h.spec())).some((r) => r.id === app.id))
   })
 

@@ -28,10 +28,11 @@ docker run -d --name pullcast \
   -v pullcast-data:/data \
   -e PULLCAST_DATA_DIR=/data \
   -e PULLCAST_SECRET_KEY="$(openssl rand -base64 32)" \
-  ghcr.io/findmalek/pullcast
+  -e PULLCAST_PUBLIC_URL=https://pullcast.example.com \
+  ghcr.io/findmalek/pullcast:edge
 ```
 
-Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL such as `https://pullcast.example.com`: GitHub has to reach it to deliver webhooks. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
+Put it behind HTTPS (Dokploy, Traefik, Caddy) at a public URL, and set `PULLCAST_PUBLIC_URL` to exactly that address: GitHub has to reach it to deliver webhooks, and setup refuses to start without it. Store the secret key somewhere safe. If you leave it out, the server keeps a generated `secret.key` in the same volume as the database, so a backup of the volume holds both the data and the key that decrypts it. All variables are in [Self-hosting](/docs/self-hosting#environment).
 
 </Step>
 <Step>
@@ -45,7 +46,7 @@ The first boot prints a one-time setup token to the container log (`docker logs 
 
 ## Add a provider connection
 
-In the admin page, add a connection: a name (say `the-keep`), the Dokploy URL, an API key, an optional `serverId`, the wildcard domain, and which installations or repos may use it.
+In the admin page, set the Dokploy URL and API key, then the wildcard preview domain and an optional `serverId`.
 
 </Step>
 <Step>
@@ -53,6 +54,13 @@ In the admin page, add a connection: a name (say `the-keep`), the Dokploy URL, a
 ## Install the App on a repo
 
 Install the App from its GitHub page on the repos you want previews for. A repo with no `pullcast.config.ts` gets nothing, so installing on all repos is safe.
+
+</Step>
+<Step>
+
+## Add your repos to the allowlist in /admin
+
+Under **Allowed repos** in `/admin`, list each repo (`owner/repo`) or whole account (`owner`) that may build previews. The list starts empty and an empty list allows nothing, so until a repo is listed its pull requests get no preview. A pull request opened before its repo was listed starts once you redeliver the event from the App's advanced settings on GitHub, push a commit, or comment `/pullcast deploy`. Then add any repo secrets your config references with `{ secret }`.
 
 </Step>
 <Step>
@@ -65,7 +73,24 @@ In the repo root:
 npx pullcast init
 ```
 
-`init` (M2 from a local build, `npx` from the M3 release) detects the apps in your pnpm or turborepo workspace, writes them explicitly into `pullcast.config.ts`, sets a `health` path per app and calls the server's `/api/doctor` to check the connection, DNS and certificate. You can also write the file by hand:
+`init` (M2 from a local build, `npx` from the M3 release) finds the deployable apps in your pnpm, npm, yarn or bun workspace, or a single-package repo, and writes them explicitly into `pullcast.config.ts` with the port and a `health` path it can detect. Anything after a `//` needs a decision from you, like an app with no Dockerfile yet or no detectable health route. Nothing in the repo is run, and it refuses to run below the repo root.
+
+| Flag | What it does |
+| --- | --- |
+| `--provider <name>` | Writes `provider: "<name>"`. Without it, add the line yourself. |
+| `--dry-run` | Prints the config instead of writing it. |
+| `--force` | Replaces an existing `pullcast.config.ts`. It refuses a symlink. |
+| `--yes` | Accepted for scripts; `init` never prompts. |
+
+Then check it:
+
+```bash
+npx pullcast doctor
+```
+
+`doctor` reads the config as data without running it, then checks that it names a provider, matches the [config schema](/docs/configuration), and that every app has a Dockerfile or static directory in the repo and a port. It warns on a missing `health` path and exits 1 on any failure. It does not talk to your server: a check of the connection, DNS and certificate comes later.
+
+You can also write the file by hand:
 
 ```ts title="pullcast.config.ts"
 import { definePreview } from "pullcast"

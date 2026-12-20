@@ -48,6 +48,15 @@ const MIGRATIONS: readonly string[] = [
   );
   `,
   `
+  CREATE TABLE sessions (
+    id_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    login TEXT NOT NULL,
+    csrf TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  `,
+  `
   DROP TABLE previews;
   CREATE TABLE pull_requests (
     repo_id INTEGER NOT NULL,
@@ -115,6 +124,22 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE action_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE action_results (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    result TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number, app)
+  );
+  `,
+  "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
   `
   ALTER TABLE pull_requests ADD COLUMN comment_id INTEGER;
   `,

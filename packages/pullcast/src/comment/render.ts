@@ -29,9 +29,9 @@ function statusLabel(app: CommentApp): string {
     case "hook-failed":
       return "Ready, hook failed"
     case "failed":
-      return "Failed"
+      return app.stopped ? "Failed, preview stopped" : "Failed"
     case "unhealthy":
-      return "Failed (unhealthy)"
+      return app.stopped ? "Failed (unhealthy), preview stopped" : "Failed (unhealthy)"
     case "canceled":
       return "Canceled"
     case "lost":
@@ -146,7 +146,21 @@ function render(state: CommentState, budget: Budget): string {
     parts.push(`${state.apps.length - apps.length} more apps not shown.`, "")
   }
 
-  const unhealthy = apps.filter((a) => a.status === "unhealthy").map((a) => escapeText(a.name))
+  const stopped = apps.filter((a) => a.status === "unhealthy" && a.stopped).map((a) => escapeText(a.name))
+  if (stopped.length > 0) {
+    parts.push(
+      `> ${stopped.join(", ")} failed the health check and ${stopped.length === 1 ? "was" : "were"} stopped, because a restart would boot the failing build. The next successful deploy brings the preview back.`,
+      "",
+    )
+  }
+  const failed = apps.filter((a) => a.status === "failed" && a.stopped).map((a) => escapeText(a.name))
+  if (failed.length > 0) {
+    parts.push(
+      `> ${failed.join(", ")} failed to build and ${failed.length === 1 ? "stays" : "stay"} stopped from an earlier failing build. The next successful deploy brings the preview back.`,
+      "",
+    )
+  }
+  const unhealthy = apps.filter((a) => a.status === "unhealthy" && !a.stopped).map((a) => escapeText(a.name))
   if (unhealthy.length > 0) {
     parts.push(
       `> No rollback on in-place redeploy: ${unhealthy.join(", ")} failed the health check after replacing the previous build, so the preview URL serves the failing build until the next successful deploy.`,

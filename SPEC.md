@@ -14,13 +14,13 @@ Pullcast gives every pull request a Vercel-style preview comment on a self-hoste
 
 ## Goals (MVP)
 
-1. A self-hosted server (one Docker image) that registers its own GitHub App from a manifest and reacts to `pull_request`, `issue_comment`, `installation` webhooks.
+1. A self-hosted server (one Docker image) that registers its own GitHub App from a manifest and reacts to `pull_request`, `issue_comment`, `repository`, `installation` webhooks.
 2. Apps from a pnpm / turborepo workspace, deployed through a provider adapter: Dokploy first, Coolify second.
 3. One sticky PR comment, updated in place: status row per app, stable PR URL, a "previous deploys" fold, log links; immutable per-commit URLs in M3.
 4. A check run and a GitHub deployment per app; inactive and provider resources deleted on PR close.
 5. A live build log page streaming provider logs over SSE.
 6. `pullcast.config.ts` with `definePreview()`: apps, ports, env, fields, HTTP hooks, plugins.
-7. `npx pullcast init` that detects apps, writes config, checks the provider connection.
+7. `npx pullcast init` that detects apps and writes config; `pullcast doctor` checks it.
 8. Landing page and docs site in findplate's docs style.
 
 Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying fork PRs without approval; k8s/Vercel/Railway/Fly adapters; per-PR databases; executing repo code on the server. After launch: Lighthouse and bundle-size plugins, compose apps, affected-only rebuilds.
@@ -29,7 +29,7 @@ Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying
 
 Operator, once: deploy `ghcr.io/findmalek/pullcast` with a volume for SQLite; first boot prints a one-time setup token; open `/setup?token=<token>`, which posts a GitHub App manifest (one click creates the App); add a provider connection (Dokploy URL, API key, optional `serverId`, wildcard domain, allowlist of installations/repos). After setup the admin page requires GitHub sign-in as the App owner.
 
-Repo owner, once: install the App; `npx pullcast init` detects apps, writes explicit `apps` in `pullcast.config.ts`, calls `/api/doctor`; open a PR with the config, it previews itself. A repo with no config gets nothing.
+Repo owner, once: install the App; `npx pullcast init` detects apps and writes explicit `apps` in `pullcast.config.ts`, `pullcast doctor` checks it; open a PR with the config, it previews itself. A repo with no config gets nothing.
 
 Every PR: comment with every app `Queued` (with queue position) and a check run per app; each app builds (`Building` with live logs, then `Ready` or `Failed` with log tail); after Ready the stable URL serves the new commit, HTTP hooks run, fields fill in; a new push replaces any queued build, a running build finishes first then the newest commit deploys; on close, queued jobs drop, running builds finish, then everything is deleted and the comment says `Torn down`.
 
@@ -56,23 +56,25 @@ export interface ProviderAdapter {
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
   list(owner: InstanceTag): Promise<AppRef[]> // every app this instance owns, for sweep and reconcile
   teardown(ref: AppRef): Promise<void> // only after a terminal status; verify gone
-  snapshotContainers?(ref: AppRef): Promise<ContainerInfo[]> // taken before deploy; the new build serves once an id not in it is running and not unhealthy
+  snapshotContainers?(ref: AppRef): Promise<ContainerInfo[]> // taken before deploy; the new build serves once an id not in it is running with health `healthy` or `none` (not `starting` or `unhealthy`)
 }
 // DeployRef.cursor?: string -- provider state to find the deploy again (Dokploy: deployment ids that existed before submit); persisted with the ref
 // DeployStatus.ahead?: number -- at least this many builds ahead in the provider queue, when it exposes one (it may hide some)
+// A DeployRef is single-use: once terminal it is dead, never polled again or resubmitted (a stale Dokploy ref can resolve to a later build's row)
+// deploy may throw BusyError while the app already has a waiting or active job
 ```
 
 App names: `pc-<instance>-<repoId>-pr<n>-<app>` (instance = 6-char id minted at setup, repoId = GitHub numeric id). Dokploy suffixes `appName` randomly, so the tag lives in `name`. Each instance gets its own Dokploy project; `list` is a project read and `ensureApp` looks up by name before creating (crash between create and persist finds the app on retry).
 
 Dokploy v0.31.4:
 
-- ensureApp: `application.create` (with `serverId`), `saveBuildType` (explicit `railpackVersion`: `null` breaks the build), `saveEnvironment` (env + build args), `update` (memory limit; `healthCheckSwarm` only when the app config gives a probe command that works inside the image, on the app's `port`, with `StartPeriod` at least the Ready window; slim and distroless images have no `wget`/`curl`), `domain.create`. Dockerfile, static and railpack builds in M1; railpack in a pnpm workspace via env `RAILPACK_BUILD_CMD=pnpm --filter <pkg>... build` and `RAILPACK_START_CMD=pnpm --filter <pkg> start` (the config schema needs a `build` shape for these); railpack installs itself from the internet on every build. Nixpacks later.
+- ensureApp: `application.create` (with `serverId`), `saveBuildType` (explicit `railpackVersion`: `null` breaks the build), `saveEnvironment` (env + build args), `update` (memory limit; `healthCheckSwarm` only when the app config gives a probe command that works inside the image, on the app's `port`, with `StartPeriod` at least the Ready window; slim and distroless images have no `wget`/`curl`), `domain.create`. Env goes through dotenv 16 on Dokploy's side: values are quoted, a value ending in `\` or holding a NUL is refused, multi-line values (PEM keys) go in double quotes with `\n` escapes when they hold no `"` or `\`. Concurrent `ensureApp` calls for one name are serialized in-process; across processes the orchestrator's one job per app keeps creates apart. Dockerfile, static and railpack builds in M1; railpack in a pnpm workspace via env `RAILPACK_BUILD_CMD=pnpm --filter <pkg>... build` and `RAILPACK_START_CMD=pnpm --filter <pkg> start` (the config schema needs a `build` shape for these); railpack installs itself from the internet on every build. Nixpacks later.
 - deploy: fetch commit tarball, repack to zip, `application.dropDeployment`. Symlinks inside the repo dereferenced, ones pointing outside dropped and listed in the comment (Dokploy rejects symlink entries). Zips over 200 MB (Pullcast's cap; Dokploy's own default is 1 GiB) fail with a clear message. The request needs `Content-Length` (chunked gets 411) and must finish within Traefik's 60 s `readTimeout`, so Pullcast runs next to Dokploy or uses its internal URL. Extraction wipes the app's code dir first, so nothing is uploaded while that app has a waiting or active job.
-- status: read `deployment.queueList` first, then `deployment.all` (a row is created while the job is still active, so this order can't miss a job); the deployment is the first id not in the pre-submit snapshot. Queue position = waiting or active jobs with an earlier `timestamp` in the same `data.serverId` partition (`queueList` is newest first, mixes partitions and hides other orgs' and deleted apps' jobs, so the position is a lower bound). `cancelled` is terminal: Dokploy flips `running` rows to `cancelled` on boot and its in-memory queue starts empty, so an unrequested `cancelled` or a job in neither list is `lost` and the same SHA is resubmitted once. A ceiling of 2 x last build time x jobs ahead (min 30 min) remains only as an operator-visible stuck-build warning (a hung build can't be cancelled and holds the slot). A different SHA is never submitted over a possibly queued job (the upload overwrites its code).
-- cancel: queued jobs via `application.cleanQueues` (removes that app's waiting jobs, returns nothing): clean, re-read `queueList` and `deployment.all` to verify the job is gone, then upload. Running builds can't be cancelled (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host, `deployment.killProcess` needs a `pid` drop deployments never set). `cancelQueued = true`, `cancelRunning = false`.
+- status: read `deployment.queueList` first, then `deployment.all` (a row is created while the job is still active, so this order can't miss a job); the deployment is the first id not in the pre-submit snapshot. Queue position = waiting or active jobs with an earlier `timestamp` in the same `data.serverId` partition (`queueList` is newest first, mixes partitions and hides other orgs' and deleted apps' jobs, so the position is a lower bound). `cancelled` is terminal: Dokploy flips `running` rows to `cancelled` on boot and its in-memory queue starts empty, so an unrequested `cancelled` or a job in neither list is `lost` and the same SHA is resubmitted once. A failed row's `errorMessage` is null (Dokploy writes the reason to the log), so `error` is the last 20 log lines, stripped of terminal escapes and cut to 2,000 chars. A build running past `stuckBuildMs` (default 60 min) stays `building` with an `error` note for the operator (a hung build can't be cancelled and holds the slot). A different SHA is never submitted over a possibly queued job (the upload overwrites its code).
+- cancel: queued jobs via `application.cleanQueues` (removes that app's waiting jobs, returns nothing): clean, re-read `queueList` and `deployment.all`, and throw if the job started in between. Running builds can't be cancelled (`cancelDeployment` is cloud-only, `killBuild` kills every build on the host, `deployment.killProcess` needs a `pid` drop deployments never set). `cancelQueued = true`, `cancelRunning = false`.
 - streamLogs: WebSocket `/listen-deployment?logPath=` (plus `&serverId=` for remote-server apps) with `x-api-key`, fallback `deployment.readLogs`. Only once a deployment row exists and its `logPath` is non-empty; before that the log page shows queue position. The socket never closes at the end of a deploy (stop on terminal status); closed with no data means an auth or path failure. Dokploy keeps only the last 10 deployments' logs, so Pullcast keeps its own copy.
 - list: `project.one` on the instance's project.
-- teardown: wait for terminal status, `application.delete`, then `application.one` must 404. Never delete under a running build (the build finishes and recreates an orphan Swarm service). The `<appName>:latest` image and BuildKit cache stay; Dokploy only prunes server-wide (`settings.cleanUnusedImages`, `cleanDockerBuilder`, admin key), which is safe only on a dedicated preview `serverId`.
+- teardown: `application.cleanQueues` first (a closed PR never builds), wait only for an active job or a `running` row, `application.delete`, then confirm the app is gone from `project.one` and no running container matches its `appName` (Dokploy deletes the row first and ignores a failed `docker service rm`). Never delete under a running build (the build finishes and recreates an orphan Swarm service). The `<appName>:latest` image and BuildKit cache stay; Dokploy only prunes server-wide (`settings.cleanUnusedImages`, `cleanDockerBuilder`, admin key), which is safe only on a dedicated preview `serverId`.
 - Not git source (no SHA pin, logs clone URL with token). Not native previews (Dokploy's GitHub App, competing comment, no create API).
 - Queue: Dokploy has one in-memory FIFO per server, visible through `queueList` (newest first, org-filtered, hides jobs of deleted apps, lost on restart); the-keep has `buildsConcurrency: 1`, so previews share the queue with production. Pullcast submits one build per server at a time and keeps its own queue (where "newest wins" happens). Docs recommend a Dokploy remote server for previews.
 
@@ -117,11 +119,11 @@ export default definePreview({
 })
 ```
 
-- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.<hook>.<key>}}`; `apps.<name>.url` is the dependency's preview URL for the same PR; unknown keys fail validation.
+- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.afterDeploy.<key>}}`; `apps.<name>.url` is the preview URL of any app in the config for the same PR (hosts are deterministic, so two apps can name each other); hook keys work in fields only; unknown keys fail validation.
 - Plain env values go in as runtime env and Docker build args. Secret values are runtime-only unless the variable sets `buildArg: true`. Approving a fork SHA warns that it runs with the base config's secrets.
-- `dependsOn` graph; cycles fail validation; a failed dependency makes dependants `Skipped`.
+- `dependsOn` graph sets deploy order only; cycles fail validation; a failed dependency makes dependants `Skipped`.
 - `{ secret: "NAME" }` reads the server's per-repo secret store (set in the admin page); masked in logs, never in the comment.
-- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s becomes `{{hooks.<name>.*}}`; failure = `Ready, hook failed`.
+- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s from `afterDeploy` becomes `{{hooks.afterDeploy.*}}`, with line breaks escaped; failure = `Ready, hook failed`.
 - Function fields and Chromium plugins run in the optional `pullcast` GitHub Action, which posts results authenticated by the run's GitHub OIDC token. Only pure plugins (QR) run on the server.
 - Field values are untrusted: markdown-escaped, `@` mentions neutralised, links only for https on the preview's host, 200 chars per value, 20 fields per app.
 - `secret: true` values never enter the comment; the log page shows them after GitHub sign-in with repo read access.
@@ -158,7 +160,7 @@ M1: one provider app per PR per app, redeployed in place; the stable URL serves 
 - Cost caps per server: 20 live preview apps, 1 build in flight, `memory` per app (default 512 MB), drafts and bot PRs skipped by default, 14-day idle sweep with image prune (global on Dokploy, so only on a dedicated preview server).
 - Previews are same-site with the server: `__Host-` host-only cookies for session and OAuth state, non-GET and API requests rejected unless `Sec-Fetch-Site: same-origin` (Origin check when the header is absent); exempt: the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links opened from GitHub; CSRF tokens on mutations, no CORS. Docs recommend a separate registrable domain for previews; on the-keep sharing `findmalek.engineer` is an accepted personal-lab risk.
 - At rest: App key, webhook secret, provider keys, repo secrets encrypted with `PULLCAST_SECRET_KEY` (32 bytes, base64; AES-256-GCM). Without it, first boot generates a 0600 `secret.key` in the data dir; a wrong key, or a missing one once encrypted data exists, refuses to start.
-- App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, installation, installation_repositories.
+- App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, repository (publicized/privatized), installation, installation_repositories.
 
 ## Repo layout
 

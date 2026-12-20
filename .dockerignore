@@ -11,3 +11,7 @@
 **/*.sqlite
 .git
 .claude
+**/*.db-*
+**/*.pem
+**/secret.key
+.worktrees
