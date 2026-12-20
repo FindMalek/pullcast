@@ -212,6 +212,11 @@ ${
     const code = c.req.query("code") ?? ""
     if (!CODE.test(code)) return page("Bad request", "<p>GitHub sent no usable code.</p>", 400)
 
+    // Checked before the code is spent: GitHub hands the credentials out once, and without a public URL they can't be stored.
+    const publicUrl = options.envPublicUrl
+    if (!publicUrl)
+      return page("Set PULLCAST_PUBLIC_URL first", "<p>Set it and restart, then open this link again.</p>", 503)
+
     let res: Response
     try {
       res = await options.fetch(`${GITHUB_API}/app-manifests/${encodeURIComponent(code)}/conversions`, {
@@ -232,8 +237,6 @@ ${
         502,
       )
     }
-    const publicUrl = options.envPublicUrl
-    if (!publicUrl) return page("Set PULLCAST_PUBLIC_URL first", "<p>Set it and restart.</p>", 503)
     const conversion = res.ok ? asConversion(await res.json().catch(() => undefined)) : undefined
     if (!conversion) {
       log.warn("app manifest conversion failed", { status: res.status })
