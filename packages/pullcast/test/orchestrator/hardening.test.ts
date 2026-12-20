@@ -1224,6 +1224,35 @@ test("a push right after a deploy command is not approved by it when this server
   assert.ok(h.gh.comments.some((c) => c.body.includes(`head moved to \`${sha(2).slice(0, 7)}\` after your comment`)))
 })
 
+test("a deploy command on a pr this server never saw deploys it instead of asking again", async () => {
+  const h = setup()
+  h.gh.permissions.set("maintainer", "write")
+  // Opened before the repo was allowlisted, so no pull_request event ever reached the orchestrator.
+  h.gh.pulls.set(12, pullRequest(12, sha(1)))
+  for (let i = 0; i < 3; i++) {
+    h.clock.now += 1_000
+    command(h, "maintainer")
+    await h.run()
+  }
+  assert.deepEqual(shas(h.fake), ["1"])
+  assert.ok(!h.gh.comments.some((c) => c.body.includes("comment again")))
+})
+
+test("a deploy command on an unseen fork pr registers it as skipped, and the next command approves it", async () => {
+  const h = setup()
+  h.gh.permissions.set("maintainer", "write")
+  h.gh.pulls.set(12, pullRequest(12, sha(1), { fork: true }))
+  h.clock.now += 1_000
+  command(h, "maintainer")
+  await h.run()
+  assert.equal(h.fake.deploys.length, 0)
+  assert.match(row(h), /Skipped \(fork\)/)
+  h.clock.now += 1_000
+  command(h, "maintainer")
+  await h.run()
+  assert.deepEqual(shas(h.fake), ["1"])
+})
+
 test("a deploy command naming a sha approves only that head", async () => {
   const [reviewed, pushed] = ["a".repeat(40), "b".repeat(40)]
   const h = setup()

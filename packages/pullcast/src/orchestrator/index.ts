@@ -405,9 +405,15 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     const pr = await currentPullRequest(repo, number, signal)
     const known = store.pr(repo.id, number)
+    // Opened before its repo was allowlisted, so no event registered it: handled like a fresh open, which approves
+    // nothing, so a fork still needs a command after this one.
+    if (!known) {
+      if (pr.open) await onPullRequest(pr, signal)
+      return
+    }
     // The command approves the head the writer saw: one this server knew before the comment was written. A push
     // after the comment, or one not processed yet, is code nobody reviewed.
-    const moved = !known || known.head_sha !== pr.headSha || known.head_at >= createdAt
+    const moved = known.head_sha !== pr.headSha || known.head_at >= createdAt
     if (moved || (named !== undefined && !pr.headSha.startsWith(named))) {
       log.info("deploy command ignored: the head moved since the comment", { repo: repo.id, pr: number, login })
       const head = pr.headSha.slice(0, 7)
