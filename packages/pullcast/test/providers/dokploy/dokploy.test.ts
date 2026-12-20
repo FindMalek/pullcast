@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { after, test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { parseEnv } from "node:util"
 import { type DokployOptions, DokployProvider } from "../../../src/providers/dokploy/index.ts"
 import {
   ArchiveRejectedError,
@@ -84,8 +85,25 @@ async function dokployHarness(): Promise<ContractHarness> {
     spec,
     describe: async (ref) => {
       const domain = fake.domainOf(ref.id)
-      if (!domain) throw new NotFoundError(ref.name)
-      return { port: domain.port ?? 0, host: domain.host }
+      const app = fake.apps.get(ref.id)
+      if (!domain || !app) throw new NotFoundError(ref.name)
+      const s = app.settings as {
+        env?: string
+        memoryLimit?: string
+        buildType?: string
+        dockerfile?: string | null
+        publishDirectory?: string
+        healthCheckSwarm?: { Test: string[] } | null
+      }
+      return {
+        port: domain.port ?? 0,
+        host: domain.host,
+        env: { ...parseEnv(s.env ?? "") } as Record<string, string>,
+        memoryMb: Number(s.memoryLimit) / 1024 / 1024,
+        build: [s.buildType, s.dockerfile ?? s.publishDirectory].filter(Boolean).join(":"),
+        healthCheck: s.healthCheckSwarm?.Test[1] ?? null,
+        protect: null,
+      }
     },
     names: async () => fake.appsOf(fake.environmentId).map((a) => a.name),
   }

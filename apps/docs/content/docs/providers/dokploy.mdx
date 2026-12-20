@@ -7,12 +7,13 @@ description: The first provider, targeting Dokploy v0.31.4.
 
 ## Connection
 
-On the Pullcast admin page, add a connection with:
+On the Pullcast admin page, set:
 
 - the Dokploy URL and an API key
 - an optional `serverId`, to build and run previews on a remote server
 - the wildcard domain for preview hosts, for example `preview.example.com`
-- which installations or repos may use it
+
+Which repos may deploy is the server's allowlist, under **Allowed repos** on the same page.
 
 Each Pullcast instance gets its own Dokploy project. Everything it creates lives there.
 
