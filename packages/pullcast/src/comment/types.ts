@@ -33,7 +33,7 @@ export interface CommentApp {
   logsUrl?: string
   updatedAt?: string
   fields?: CommentField[]
-  /** An unhealthy app the provider stopped, so it serves nothing until a build passes. */
+  /** An app the provider stopped after an unhealthy build, so it serves nothing until a build passes. */
   stopped?: boolean
 }
 

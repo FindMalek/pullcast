@@ -29,7 +29,7 @@ function statusLabel(app: CommentApp): string {
     case "hook-failed":
       return "Ready, hook failed"
     case "failed":
-      return "Failed"
+      return app.stopped ? "Failed, preview stopped" : "Failed"
     case "unhealthy":
       return app.stopped ? "Failed (unhealthy), preview stopped" : "Failed (unhealthy)"
     case "canceled":
@@ -150,6 +150,13 @@ function render(state: CommentState, budget: Budget): string {
   if (stopped.length > 0) {
     parts.push(
       `> ${stopped.join(", ")} failed the health check and ${stopped.length === 1 ? "was" : "were"} stopped, because a restart would boot the failing build. The next successful deploy brings the preview back.`,
+      "",
+    )
+  }
+  const failed = apps.filter((a) => a.status === "failed" && a.stopped).map((a) => escapeText(a.name))
+  if (failed.length > 0) {
+    parts.push(
+      `> ${failed.join(", ")} failed to build and ${failed.length === 1 ? "stays" : "stay"} stopped from an earlier failing build. The next successful deploy brings the preview back.`,
       "",
     )
   }
