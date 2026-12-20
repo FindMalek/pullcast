@@ -37,4 +37,4 @@ A provider is a folder in `packages/pullcast/src/providers/<name>/` that impleme
 
 ## Adding a plugin
 
-A plugin is `definePlugin({ name, afterDeploy })` in `packages/pullcast/src/plugins/`, exported from `pullcast/plugins`. Heavy dependencies go in `peerDependenciesMeta` as optional. Add a docs page under `apps/docs/content/docs/plugins/`.
+Plugins ship with the GitHub Action in M3, and `definePlugin` doesn't exist yet: today `packages/pullcast/src/plugins/` only holds the `qr()` and `screenshot()` factories the config accepts, exported from `pullcast/plugins`. The plan is `definePlugin({ name, afterDeploy })` there, with heavy dependencies in `peerDependenciesMeta` as optional. Add a docs page under `apps/docs/content/docs/plugins/`.

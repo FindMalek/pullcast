@@ -145,6 +145,9 @@ export const MIGRATIONS: readonly string[] = [
   `,
   "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
   `
+  ALTER TABLE preview_apps ADD COLUMN fields TEXT;
+  `,
+  `
   CREATE INDEX deliveries_received ON deliveries (received_at);
   CREATE INDEX deliveries_job ON deliveries (job_id);
   CREATE INDEX jobs_finished ON jobs (status, updated_at);

@@ -85,6 +85,7 @@ export type ActionErrorCode =
   | "token_expired"
   | "replayed_token"
   | "keys_unavailable"
+  | "unavailable"
   | "claims_mismatch"
   | "repo_not_installed"
   | "preview_not_found"
@@ -102,6 +103,7 @@ export const ACTION_ERROR_STATUS: Record<ActionErrorCode, number> = {
   token_expired: 401,
   replayed_token: 401,
   keys_unavailable: 503,
+  unavailable: 503,
   claims_mismatch: 403,
   repo_not_installed: 403,
   preview_not_found: 404,
