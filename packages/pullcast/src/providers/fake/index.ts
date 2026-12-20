@@ -25,6 +25,7 @@ interface FakeDeploy {
   appId: string
   /** The sha the caller submitted. */
   sha: string
+  submittedAt: number
   /** The code actually built, read from the app when the build starts. */
   built?: SourceRef
   state: DeployState
@@ -64,6 +65,9 @@ export interface FakeProviderOptions {
   /** Decides each build when it starts; the default fails builds of `FAKE_FAILING_ARCHIVE`. */
   outcome?: (sha: string, app: AppRef, archive: Uint8Array) => "ready" | "failed"
   maxArchiveBytes?: number
+  /** False returns deploys without an id, like Dokploy: status finds the newest deploy of the app since the submit. */
+  idOnSubmit?: boolean
+  now?: () => number
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
@@ -89,12 +93,16 @@ export class FakeProvider implements ProviderAdapter {
   readonly calls: string[] = []
   private readonly outcome: NonNullable<FakeProviderOptions["outcome"]>
   private readonly maxArchiveBytes: number
+  private readonly idOnSubmit: boolean
+  private readonly now: () => number
 
   constructor(options: FakeProviderOptions = {}) {
     this.store = options.store ?? new FakeStore()
     this.outcome =
       options.outcome ?? ((_sha, _app, archive) => (sameBytes(archive, FAKE_FAILING_ARCHIVE) ? "failed" : "ready"))
     this.maxArchiveBytes = options.maxArchiveBytes ?? 200 * 1024 * 1024
+    this.idOnSubmit = options.idOnSubmit ?? true
+    this.now = options.now ?? Date.now
   }
 
   get apps(): Map<string, FakeApp> {
@@ -139,20 +147,28 @@ export class FakeProvider implements ProviderAdapter {
       throw new ArchiveTooLargeError(source.archive.length, this.maxArchiveBytes)
     app.code = source
     const id = this.store.id("deploy")
-    this.deploys.push({ id, appId: ref.id, sha: source.sha, state: "queued", logs: [`queued ${source.sha}`] })
+    const submittedAt = this.now()
+    this.deploys.push({
+      id,
+      appId: ref.id,
+      sha: source.sha,
+      submittedAt,
+      state: "queued",
+      logs: [`queued ${source.sha}`],
+    })
     this.store.notify()
-    return { app: ref, sha: source.sha, id, submittedAt: Date.now() }
+    return { app: ref, sha: source.sha, ...(this.idOnSubmit ? { id } : {}), submittedAt }
   }
 
   async status(ref: DeployRef): Promise<DeployStatus> {
-    const deploy = this.deploys.find((d) => d.id === ref.id)
+    const deploy = this.find(ref)
     if (!deploy) return { state: "pending" }
     return { state: deploy.state, id: deploy.id, ...(deploy.built ? { sha: deploy.built.sha } : {}) }
   }
 
   /** Follows the build's log until it is terminal or `signal` aborts. */
   async *streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string> {
-    const deploy = this.deploys.find((d) => d.id === ref.id)
+    const deploy = this.find(ref)
     if (!deploy) return
     const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
     let next = 0
@@ -178,6 +194,20 @@ export class FakeProvider implements ProviderAdapter {
     }
     signal?.throwIfAborted()
     this.apps.delete(ref.id)
+  }
+
+  /** A queued job vanishes from the queue without a build, as when Dokploy restarts: it never builds and reads `lost`. */
+  lose(deployId: string): void {
+    const deploy = this.deploys.find((d) => d.id === deployId)
+    if (deploy?.state !== "queued") throw new Error(`fake: ${deployId} is not queued`)
+    deploy.state = "lost"
+    deploy.logs.push("lost")
+    this.store.notify()
+  }
+
+  private find(ref: DeployRef): FakeDeploy | undefined {
+    if (ref.id) return this.deploys.find((d) => d.id === ref.id)
+    return this.deploys.findLast((d) => d.appId === ref.app.id && d.submittedAt >= ref.submittedAt)
   }
 
   /** Moves the build queue one step, one build at a time. Returns false when nothing is left to do. */
