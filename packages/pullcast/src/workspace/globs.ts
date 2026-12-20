@@ -3,7 +3,10 @@ export interface Pattern {
   segments: string[]
 }
 
-export const GLOB_LIMITS = { patterns: 100, negations: 20, segments: 32, segmentLength: 255, wildcardSegmentLength: 64 }
+export const GLOB_LIMITS = { patterns: 100, segments: 32, segmentLength: 255, wildcardSegmentLength: 64 }
+
+export const OUTSIDE_REPO = "points outside the repo"
+const UNSUPPORTED = /[{}[\]()]/
 
 /** Shared work budget for every match in one discovery; `matches` throws GlobBudgetError when it runs out. */
 export interface GlobBudget {
@@ -164,15 +167,21 @@ export function parsePattern(raw: string): Pattern | string {
   const negated = text.startsWith("!")
   if (negated) text = text.slice(1)
   text = text.replace(/\\/g, "/")
-  if (text.startsWith("/") || /^[a-zA-Z]:/.test(text)) return "points outside the repo"
-  if (/[{}[\]()]/.test(text)) return "uses glob syntax this reader does not support ({}, [], extglobs)"
+  if (text.startsWith("/") || /^[a-zA-Z]:/.test(text)) return OUTSIDE_REPO
+  if (UNSUPPORTED.test(text))
+    return "uses ( ) { } [ ], which this reader does not read, not even as literal characters; use * instead"
   const segments: string[] = []
   for (const segment of text.split("/")) {
     if (segment === "" || segment === ".") continue
+    if (segment === "..") {
+      if (segments.length === 0) return OUTSIDE_REPO
+      if (isGlob(segments.at(-1)!)) return "uses .. after a wildcard"
+      segments.pop()
+      continue
+    }
     if (segment === "**" && segments.at(-1) === "**") continue
     segments.push(segment)
   }
-  if (segments.includes("..")) return "points outside the repo"
   if (
     segments.length > GLOB_LIMITS.segments ||
     segments.some((s) => s.length > GLOB_LIMITS.segmentLength) ||
@@ -181,6 +190,33 @@ export function parsePattern(raw: string): Pattern | string {
     return "is too long"
   }
   return { negated, segments }
+}
+
+/**
+ * The literal directories a pattern starts with, before any wildcard or syntax this reader refuses; empty when
+ * it can't tell, so the pattern may reach anywhere.
+ */
+export function literalPrefix(raw: string): string[] {
+  const prefix: string[] = []
+  for (const segment of raw.trim().replace(/^!/, "").replace(/\\/g, "/").split("/")) {
+    if (segment === "" || segment === ".") continue
+    if (segment === "..") return []
+    if (isGlob(segment) || UNSUPPORTED.test(segment)) break
+    // A shorter prefix reaches more patterns, so stopping early only drops more; it also bounds the match work.
+    if (segment.length > GLOB_LIMITS.segmentLength || prefix.length >= GLOB_LIMITS.segments) break
+    prefix.push(segment)
+  }
+  return prefix
+}
+
+/** Whether `pattern` can match a path inside `prefix` (or `prefix` itself). */
+export function reachesInto(pattern: string[], prefix: string[], budget: GlobBudget = { steps: Infinity }): boolean {
+  for (let i = 0; i < prefix.length; i++) {
+    if (i >= pattern.length) return false
+    if (pattern[i] === "**") return true
+    if (!matchSegment(pattern[i]!, prefix[i]!, budget)) return false
+  }
+  return true
 }
 
 export function isGlob(segment: string): boolean {

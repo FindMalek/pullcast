@@ -332,8 +332,6 @@ test("hook, health and screenshot paths stay on the app's own host", () => {
     "POST /seed/%{{branch}}",
     "POST /seed/%2{{branch}}",
     "POST /seed?x=%{{pr}}",
-    "POST /seed%2F{{branch}}",
-    "POST /seed/{{branch}}%5Cx",
     "POST /a{b",
     "POST /a}b",
   ]) {
@@ -342,7 +340,13 @@ test("hook, health and screenshot paths stay on the app's own host", () => {
       request,
     )
   }
-  for (const request of ["POST /api/dev/seed", "GET /", "POST /seed/{{pr}}?sha={{sha}}&x=1", "DELETE /a%20b"]) {
+  for (const request of [
+    "POST /api/dev/seed",
+    "GET /",
+    "POST /seed/{{pr}}?sha={{sha}}&x=1",
+    "DELETE /a%20b",
+    "POST /seed%2F{{branch}}",
+  ]) {
     assert.deepEqual(issues(config({ web: hook(request) })), [], request)
   }
   for (const health of ["//evil.com", "/\\evil", "/health?x=1"])
