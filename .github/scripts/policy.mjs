@@ -27,6 +27,20 @@ export const AI_TEXT_PATTERNS = [
   { name: "tool link footer", re: /\b(?:claude\.(?:ai|com)\/code|cursor\.com|copilot\.github\.com)\b/i },
 ]
 
+/** Markers review bots put around the summaries they write. Checked on the PR body only, so naming a bot is fine. */
+export const BOT_SUMMARY_PATTERNS = [
+  {
+    name: "tool-generated summary (auto-generated comment marker)",
+    re: /<!--[^>]*\bauto-generated comment\b[^>]*-->/i,
+  },
+  {
+    name: "tool-generated summary (summary by heading)",
+    re: /^#{1,6}\s*summary by (?:coderabbit|sourcery|copilot)\b/im,
+  },
+  { name: "tool-generated summary (copilot marker)", re: /<!--\s*copilot:(?:summary|walkthrough|poem)\s*-->/i },
+  { name: "tool-generated summary (ellipsis marker)", re: /<!--\s*ELLIPSIS_HIDDEN\s*-->/ },
+]
+
 /** Author and committer names or emails that belong to an AI tool (no first names like devin or cody here). */
 export const AI_IDENTITY = /\b(?:claude|anthropic|copilot|cursor|chatgpt|openai|codex|opencode|windsurf)\b/i
 
