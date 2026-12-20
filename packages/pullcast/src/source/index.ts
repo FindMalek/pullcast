@@ -13,7 +13,11 @@ export { SourceError } from "./errors.ts"
 export interface SourceLimits {
   /** Compressed tarball bytes; spec: Dokploy buffers the whole upload, so 200 MB. */
   maxDownloadBytes: number
-  /** Every file is held in memory, symlink copies included, so this bounds the fetcher's footprint. */
+  /**
+   * Every file is held in memory, so this bounds the file bodies (symlink copies share them). The real per-fetch peak
+   * is higher: these bodies, plus the zip's parts and their final concatenated copy (2 x `maxZipBytes`), plus per-file
+   * overhead. At the defaults the worst measured case, 38k random 5000-byte files, peaks near 1 GB RSS.
+   */
   maxUnpackedBytes: number
   /** Files and symlinks; directories are not counted. */
   maxEntries: number

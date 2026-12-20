@@ -55,7 +55,9 @@ class Reader {
   /** `n` bytes copied into one new buffer, or fewer only when the stream ended. */
   async read(n: number): Promise<Buffer> {
     this.claim(n)
-    const out = Buffer.allocUnsafe(n)
+    // allocUnsafe slices small sizes out of a shared 64 KiB pool, and a kept file body would pin its whole slab.
+    // Reads of 512 B or less (headers, tiny bodies) stay pooled; anything larger gets memory of its own.
+    const out = n >= 513 ? Buffer.allocUnsafeSlow(n) : Buffer.allocUnsafe(n)
     let filled = 0
     while (filled < n && (await this.fill())) {
       const take = Math.min(n - filled, this.chunk.length - this.offset)

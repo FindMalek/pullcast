@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { mock, test } from "node:test"
 import zlib, { gzipSync } from "node:zlib"
-import { githubSource, SourceError, tarballToZip } from "../../src/source/index.ts"
+import { githubSource, repoPath, SourceError, tarballToZip } from "../../src/source/index.ts"
+import { readTar } from "../../src/source/tar.ts"
 import { fakeGitHub } from "../github/fake.ts"
 import { chunks, paxRecord, tar, tgz, unzip } from "./fixtures.ts"
 
@@ -197,6 +198,24 @@ test("symlink fan-out stops at the visit budget", { timeout: 10_000 }, async () 
   )
 })
 
+test("many links into one over-long chain are each answered without walking it again", {
+  timeout: 10_000,
+}, async () => {
+  const climb = "m/".repeat(2000)
+  const chain = Array.from({ length: 45 }, (_, i) => [
+    { path: "PaxHeader", type: "x", data: paxRecord("linkpath", `${climb}${i === 44 ? "ok" : `c${i + 1}`}`) },
+    { path: `${T}/c${i}`, type: "2", linkname: "x" },
+  ]).flat()
+  const fan = Array.from({ length: 40_000 }, (_, i) => ({ path: `${T}/f${i}`, type: "2", linkname: "c0" }))
+  const { files, skipped } = await zipOf(
+    tgz([{ path: `${T}/ok`, data: "ok" }, { path: `${T}/m`, type: "2", linkname: "." }, ...fan, ...chain]),
+    { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } },
+  )
+  assert.equal(files.size, 40)
+  assert.ok(files.has("c6") && !files.has("c5"))
+  assert.equal(skipped.length, 50)
+})
+
 test("a link chain of 40 hops resolves and one of 41 does not, whichever order links are met", async () => {
   const chain = (n: number) => [
     { path: `${T}/target.txt`, data: "t" },
@@ -305,6 +324,49 @@ test("traversal and platform-specific paths never reach the zip", async () => {
   )
   assert.deepEqual([...files.keys()], ["ok.txt"])
   assert.equal(skipped.length, 5)
+})
+
+test("a kept file body owns its memory instead of pinning a shared pool slab", async () => {
+  const bodies = []
+  for await (const entry of readTar(chunks(tar([{ path: `${T}/a`, data: "x".repeat(600) }])), {
+    maxBytes: 1 << 20,
+    maxEntries: 10,
+  })) {
+    if (entry.type === "file") bodies.push(entry.data)
+  }
+  assert.deepEqual(
+    bodies.map((b) => b.buffer.byteLength),
+    [600],
+  )
+})
+
+test("only the trailing run of slashes is stripped from a path", () => {
+  assert.equal(repoPath(`${T}/a/b`), "a/b")
+  assert.equal(repoPath(`${T}/a/b///`), "a/b")
+  assert.equal(repoPath(`${T}/a//b/`), null)
+})
+
+test("a pre-aborted signal stops the build before the tarball is read", async () => {
+  let pulled = 0
+  async function* source() {
+    pulled++
+    yield tgz([{ path: `${T}/a`, data: "a" }])
+  }
+  const signal = AbortSignal.abort()
+  await assert.rejects(tarballToZip(source(), { signal }), { name: "AbortError" })
+  assert.equal(pulled, 0)
+})
+
+test("the signal is checked while symlinks resolve and for every zip entry", async () => {
+  const files = Array.from({ length: 5000 }, (_, i) => ({ path: `${T}/f${i}`, data: "x" }))
+  const signal = new AbortController().signal
+  const checks = new Map<string, number>()
+  signal.throwIfAborted = () => {
+    const caller = new Error().stack?.split("\n")[2]?.trim().split(" ")[1] ?? "?"
+    checks.set(caller, (checks.get(caller) ?? 0) + 1)
+  }
+  await tarballToZip(chunks(tgz(files)), { signal })
+  assert.deepEqual(Object.fromEntries(checks), { materialize: 1, walk: 1, writeZip: 5000 })
 })
 
 test("hard links, fifos and devices are left out", async () => {
