@@ -3,7 +3,7 @@ title: GitHub App
 description: The App Pullcast creates for itself from a manifest, and what it can access.
 ---
 
-You don't create the App by hand. The setup page (M1) posts a [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), GitHub shows a confirmation page, and one click creates the App with the right webhook URL, secret and permissions. GitHub then hands the App's id, private key and webhook secret back to your server, which stores them encrypted.
+You don't create the App by hand. The setup page posts a [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), GitHub shows a confirmation page, and one click creates the App with the right webhook URL, secret and permissions. GitHub then hands the App's id, private key and webhook secret back to your server, which stores them encrypted.
 
 ## Permissions
 
@@ -26,7 +26,7 @@ The manifest points the webhook at `<server>/webhooks/github`, the setup redirec
 
 ## Installing
 
-Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. From M1, the provider connection's allowlist decides which installations and repos may deploy at all.
+Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The allowlist on `/admin` decides which repos may deploy at all: events from any other repo are dropped, and the list starts empty. If a pull request was opened before its repo was listed, redeliver the event from the App's advanced settings on GitHub, push a commit, or comment `/pullcast deploy`.
 
 ## Owner sign-in
 

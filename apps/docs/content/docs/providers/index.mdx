@@ -15,15 +15,17 @@ Kubernetes, Vercel, Railway and Fly adapters are out of scope.
 ## The contract
 
 ```ts
+export interface ProviderCapabilities {
+  pinCommit: boolean
+  cancelQueued: boolean // a build still waiting in the provider's queue can be dropped
+  cancelRunning: boolean // a build that already started can be stopped
+  logStream: "stream" | "poll"
+  compose: boolean
+}
+
 export interface ProviderAdapter {
-  name: string
-  capabilities: {
-    pinCommit: boolean
-    cancelQueued: boolean // a build still waiting in the provider's queue can be dropped
-    cancelRunning: boolean // a build that already started can be stopped
-    logStream: "stream" | "poll"
-    compose: boolean
-  }
+  readonly name: string
+  readonly capabilities: ProviderCapabilities
   ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef> // create or update by name
   deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef> // may throw BusyError
   status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus> // pending | queued | building | ready | failed | canceled | lost
@@ -32,11 +34,13 @@ export interface ProviderAdapter {
   list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]> // every app this instance owns
   teardown(ref: AppRef, signal?: AbortSignal): Promise<void> // waits out a running build, deletes, verifies gone
   snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]> // for health-gated Ready
+  afterUnhealthy?(ref: AppRef, signal?: AbortSignal): Promise<"older" | "stopped"> // once a build is found unhealthy
 }
 ```
 
 - `ensureApp` looks up by name before creating, so a crash between create and saving the id finds the app on retry.
 - `list` returns every app this server instance owns. It will drive reconcile and the idle sweep (M2).
+- `afterUnhealthy` says what serves after a build fails its health check: `older` when the last healthy build keeps serving even across a restart, `stopped` when the adapter took the preview down because a restart would boot the broken build. Dokploy stops it.
 - `teardown` never deletes under a running build: it waits for it, then checks the app is really gone. A gone app is not an error.
 
 ## App names

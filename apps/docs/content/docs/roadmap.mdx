@@ -7,7 +7,7 @@ Work is tracked as [issues](https://github.com/FindMalek/pullcast/issues) on the
 
 ## On main today
 
-Nothing is released or deployed for users yet. Some pieces are merged on `main`, but they are not wired together into a working preview flow: the repo scaffold and CI, the Dokploy spike notes, the provider interface with a fake provider, the Dokploy adapter (tested against a fake Dokploy server), the static config evaluator, workspace app discovery with `pullcast init` and `doctor` from a local build, the sticky comment renderer, the GitHub Action contract, the safe outbound HTTP client, the server core (webhooks, job store, encrypted secrets), setup with owner sign-in and a provider connection test, the check run and deployment client, the server container image, and these docs. The [issues](https://github.com/FindMalek/pullcast/issues) show what is in flight.
+Nothing is released or deployed for users yet. Some pieces are merged on `main`, but they are not wired together into a working preview flow: the repo scaffold and CI, the Dokploy spike notes, the provider interface with a fake provider, the Dokploy adapter (tested against a fake Dokploy server), the static config evaluator, workspace app discovery with `pullcast init` and `doctor` from a local build, the sticky comment renderer, the GitHub Action contract, the safe outbound HTTP client, the server core (webhooks, job store, encrypted secrets), setup with owner sign-in and a provider connection test, admin settings (preview domain, `serverId`, the repo allowlist) and per-repo secrets for a single Dokploy connection (naming connections comes later), the check run and deployment client, the server container image, and these docs. The [issues](https://github.com/FindMalek/pullcast/issues) show what is in flight.
 
 ## M0: foundations
 
@@ -19,7 +19,7 @@ The Dokploy adapter with health-gated `Ready`, the comment renderer, the orchest
 
 ## M2: usable
 
-Reconcile, idle sweep, caps and image prune; the live log page; HTTP hooks and fields; `pullcast init` (from a local build) and `doctor`; dogfooding on public repos.
+Reconcile, idle sweep, caps and image prune; the live log page; HTTP hooks and fields; dogfooding on public repos.
 
 ## M3: launch
 

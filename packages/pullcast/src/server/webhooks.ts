@@ -30,3 +30,62 @@ export function classifyEvent(event: string, payload: Payload): EventDecision {
   if (event === "installation" || event.startsWith("installation_")) return "enqueue"
   return "ignore"
 }
+
+export interface EventRepo {
+  owner: string
+  name: string
+}
+
+const splitFullName = (value: unknown): EventRepo | undefined => {
+  if (typeof value !== "string") return undefined
+  const [owner, name, ...rest] = value.split("/")
+  return owner && name && rest.length === 0 ? { owner, name } : undefined
+}
+
+/** Events that only take access away. They pass ungated, so cleanup runs for every repo; nothing else does. */
+export function isRemoval(event: string, payload: Payload): boolean {
+  return (
+    (event === "installation" && payload.action === "deleted") ||
+    (event === "installation_repositories" && payload.action === "removed")
+  )
+}
+
+/**
+ * Where a non-removal installation event lists its repos (created, unsuspend, new_permissions_accepted, added), so
+ * refused ones can be pruned before the job sees them. An event without the list names no repo and is dropped.
+ */
+function grantedList(event: string): "repositories" | "repositories_added" | undefined {
+  if (event === "installation") return "repositories"
+  if (event === "installation_repositories") return "repositories_added"
+  return undefined
+}
+
+/**
+ * The repos a non-removal event would make Pullcast act on: a PR's or comment's repo, or the repos an installation
+ * adds. Any other event names none, so the gate drops it: a new event type has to be taught its repos first.
+ */
+export function eventRepos(event: string, payload: Payload): EventRepo[] {
+  if (event === "pull_request" || event === "issue_comment") {
+    const repo = asObject(payload.repository)
+    const owner = asObject(repo?.owner)?.login
+    return typeof owner === "string" && typeof repo?.name === "string" ? [{ owner, name: repo.name }] : []
+  }
+  const key = grantedList(event)
+  const list = key ? payload[key] : undefined
+  if (!Array.isArray(list)) return []
+  return list.flatMap((r) => splitFullName(asObject(r)?.full_name) ?? [])
+}
+
+/** The payload with every repo outside the allowlist taken out of the list the event grants. */
+export function pruneRefused(event: string, payload: Payload, allowed: (repo: EventRepo) => boolean): Payload {
+  const key = grantedList(event)
+  const list = key ? payload[key] : undefined
+  if (!key || !Array.isArray(list)) return payload
+  return {
+    ...payload,
+    [key]: list.filter((r) => {
+      const repo = splitFullName(asObject(r)?.full_name)
+      return repo !== undefined && allowed(repo)
+    }),
+  }
+}

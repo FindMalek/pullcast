@@ -48,7 +48,7 @@ The server reads configs once the orchestrator lands in M1:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | `string` | required | Name of a provider connection on your server that allows this repo. |
+| `provider` | `string` | required | Name of a provider connection on your server. Whether this repo may deploy at all is the server's [allowlist](/docs/security#connection-allowlist). |
 | `apps` | `Record<string, App>` | required | The apps to preview. See [Apps](/docs/apps). |
 | `skip.drafts` | `boolean` | `true` | Skip draft PRs until they are marked ready. |
 | `skip.bots` | `boolean` | `true` | Skip PRs opened by bots (Dependabot, Renovate). |
@@ -91,4 +91,4 @@ Errors list the first 10 problems, each with its path.
 
 ## No implicit discovery
 
-The server never guesses which folders are apps. `pullcast init` (M2) finds them in your workspace and writes them out explicitly, so what deploys is exactly what the file says.
+The server never guesses which folders are apps. `pullcast init` (from a local build today, `npx` from M3) finds them in your workspace and writes them out explicitly, so what deploys is exactly what the file says.
