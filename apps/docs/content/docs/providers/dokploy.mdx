@@ -36,6 +36,7 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 - **Symlinks.** Dokploy rejects symlink entries in the zip. Links inside the repo are dereferenced; links pointing outside are dropped and listed in the comment.
 - **Size.** Zips over 200 MB fail with a clear message, because Dokploy buffers the whole upload.
 - **Builds.** Dockerfile, static and railpack builds, using the railpack version bundled with Dokploy. Nixpacks builds come later.
+- **Long logs.** When the log WebSocket isn't available, logs are polled with `deployment.readLogs`, which serves only the last 10,000 lines. Past that the stream ends with a note; the full log stays in Dokploy.
 - **Duplicate hosts.** Dokploy doesn't check for them and Traefik would split traffic, so Pullcast refuses a host already in use.
 
 ## Why not Dokploy's own previews

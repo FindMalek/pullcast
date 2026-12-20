@@ -138,18 +138,6 @@ class LineBuffer {
   }
 }
 
-/** What a log stream has sent: the count, and enough of the tail to place a full `readLogs` window. */
-class SentLines {
-  count = 0
-  recent: string[] = []
-
-  add(line: string): void {
-    this.count += 1
-    this.recent.push(line)
-    if (this.recent.length > 2 * LOG_WINDOW) this.recent.splice(0, this.recent.length - LOG_WINDOW)
-  }
-}
-
 /**
  * Dokploy v0.31 over its REST API. Builds go in as zip uploads to the app's drop source, so the exact
  * commit is built. `ready` from `status` only means Dokploy issued the Swarm update: Dokploy reports
@@ -337,14 +325,14 @@ export class DokployProvider implements ProviderAdapter {
     }
     // Rows Dokploy fails before the build starts have no log file.
     if (!row.logPath) return
-    const sent = new SentLines()
+    let yielded = 0
     const socket = this.follow(ref, row.logPath, signal)
     for await (const line of socket.lines) {
-      sent.add(line)
+      yielded += 1
       yield line
     }
     if (signal.aborted || socket.complete()) return
-    for await (const line of this.pollLogs(ref, row.deploymentId, sent, signal)) yield line
+    for await (const line of this.pollLogs(ref, row.deploymentId, yielded, signal)) yield line
   }
 
   async list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]> {
@@ -608,13 +596,18 @@ export class DokployProvider implements ProviderAdapter {
     return { lines: lines(), complete: () => ended }
   }
 
-  /** `deployment.readLogs` returns the last `LOG_WINDOW` lines of the file; see `unsentLines` for what is skipped. */
+  /**
+   * `deployment.readLogs` returns the file up to its last `LOG_WINDOW` lines, so lines already sent are skipped by
+   * count. Past that the window no longer starts at the file's first line and can't be placed, so the stream says so
+   * and stops instead of skipping or repeating lines.
+   */
   private async *pollLogs(
     ref: DeployRef,
     deploymentId: string,
-    sent: SentLines,
+    skip: number,
     signal: AbortSignal,
   ): AsyncIterable<string> {
+    let sent = skip
     for (;;) {
       if (signal.aborted) return
       const terminal = TERMINAL_STATES.has((await this.inspect(ref, signal)).status.state)
@@ -624,10 +617,13 @@ export class DokployProvider implements ProviderAdapter {
       // Until the build ends the last segment may be a line still being written.
       if (!terminal) lines.pop()
       else while (lines.at(-1) === "") lines.pop()
-      for (const line of unsentLines(lines, full, sent.count, sent.recent)) {
+      for (; sent < lines.length; sent += 1) {
         if (signal.aborted) return
-        sent.add(line)
-        yield line
+        yield lines[sent]!
+      }
+      if (full) {
+        yield LOG_CUT_NOTICE
+        return
       }
       if (terminal || !(await this.wait(this.pollMs, signal))) return
     }
@@ -727,25 +723,18 @@ const LOG_WINDOW = 10_000
 
 const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
 
+const LOG_CUT_NOTICE = `pullcast: the log is past the ${LOG_WINDOW.toLocaleString("en-US")} lines Dokploy serves while polling; the rest is in Dokploy`
+// biome-ignore lint/suspicious/noControlCharactersInRegex: C1 controls, which some terminals act on
+const C1 = /[\x80-\x9f]/g
+
 /** Dokploy's own `errorMessage` may carry a raw command output, so it gets the same cleaning as the log tail. */
 function ownReason(message: string | null | undefined): string {
-  const text = stripTerminal(message ?? "").trim()
-  return text.length > FAILURE_MAX_CHARS ? `${text.slice(0, FAILURE_MAX_CHARS)}…` : text
-}
-
-/**
- * The lines of a log window not sent yet. A window shorter than `LOG_WINDOW` starts at the file's first line, so `sent`
- * indexes it. A full one may start anywhere: it is placed by its longest head that matches the tail of what was sent.
- */
-function unsentLines(window: string[], full: boolean, sent: number, recent: string[]): string[] {
-  if (!full) return window.slice(sent)
-  for (let k = Math.min(window.length, recent.length); k > 0; k -= 1) {
-    const from = recent.length - k
-    let match = true
-    for (let i = 0; i < k && match; i += 1) match = window[i] === recent[from + i]
-    if (match) return window.slice(k)
-  }
-  return window
+  const points = Array.from(
+    stripTerminal(message ?? "")
+      .replace(C1, "")
+      .trim(),
+  )
+  return points.length > FAILURE_MAX_CHARS ? `${points.slice(0, FAILURE_MAX_CHARS).join("")}…` : points.join("")
 }
 
 interface DockerContainer {
