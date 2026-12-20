@@ -5,6 +5,8 @@ import { createApp } from "../../src/server/app.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createJobStore } from "../../src/server/jobs.ts"
 import { createLogger } from "../../src/server/log.ts"
+import { isRepoAllowed, type RepoRef } from "../../src/server/settings.ts"
+import { eventRepos } from "../../src/server/webhooks.ts"
 
 const SECRET = "webhook-secret"
 
@@ -26,7 +28,7 @@ function setup(
     log: createLogger((line) => lines.push(line)),
     webhookSecret: () => secret,
     maxBodyBytes: options.maxBodyBytes,
-    ...(options.isRepoAllowed ? { isRepoAllowed: options.isRepoAllowed } : {}),
+    ...(options.isRepoAllowed ? { isRepoAllowed: (r: RepoRef) => options.isRepoAllowed!(r.owner, r.name) } : {}),
   })
   const jobCount = () => (db.prepare("SELECT count(*) AS n FROM jobs").get() as { n: number }).n
   return { app, db, jobs, lines, jobCount }
@@ -338,4 +340,122 @@ test("an unsuspend or new permissions event that names an allowed repo goes thro
   const nested = { action: "added", repositories_added: [{ full_name: "acme/shop/evil" }] }
   assert.equal((await deliver(app, "installation_repositories", nested, { "x-github-delivery": "u-9" })).status, 204)
   assert.equal(jobCount(), 2)
+})
+
+test("a PR closing on a repo outside the allowlist still goes through, so its previews are torn down", async () => {
+  const { app, jobCount } = setup({ isRepoAllowed: () => false })
+  const pr = (action: string, delivery: string) =>
+    deliver(
+      app,
+      "pull_request",
+      { ...opened, action, repository: { id: 1, name: "shop", owner: { login: "acme" } } },
+      { "x-github-delivery": delivery },
+    )
+  assert.equal((await pr("opened", "p-1")).status, 204)
+  assert.equal((await pr("closed", "p-2")).status, 202)
+  assert.equal(jobCount(), 1)
+})
+
+test("only refused events that allowlisting would fix are counted, with their delivery id", async () => {
+  const refused: [string, string[], string][] = []
+  const db = openDatabase(":memory:")
+  const app = createApp({
+    db,
+    jobs: createJobStore(db),
+    log: createLogger(() => {}),
+    webhookSecret: () => SECRET,
+    isRepoAllowed: () => false,
+    onRefused: (event, repos, delivery) => refused.push([event, repos, delivery]),
+  })
+  const unfixable: [string, unknown][] = [
+    ["installation", { action: "suspend", repositories: [{ full_name: "evil/one" }] }],
+    ["installation_target", { action: "renamed" }],
+    ["installation", { action: "new_permissions_accepted" }],
+  ]
+  for (const [i, [event, payload]] of unfixable.entries()) {
+    assert.equal((await deliver(app, event, payload, { "x-github-delivery": `u-${i}` })).status, 204, event)
+  }
+  assert.deepEqual(refused, [])
+  const pr = { ...opened, repository: { id: 1, name: "shop", owner: { login: "evil" } } }
+  await deliver(app, "pull_request", pr, { "x-github-delivery": "p-1" })
+  assert.deepEqual(refused, [["pull_request", ["evil/shop"], "p-1"]])
+})
+
+test("redelivering a failed job's GUID after its repo left the allowlist stays a duplicate", async () => {
+  let allowed = true
+  const { app, jobs } = setup({ maxAttempts: 1, isRepoAllowed: () => allowed })
+  const pr = { ...opened, repository: { id: 1, name: "shop", owner: { login: "acme" } } }
+  assert.equal((await deliver(app, "pull_request", pr)).status, 202)
+  const job = jobs.claim("w", 1000)!
+  jobs.fail(job.id, "w", "provider down", job.attempts)
+  allowed = false
+  const again = await deliver(app, "pull_request", pr)
+  assert.equal(again.status, 200)
+  assert.deepEqual(await again.json(), { ok: true, duplicate: true })
+  assert.equal(jobs.get(job.id)?.status, "failed", "a repo no longer allowed is not revived")
+})
+
+test("events name repos by their GitHub ids", () => {
+  assert.deepEqual(
+    eventRepos("installation_repositories", {
+      action: "added",
+      installation: { account: { id: 1001, login: "acme" } },
+      repositories_added: [{ id: 77, full_name: "acme/shop" }, { full_name: "acme/no-id" }],
+    }),
+    [
+      { id: 77, ownerId: 1001, owner: "acme", name: "shop" },
+      { ownerId: 1001, owner: "acme", name: "no-id" },
+    ],
+  )
+  assert.deepEqual(
+    eventRepos("pull_request", { repository: { id: 77, name: "shop", owner: { id: "1001", login: "acme" } } }),
+    [{ id: 77, owner: "acme", name: "shop" }],
+    "a non-numeric id is no id",
+  )
+})
+
+test("an installation is pruned by repo and account ids, not names", async () => {
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db)
+  const allow = {
+    entries: [
+      { kind: "repo" as const, id: 90, name: "acme/shop" },
+      { kind: "account" as const, id: 3003, name: "friend" },
+    ],
+    legacy: [],
+  }
+  const app = createApp({
+    db,
+    jobs,
+    log: createLogger(() => {}),
+    webhookSecret: () => SECRET,
+    isRepoAllowed: (r) => isRepoAllowed(allow, r),
+  })
+  const added = (accountId: number) => ({
+    action: "added",
+    installation: { id: 1, account: { id: accountId, login: "acme" } },
+    repositories_added: [
+      { id: 90, full_name: "acme/shop" },
+      { id: 91, full_name: "acme/shop-renamed-onto" },
+      { full_name: "acme/no-id" },
+    ],
+  })
+  assert.equal(
+    (await deliver(app, "installation_repositories", added(1001), { "x-github-delivery": "p-1" })).status,
+    202,
+  )
+  const job = jobs.claim("w", 1000)!
+  assert.deepEqual((job.payload as { payload: { repositories_added: unknown } }).payload.repositories_added, [
+    { id: 90, full_name: "acme/shop" },
+  ])
+  assert.equal(
+    (await deliver(app, "installation_repositories", added(3003), { "x-github-delivery": "p-2" })).status,
+    202,
+  )
+  const all = jobs.claim("w", 1000)!
+  assert.equal(
+    (all.payload as { payload: { repositories_added: unknown[] } }).payload.repositories_added.length,
+    3,
+    "an allowed account keeps every repo it owns",
+  )
 })

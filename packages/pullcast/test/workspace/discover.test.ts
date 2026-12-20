@@ -642,6 +642,133 @@ test("Next health follows the page extensions the app builds", async () => {
   assert.equal(await health({ "pages/about.page.tsx": "" }), "/about.page")
 })
 
+test("Next health sits under the app's basePath, or is left unset when basePath can't be read", async () => {
+  const app = async (config: string, files: Record<string, string> = { "app/dashboard/page.tsx": "" }) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), "next.config.mjs": config, ...files }))).apps[0]
+  const health = async (config: string, files?: Record<string, string>) => (await app(config, files))?.health
+  assert.equal(await health('export default { basePath: "/docs" }'), "/docs/dashboard")
+  assert.equal(await health("export default { basePath: '/docs' }", { "pages/index.tsx": "" }), "/docs")
+  assert.equal(await health('export default { basePath: "/docs" }', {}), "/docs", "no router dir")
+  const api = { "app/api/health/route.ts": "export const GET = () => new Response()" }
+  assert.equal(await health('export default { basePath: "/v1" }', api), "/v1/api/health")
+  assert.equal(await health('// basePath: "/old"\nexport default { basePath: "" }'), "/dashboard")
+  for (const config of [
+    "export default { basePath: process.env.BASE_PATH }",
+    `export default { basePath: \`/\${base}\` }`,
+    'export default { basePath: "docs" }',
+    'const basePath = "/a"\nexport default { basePath }',
+    'export default { basePath: "/docs/" }',
+    'export default { basePath: "/docs", redirects: async () => [{ source: "/a", destination: "/b", basePath: false }] }',
+  ]) {
+    const result = await app(config)
+    assert.equal(result?.health, null, config)
+    assert.match(result?.healthReason ?? "", /basePath/, config)
+  }
+})
+
+test("a basePath and page too long together for a health path leave health unset", async () => {
+  const base = `/${"b".repeat(199)}`
+  const result = (
+    await discoverApps(
+      memoryFs({
+        "package.json": nextApp("web"),
+        "next.config.mjs": `export default { basePath: "${base}" }`,
+        [`app/${"p".repeat(80)}/page.tsx`]: "",
+      }),
+    )
+  ).apps[0]
+  assert.equal(result?.health, null)
+  assert.match(result?.healthReason ?? "", /can't hold/)
+})
+
+test("an escaped slash outside strings doesn't open a comment that hides basePath", async () => {
+  const config = 'const trailing = /\\/*$/\nexport default { basePath: "/docs" }'
+  const result = (
+    await discoverApps(memoryFs({ "package.json": nextApp("web"), "next.config.mjs": config, "pages/index.tsx": "" }))
+  ).apps[0]
+  assert.equal(result?.health, "/docs")
+})
+
+test("a Dockerfile HEALTHCHECK wins over a Next basePath", async () => {
+  const result = (
+    await discoverApps(
+      memoryFs({
+        "package.json": nextApp("web"),
+        "next.config.mjs": 'export default { basePath: "/docs" }',
+        "pages/index.tsx": "",
+        Dockerfile: "FROM node\nEXPOSE 3000\nHEALTHCHECK CMD curl -f http://localhost:3000/healthz\n",
+      }),
+    )
+  ).apps[0]
+  assert.equal(result?.health, "/healthz")
+})
+
+test("Next page extensions ignore comments, and a second pageExtensions makes the list unknown", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  const index = (config: string) => ({ "next.config.mjs": config, "pages/index.tsx": "" })
+  assert.equal(await health(index("// pageExtensions: ['page.tsx']\nexport default {}")), "/")
+  assert.equal(await health(index("/* pageExtensions: ['page.tsx'] */ export default {}")), "/")
+  assert.equal(await health(index('export default { a: "//", pageExtensions: ["page.tsx"] }')), null, "// in a string")
+  const dotted = (config: string) => ({
+    "next.config.mjs": config,
+    "pages/about.page.tsx": "",
+    "pages/zz.tsx": "",
+  })
+  const both = '// pageExtensions: ["page.tsx"]\nexport default { pageExtensions: ["tsx"] }'
+  assert.equal(await health(dotted(both)), "/about.page", "the real list, not the comment above it")
+  const escaped = 'const a = "x\\"//"; export default { pageExtensions: ["page.tsx"] }'
+  assert.equal(await health(dotted(escaped)), "/about", "an escaped quote doesn't end the string")
+  const twice = 'const s = "pageExtensions: [\'page.tsx\']"\nexport default { pageExtensions: ["tsx"] }'
+  assert.equal(await health(dotted(twice)), "/zz", "two mentions: unknown, dotted names skipped")
+})
+
+test("Next page extension pins: longest first, no empty page name, partial lists, the first config only", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  const config = (text: string, pages: string[], name = "next.config.mjs") =>
+    Object.fromEntries([[name, text], ...pages.map((p) => [`pages/${p}`, ""])])
+  assert.equal(
+    await health(config('export default { pageExtensions: ["tsx", "page.tsx"] }', ["about.page.tsx"])),
+    "/about",
+  )
+  assert.equal(await health({ "pages/.tsx": "", "pages/zz.tsx": "" }), "/zz", "a bare extension names no page")
+  assert.equal(
+    await health(config('export default { pageExtensions: ["page.tsx", ...more] }', ["about.page.tsx", "zz.tsx"])),
+    "/zz",
+    "a partly literal list is unknown",
+  )
+  assert.equal(
+    await health({
+      "next.config.js": "module.exports = {}",
+      "next.config.mjs": 'export default { pageExtensions: ["page.tsx"] }',
+      "pages/about.page.tsx": "",
+    }),
+    "/about.page",
+    "only the first next.config is read",
+  )
+})
+
+test("a next.config that can't be read leaves health unset instead of guessing past basePath", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "pullcast-ws-"))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const repo = join(base, "repo")
+  await mkdir(join(repo, "pages"), { recursive: true })
+  await writeFile(join(repo, "package.json"), nextApp("web"))
+  await writeFile(join(repo, "pages/about.page.tsx"), "")
+  await writeFile(join(repo, "pages/zz.tsx"), "")
+  const health = async () => (await discoverApps(nodeFs(repo))).apps[0]?.health
+  const reason = async () => (await discoverApps(nodeFs(repo))).apps[0]?.healthReason ?? ""
+  assert.equal(await health(), "/about.page")
+  await writeFile(join(repo, "next.config.mjs"), `export default {}\n//${"x".repeat(1024 * 1024)}`)
+  assert.equal(await health(), null, "over 1 MiB")
+  assert.match(await reason(), /basePath/)
+  await rm(join(repo, "next.config.mjs"))
+  await writeFile(join(base, "outside.mjs"), "export default {}")
+  await symlink(join(base, "outside.mjs"), join(repo, "next.config.mjs"))
+  assert.equal(await health(), null, "a symlink out of the repo")
+})
+
 test("Next health skips dot folders and only the top pages/api", async () => {
   const health = async (files: Record<string, string>) =>
     (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health

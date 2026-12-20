@@ -108,10 +108,12 @@ export class FakeDokploy {
   containerState = "running"
   /** Makes `application.delete` drop the row but leave the Swarm service running, as a failed `docker service rm` does. */
   leaveServiceOnDelete = false
+  /** Closes every new log socket without data, as a rejected key does. */
+  refuseSockets = false
   /** Swarm services whose app row is gone. */
   readonly strayServices: string[] = []
   /** Log socket handshakes: the key and serverId each one carried. */
-  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null }> = []
+  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null; at: number }> = []
   url = ""
   private readonly server: Server
   private readonly tails = new Map<string, Set<Socket>>()
@@ -264,7 +266,12 @@ export class FakeDokploy {
     return this.lastTick
   }
 
-  private appendLog(logPath: string, text: string): void {
+  /** Drops every open log socket, as a proxy restart or a network blip does. */
+  dropSockets(): void {
+    for (const set of this.tails.values()) for (const socket of set) socket.destroy()
+  }
+
+  appendLog(logPath: string, text: string): void {
     this.logs.set(logPath, (this.logs.get(logPath) ?? "") + text)
     for (const socket of this.tails.get(logPath) ?? []) socket.write(frame(1, Buffer.from(text)))
   }
@@ -280,11 +287,12 @@ export class FakeDokploy {
     const logPath = url.searchParams.get("logPath") ?? ""
     const apiKey = req.headers["x-api-key"] as string | undefined
     const serverId = url.searchParams.get("serverId")
-    this.sockets.push({ apiKey, serverId })
+    this.sockets.push({ apiKey, serverId, at: Date.now() })
     // Without the app's serverId Dokploy tails a local file that does not exist, so nothing arrives.
     const row = this.rows.find((r) => r.logPath === logPath)
     const appServer = row ? (this.apps.get(row.applicationId)?.serverId ?? null) : null
     if (
+      this.refuseSockets ||
       url.pathname !== "/listen-deployment" ||
       apiKey !== this.apiKey ||
       !this.logs.has(logPath) ||
