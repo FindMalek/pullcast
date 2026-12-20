@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
+import { getEventListeners } from "node:events"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer, type IncomingMessage, type Server } from "node:http"
 import { createServer as createTlsServer } from "node:https"
@@ -352,6 +353,61 @@ describe("safeFetch", () => {
     await rejectsWith(
       safeFetch({ url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: hang, timeoutMs: 100 }),
       "timeout",
+    )
+  })
+
+  test("leaves no abort listener behind, however the request ends", async () => {
+    const base = { allowedHost: HOST, allowedPort: port, allowedCidrs: LOOPBACK }
+    const cases: [string, (signal: AbortSignal, abort: () => void) => Promise<unknown>][] = [
+      ["success", (signal) => safeFetch({ ...base, url: url("/ok"), resolve: local, signal })],
+      [
+        "dns failure",
+        (signal) =>
+          safeFetch({ ...base, url: url("/ok"), resolve: async () => Promise.reject(new Error("nx")), signal }),
+      ],
+      [
+        "abort during dns",
+        (signal, abort) => {
+          setTimeout(abort, 20)
+          return safeFetch({ ...base, url: url("/ok"), resolve: () => new Promise(() => {}), signal })
+        },
+      ],
+      ["request failure", (signal) => safeFetch({ ...base, url: url("/reset"), resolve: local, signal })],
+      [
+        "abort during the request",
+        (signal, abort) => {
+          setTimeout(abort, 50)
+          return safeFetch({ ...base, url: url("/slow"), resolve: local, signal })
+        },
+      ],
+    ]
+    for (const [name, run] of cases) {
+      const controller = new AbortController()
+      await run(controller.signal, () => controller.abort()).catch(() => {})
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0, name)
+    }
+  })
+
+  test("an abort that lands just as dns answers still rejects aborted", async () => {
+    const controller = new AbortController()
+    // A thenable settles the lookup first and aborts right after, so the lookup wins the race with the signal aborted.
+    const resolve = (() => ({
+      // biome-ignore lint/suspicious/noThenProperty: a thenable on purpose
+      then(done: (addresses: { address: string; family: number }[]) => void) {
+        done([{ address: "127.0.0.1", family: 4 }])
+        controller.abort()
+      },
+    })) as unknown as Resolver
+    await rejectsWith(
+      safeFetch({
+        url: url("/ok"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve,
+        allowedCidrs: LOOPBACK,
+        signal: controller.signal,
+      }),
+      "aborted",
     )
   })
 

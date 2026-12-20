@@ -8,6 +8,7 @@ import {
   type ContainerInfo,
   type DeployRef,
   NotFoundError,
+  type ProviderAdapter,
   ProviderError,
   type SourceRef,
 } from "../../src/providers/index.ts"
@@ -1063,6 +1064,43 @@ test("a move off a connection that no longer exists deploys on the new one", asy
   await h.run(60)
   assert.equal(b.deploys.length, 1)
 })
+
+for (const old of ["kept", "gone"] as const) {
+  test(`a stopped preview that moves off a connection that is ${old} starts unstopped`, async () => {
+    const a = override(new FakeProvider(), {
+      snapshotContainers: async () => [],
+      afterUnhealthy: async () => "stopped",
+    })
+    const b = new FakeProvider({ outcome: () => "failed" })
+    const connections: Record<string, { adapter: ProviderAdapter; domain: string }> = {
+      keep: { adapter: a, domain: "preview.test" },
+      other: { adapter: b, domain: "other.test" },
+    }
+    let provider = "keep"
+    const h = setup({
+      connections,
+      configs: () => ({ ...config, provider }),
+      probeImpl: async (o) =>
+        (await o.isNewContainer?.()) ? { state: "ready", status: 200 } : { state: "unhealthy", status: 502 },
+    })
+    h.pr("opened", 12, sha(1))
+    await h.run()
+    a.drain()
+    await h.run()
+    assert.match(row(h), /preview stopped/)
+    if (old === "gone") delete connections.keep
+    provider = "other"
+    h.pr("synchronize", 12, sha(2))
+    await h.run(60)
+    a.drain()
+    await h.run(60)
+    b.drain()
+    await h.run(60)
+    assert.equal(b.deploys.length, 1)
+    assert.match(row(h), /\| Failed \|/)
+    assert.doesNotMatch(row(h), /stopped/)
+  })
+}
 
 test("a move onto a full connection respects its cap", async () => {
   const { a, b } = twoProviders()

@@ -121,6 +121,54 @@ test("a build whose container never comes up is stopped, and the next good build
   assert.deepEqual(stopped, ["pc-abc123-77-pr12-web"])
 })
 
+for (const after of ["ready", "hook-failed"] as const) {
+  test(`a stopped preview that comes back ${after} and then fails to build is plain Failed, not stopped`, async () => {
+    const failing = sha(3)
+    const fake = new FakeProvider({ outcome: (at) => (at === failing ? "failed" : "ready") })
+    const containers: ContainerInfo[] = []
+    const provider = Object.assign(Object.create(fake) as FakeProvider, {
+      snapshotContainers: async () => [...containers],
+      afterUnhealthy: async () => "stopped" as const,
+    })
+    const hooked = {
+      ...config,
+      apps: {
+        web: {
+          ...config.apps.web!,
+          hooks: { afterDeploy: { method: "POST" as const, path: "/seed", headers: {} } },
+        },
+      },
+    }
+    const h = setup({
+      provider,
+      probeImpl: probeUnless(new Set()),
+      ...(after === "hook-failed"
+        ? {
+            configs: () => hooked,
+            hookFetch: async () => ({ status: 500, headers: {}, body: Buffer.from(""), address: "203.0.113.7" }),
+          }
+        : {}),
+    })
+    h.pr("opened", 12, sha(1))
+    await h.run()
+    fake.drain()
+    await h.run()
+    assert.match(h.comment(), /preview stopped/)
+    h.pr("synchronize", 12, sha(2))
+    await h.run()
+    containers.push({ id: "new", running: true, health: "healthy" })
+    fake.drain()
+    await h.run()
+    assert.match(h.comment(), after === "ready" ? /\| web \| Ready \|/ : /\| web \| Ready, hook failed \|/)
+    h.pr("synchronize", 12, failing)
+    await h.run()
+    fake.drain()
+    await h.run()
+    assert.match(h.comment(), /\| web \| Failed \|/)
+    assert.doesNotMatch(h.comment(), /stopped/)
+  })
+}
+
 test("a build whose container is up but fails the probe through the router keeps serving", async () => {
   const { fake, provider, stopped, containers } = stopping()
   const h = setup({ provider, probeImpl: probeUnless(new Set([HOST])) })
