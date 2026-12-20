@@ -1,6 +1,7 @@
+import { MAX_VALUE_LENGTH } from "../comment/escape.ts"
 import type { CommentField } from "../comment/index.ts"
 import type { FieldConfig, HookConfig } from "../config/schema.ts"
-import { renderHookUrl, renderTemplate, type TemplateContext } from "../config/template.ts"
+import { renderHookUrl, renderTemplate, type TemplateContext, templateHooks } from "../config/template.ts"
 import type { ProbeHealthOptions, SafeFetchOptions, SafeFetchResponse } from "../net/safe-fetch.ts"
 
 export const HOOK_TIMEOUT_MS = 30_000
@@ -13,14 +14,33 @@ export interface HookDeps {
   secret: (name: string) => string | undefined
   /** The operator's network settings for previews, shared with the health probe. */
   network?: Pick<ProbeHealthOptions, "allowedCidrs" | "resolve" | "ca">
+  signal?: AbortSignal
 }
 
-function jsonObject(body: Buffer): Record<string, unknown> {
+/**
+ * The answer's top-level values, each flattened to the text a template would fill in, with any secret header value
+ * it echoes replaced by `[secret]`.
+ */
+function redactedJson(body: Buffer, secrets: readonly string[]): Record<string, unknown> {
+  let value: unknown
   try {
-    const value: unknown = JSON.parse(body.toString("utf8"))
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as Record<string, unknown>
-  } catch {}
-  return {}
+    value = JSON.parse(body.toString("utf8"))
+  } catch {
+    return {}
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {}
+  const redact = (text: string) => secrets.reduce((out, secret) => out.replaceAll(secret, "[secret]"), text)
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (item === undefined || item === null) continue
+    // Nested strings first, since JSON escaping could hide a secret with a quote or backslash in it.
+    const text =
+      typeof item === "string"
+        ? item
+        : JSON.stringify(item, (_k, v: unknown) => (typeof v === "string" ? redact(v) : v))
+    out[key] = redact(text)
+  }
+  return out
 }
 
 /** Sends a hook to the app's own preview host; a JSON object answer becomes `{{hooks.<name>.*}}`. */
@@ -32,6 +52,7 @@ export async function runHook(
 ): Promise<HookResult> {
   try {
     const headers: Record<string, string> = {}
+    const secrets: string[] = []
     for (const [header, value] of Object.entries(hook.headers)) {
       if (value.kind === "plain") {
         headers[header] = renderTemplate(value.template, ctx)
@@ -40,6 +61,7 @@ export async function runHook(
       const secret = deps.secret(value.name)
       if (secret === undefined) return { ok: false, detail: `${name}: secret ${value.name} is not set` }
       headers[header] = secret
+      if (secret.length >= 4) secrets.push(secret)
     }
     const url = renderHookUrl(hook.path, ctx)
     const { allowedCidrs, resolve, ca } = deps.network ?? {}
@@ -53,17 +75,23 @@ export async function runHook(
       ...(allowedCidrs ? { allowedCidrs } : {}),
       ...(resolve ? { resolve } : {}),
       ...(ca ? { ca } : {}),
+      ...(deps.signal ? { signal: deps.signal } : {}),
     })
     if (response.status < 200 || response.status > 299) {
       return { ok: false, detail: `${name} answered ${response.status}` }
     }
-    return { ok: true, response: jsonObject(response.body) }
+    // Longest first, so a secret that contains another isn't left half shown.
+    secrets.sort((a, b) => b.length - a.length)
+    return { ok: true, response: redactedJson(response.body, secrets) }
   } catch (error) {
     return { ok: false, detail: `${name} failed: ${error instanceof Error ? error.message : String(error)}` }
   }
 }
 
-/** Static fields with their templates filled; a secret one keeps only its label, so its value is never stored. */
+/**
+ * Static fields with their templates filled and clipped to what the comment shows; a secret one keeps only its label,
+ * so its value is never stored. A field that reads a hook without a response in `ctx` is left out.
+ */
 export function renderFields(
   fields: readonly FieldConfig[] | undefined,
   ctx: TemplateContext,
@@ -72,12 +100,14 @@ export function renderFields(
   const out: CommentField[] = []
   for (const field of fields ?? []) {
     if (field.kind !== "static") continue
+    if (templateHooks(field.value).some((hook) => !ctx.hooks || !Object.hasOwn(ctx.hooks, hook))) continue
     if (field.secret) {
       out.push({ label: field.label, value: "", secret: true })
       continue
     }
     try {
-      out.push({ label: field.label, value: renderTemplate(field.value, ctx) })
+      const value = Array.from(renderTemplate(field.value, ctx)).slice(0, MAX_VALUE_LENGTH).join("")
+      out.push({ label: field.label, value })
     } catch (error) {
       onError(field.label, error)
     }

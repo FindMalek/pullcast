@@ -69,6 +69,16 @@ export function templateApps(text: string): string[] {
   return [...names]
 }
 
+/** Hooks whose response a template reads through `{{hooks.<hook>.<key>}}`. */
+export function templateHooks(text: string): string[] {
+  const names = new Set<string>()
+  for (const [, raw] of text.matchAll(PLACEHOLDER)) {
+    const hook = HOOK_KEY.exec(raw!.trim())?.[1]
+    if (hook !== undefined) names.add(hook)
+  }
+  return [...names]
+}
+
 /**
  * Fills a template that `checkTemplate` accepted. A hook key that the response lacks becomes an empty string, and
  * line breaks and NULs in a hook value are escaped as `\n`, `\r` and `\0`. Throws when the result would still

@@ -66,9 +66,10 @@ const REFUSED_TRIES = 3
 const WRITE_TRIES = 10
 const MAX_DETAIL_BYTES = 60_000
 const WRITE_PERMISSIONS = new Set(["admin", "maintain", "write"])
-const FORK_WARNING = "approved fork commit: it builds with the base config's env and secrets"
+const FORK_WARNING =
+  "approved fork commit: it builds with the base config's env and secrets, and gets its hook secret headers"
 /** Redelivering the webhook of a commit whose build ended in one of these builds it again. */
-const RERUN = new Set<AppStatus>(["failed", "unhealthy", "lost", "canceled"])
+const RERUN = new Set<AppStatus>(["failed", "unhealthy", "lost", "canceled", "hook-failed"])
 /** The deployment's public description: fixed text, never provider output. */
 const DESCRIPTIONS: Partial<Record<PreviewStatus, string>> = {
   failed: "build failed",
@@ -780,6 +781,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         fetch: hookFetch,
         secret: (name) => options.secret?.(row.repo_id, name),
         network: { allowedCidrs, resolve, ca },
+        signal,
       })
       signal.throwIfAborted()
       if (ran.ok) ctx.hooks = { afterDeploy: ran.response }
