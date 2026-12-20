@@ -11,6 +11,7 @@ import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
 import { createJobStore, type JobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
+import { createPruner } from "./prune.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 import { checkRepo, readSettings, recordRefused } from "./settings.ts"
@@ -21,6 +22,7 @@ export { createApp } from "./app.ts"
 export { openDatabase } from "./db.ts"
 export { createJobStore, type Job, type JobStore } from "./jobs.ts"
 export { createLogger, type Logger } from "./log.ts"
+export { createPruner, PRUNE_JOB, type Pruner } from "./prune.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 export {
@@ -114,7 +116,9 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     }
     const jobs = createJobStore(db)
     const handler = options.handler ?? options.createHandler?.({ db, jobs, log })
-    runner = handler ? createRunner({ jobs, handler, log }) : undefined
+    const pruner = createPruner({ db, jobs, log })
+    if (handler) pruner.schedule(Date.now())
+    runner = handler ? createRunner({ jobs, handler: pruner.wrap(handler), log }) : undefined
 
     const admins = parseAdmins(env.PULLCAST_ADMINS)
     if (admins.logins.size > 0) {

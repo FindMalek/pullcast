@@ -1,7 +1,11 @@
 import { chmodSync, closeSync, openSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 
-const MIGRATIONS: readonly string[] = [
+/**
+ * Applied in order, one schema version per entry. Append only: never edit or reorder a migration that has shipped.
+ * Numbers go in merge order, so a pull request that lands after another one moves its migration to the end.
+ */
+export const MIGRATIONS: readonly string[] = [
   `
   CREATE TABLE meta (
     key TEXT PRIMARY KEY,
@@ -143,6 +147,12 @@ const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE preview_apps ADD COLUMN fields TEXT;
   `,
+  `
+  CREATE INDEX deliveries_received ON deliveries (received_at);
+  CREATE INDEX deliveries_job ON deliveries (job_id);
+  CREATE INDEX jobs_finished ON jobs (status, updated_at);
+  CREATE INDEX github_outbox_pr ON github_outbox (repo_id, pr_number);
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -164,6 +174,8 @@ export function openDatabase(path: string): DatabaseSync {
   }
   const db = new DatabaseSync(path, { timeout: 5000 })
   try {
+    // Only takes effect on a new, empty database, and only before WAL is on; older ones keep auto_vacuum off.
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL")
     db.exec("PRAGMA journal_mode = WAL")
     db.exec("PRAGMA foreign_keys = ON")
     db.exec("PRAGMA synchronous = NORMAL")
@@ -175,15 +187,15 @@ export function openDatabase(path: string): DatabaseSync {
   return db
 }
 
-function migrate(db: DatabaseSync): void {
+export function migrate(db: DatabaseSync, migrations: readonly string[] = MIGRATIONS): void {
   const row = db.prepare("PRAGMA user_version").get() as { user_version: number }
   const current = row.user_version
-  if (current > MIGRATIONS.length) {
-    throw new Error(`database schema v${current} is newer than this pullcast (v${MIGRATIONS.length}); upgrade pullcast`)
+  if (current > migrations.length) {
+    throw new Error(`database schema v${current} is newer than this pullcast (v${migrations.length}); upgrade pullcast`)
   }
-  for (let version = current; version < MIGRATIONS.length; version++) {
+  for (let version = current; version < migrations.length; version++) {
     transaction(db, () => {
-      db.exec(MIGRATIONS[version]!)
+      db.exec(migrations[version]!)
       db.exec(`PRAGMA user_version = ${version + 1}`)
     })
   }
