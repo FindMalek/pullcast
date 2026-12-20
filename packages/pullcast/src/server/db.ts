@@ -124,6 +124,21 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE action_tokens (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE TABLE action_results (
+    repo_id INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    app TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    result TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, pr_number, app)
+  );
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
