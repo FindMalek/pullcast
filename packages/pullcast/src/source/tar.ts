@@ -56,7 +56,7 @@ class Reader {
   async read(n: number): Promise<Buffer> {
     this.claim(n)
     // allocUnsafe slices small sizes out of a shared 64 KiB pool, and a kept file body would pin its whole slab.
-    // Only 512-byte headers are short-lived, so anything larger gets memory of its own.
+    // Reads of 512 B or less (headers, tiny bodies) stay pooled; anything larger gets memory of its own.
     const out = n >= 513 ? Buffer.allocUnsafeSlow(n) : Buffer.allocUnsafe(n)
     let filled = 0
     while (filled < n && (await this.fill())) {

@@ -190,6 +190,7 @@ const TOO_DEEP = Symbol("too deep")
  */
 function resolver(root: Node): (link: Node) => Found {
   const memo = new Map<Node, Resolved>()
+  const tooDeepFrom = new Map<Node, number>()
   const active = new Set<Node>()
   const lookup = (path: string, depth: number): Resolved | typeof TOO_DEEP => {
     let node = root
@@ -212,13 +213,16 @@ function resolver(root: Node): (link: Node) => Found {
   const follow = (link: Node, depth: number): Resolved | typeof TOO_DEEP => {
     const known = memo.get(link)
     if (known) return depth + known.hops > MAX_LINK_HOPS ? TOO_DEEP : known
-    if (depth >= MAX_LINK_HOPS) return TOO_DEEP
+    if (depth >= MAX_LINK_HOPS || depth >= (tooDeepFrom.get(link) ?? Number.POSITIVE_INFINITY)) return TOO_DEEP
     if (active.has(link)) return { found: null, hops: 0 }
     active.add(link)
     const joined = joinLink(link.path, link.link!)
     const inner = joined === null ? { found: null, hops: 0 } : lookup(joined, depth + 1)
     active.delete(link)
-    if (inner === TOO_DEEP) return TOO_DEEP
+    if (inner === TOO_DEEP) {
+      tooDeepFrom.set(link, depth)
+      return TOO_DEEP
+    }
     const resolved = { found: inner.found, hops: inner.hops + 1 }
     memo.set(link, resolved)
     return resolved
