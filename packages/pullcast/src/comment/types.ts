@@ -33,7 +33,7 @@ export interface CommentApp {
   logsUrl?: string
   updatedAt?: string
   fields?: CommentField[]
-  /** An unhealthy app the provider stopped, so it serves nothing until a build passes. */
+  /** An app the provider stopped after an unhealthy build, so it serves nothing until a build passes. */
   stopped?: boolean
 }
 
@@ -46,6 +46,8 @@ export interface CommentState {
 
 export interface IssueComment {
   id: number
+  /** `https://api.github.com/repos/<owner>/<repo>/issues/<n>`: the PR the comment is on. */
+  issue_url?: string
   body?: string | null
   performed_via_github_app?: { id: number } | null
 }

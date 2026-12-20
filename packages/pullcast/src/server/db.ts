@@ -139,6 +139,10 @@ const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (repo_id, pr_number, app)
   );
   `,
+  "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
+  `
+  ALTER TABLE pull_requests ADD COLUMN comment_id INTEGER;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

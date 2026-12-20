@@ -15,23 +15,32 @@ export interface GitHubAppOptions {
   baseUrl?: string
   fetch?: typeof fetch
   now?: () => number
-  sleep?: (ms: number) => Promise<void>
+  /** Must reject once `signal` aborts. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** In [0, 1), for backoff jitter. */
+  random?: () => number
   /** Longest a rate-limited request waits before its single retry; longer waits surface at once. */
   maxRateLimitWaitMs?: number
+}
+
+export interface PaginateOptions {
+  maxPages?: number
+  /** The endpoint's own cap on the list, past which GitHub stops linking pages; a list that reaches it may be cut. */
+  maxItems?: number
 }
 
 export interface GitHubClient {
   readonly appId: number | string
   /** `path` must start with a single "/" and is resolved against the API base URL. */
   request<T>(method: string, path: string, body?: unknown): Promise<T>
-  /** GET every page of a list endpoint, following the `Link: rel="next"` header. */
-  paginate<T>(path: string): Promise<T[]>
+  /** GET pages of a list endpoint, following the `Link: rel="next"` header, at most `maxPages` of them. */
+  paginate<T>(path: string, options?: PaginateOptions): Promise<{ items: T[]; complete: boolean }>
 }
 
 export interface GitHubApp {
   jwt(): string
-  installationToken(installationId: number): Promise<string>
-  /** Every request of the returned client, token exchange aside, is aborted with `signal`. */
+  installationToken(installationId: number, signal?: AbortSignal): Promise<string>
+  /** Every request of the returned client, token exchange included, is aborted with `signal`. */
   installation(installationId: number, signal?: AbortSignal): GitHubClient
 }
 
@@ -39,6 +48,11 @@ const JWT_BACKDATE_S = 60
 const JWT_LIFETIME_S = 9 * 60
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000
 const DEFAULT_RATE_LIMIT_WAIT_MS = 60 * 1000
+const DEFAULT_MAX_PAGES = 100
+/** Tries per request for 5xx and network errors, the first included. */
+const SERVER_ERROR_TRIES = 3
+const BACKOFF_BASE_MS = 500
+const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE", "PATCH"])
 
 interface CachedToken {
   token: string
@@ -63,7 +77,8 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
   const origin = new URL(baseUrl).origin
   const doFetch = options.fetch ?? fetch
   const now = options.now ?? Date.now
-  const sleep = options.sleep ?? ((ms: number) => delay(ms).then(() => undefined))
+  const sleep = options.sleep ?? ((ms: number, signal?: AbortSignal) => delay(ms, undefined, { signal }))
+  const random = options.random ?? Math.random
   const maxWait = options.maxRateLimitWaitMs ?? DEFAULT_RATE_LIMIT_WAIT_MS
   const tokens = new Map<number, CachedToken>()
   const pending = new Map<number, Promise<string>>()
@@ -86,31 +101,53 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
     return null
   }
 
+  /** Exponential backoff with full jitter in its upper half: 250-500 ms, 500-1000 ms, ... */
+  function backoff(attempt: number): number {
+    const ceiling = BACKOFF_BASE_MS * 2 ** attempt
+    return Math.round(ceiling / 2 + (random() * ceiling) / 2)
+  }
+
+  async function pause(ms: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    await sleep(ms, signal)
+    signal?.throwIfAborted()
+  }
+
   async function send(
     method: string,
     url: string,
     auth: string,
     body: unknown,
     signal?: AbortSignal,
+    retryable = IDEMPOTENT.has(method),
   ): Promise<Response> {
     const path = url.startsWith(baseUrl) ? url.slice(baseUrl.length) : url
     if (new URL(url).origin !== origin) throw new Error(`refusing to send GitHub credentials to ${new URL(url).origin}`)
+    let rateLimited = false
     for (let attempt = 0; ; attempt++) {
-      const res = await doFetch(url, {
-        method,
-        redirect: "manual",
-        ...(signal ? { signal } : {}),
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: auth,
-          "user-agent": "pullcast",
-          "x-github-api-version": "2022-11-28",
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      })
+      let res: Response
+      try {
+        res = await doFetch(url, {
+          method,
+          redirect: "manual",
+          ...(signal ? { signal } : {}),
+          headers: {
+            accept: "application/vnd.github+json",
+            authorization: auth,
+            "user-agent": "pullcast",
+            "x-github-api-version": "2022-11-28",
+            ...(body === undefined ? {} : { "content-type": "application/json" }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        })
+      } catch (error) {
+        if (signal?.aborted || !retryable || attempt + 1 >= SERVER_ERROR_TRIES) throw error
+        await pause(backoff(attempt), signal)
+        continue
+      }
       if (res.ok) return res
-      if (res.status >= 300 && res.status < 400) {
+      // 304 only answers a conditional request, which this client never sends: an error, not a redirect.
+      if (res.status >= 300 && res.status < 400 && res.status !== 304) {
         throw new GitHubRedirectError(res.status, method, path, res.headers.get("location"))
       }
 
@@ -124,10 +161,15 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       const retryAt = rateLimitRetryAt(res, message)
       if (retryAt !== null) {
         const wait = retryAt - now()
-        if (attempt > 0 || wait > maxWait) throw new GitHubRateLimitError(res.status, method, path, message, retryAt)
-        signal?.throwIfAborted()
-        await sleep(wait)
-        signal?.throwIfAborted()
+        if (rateLimited || wait > maxWait) throw new GitHubRateLimitError(res.status, method, path, message, retryAt)
+        rateLimited = true
+        await pause(Math.max(0, wait), signal)
+        continue
+      }
+      if (res.status >= 500 && retryable && attempt + 1 < SERVER_ERROR_TRIES) {
+        const retryAfter = res.headers.get("retry-after")
+        const asked = retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0
+        await pause(Math.min(Math.max(asked, backoff(attempt)), maxWait), signal)
         continue
       }
       const error =
@@ -152,20 +194,21 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
     return createAppJwt(options.appId, options.privateKey, now() + skewMs)
   }
 
-  async function exchange(path: string): Promise<Response> {
+  async function exchange(path: string, signal?: AbortSignal): Promise<Response> {
     try {
-      return await send("POST", resolve(path), `Bearer ${jwt()}`, {})
+      return await send("POST", resolve(path), `Bearer ${jwt()}`, {}, signal, true)
     } catch (error) {
       // GitHub rejects a JWT whose iat or exp looks wrong against its own clock; retry once on its clock.
       if (!(error instanceof GitHubError) || error.status !== 401 || error.serverDate === undefined) throw error
       skewMs = error.serverDate - now()
-      return send("POST", resolve(path), `Bearer ${jwt()}`, {})
+      signal?.throwIfAborted()
+      return send("POST", resolve(path), `Bearer ${jwt()}`, {}, signal, true)
     }
   }
 
-  async function fetchToken(installationId: number): Promise<string> {
+  async function fetchToken(installationId: number, signal?: AbortSignal): Promise<string> {
     const path = `/app/installations/${installationId}/access_tokens`
-    const res = await exchange(path)
+    const res = await exchange(path, signal)
     const data = await parse<{ token?: unknown; expires_at?: unknown } | undefined>(res)
     const expiresAt = typeof data?.expires_at === "string" ? Date.parse(data.expires_at) : Number.NaN
     if (typeof data?.token !== "string" || !data.token || !Number.isFinite(expiresAt)) {
@@ -175,12 +218,12 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
     return data.token
   }
 
-  function installationToken(installationId: number): Promise<string> {
+  function installationToken(installationId: number, signal?: AbortSignal): Promise<string> {
     const cached = tokens.get(installationId)
     if (cached && now() + skewMs < cached.expiresAt - TOKEN_REFRESH_MARGIN_MS) return Promise.resolve(cached.token)
     let inflight = pending.get(installationId)
     if (!inflight) {
-      inflight = fetchToken(installationId).finally(() => pending.delete(installationId))
+      inflight = fetchToken(installationId, signal).finally(() => pending.delete(installationId))
       pending.set(installationId, inflight)
     }
     return inflight
@@ -189,13 +232,14 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
   function installation(installationId: number, signal?: AbortSignal): GitHubClient {
     async function call(method: string, url: string, body?: unknown): Promise<Response> {
       signal?.throwIfAborted()
-      const token = await installationToken(installationId)
+      const token = await installationToken(installationId, signal)
       try {
         return await send(method, url, `token ${token}`, body, signal)
       } catch (error) {
         if (!(error instanceof GitHubError) || error.status !== 401) throw error
         if (tokens.get(installationId)?.token === token) tokens.delete(installationId)
-        return send(method, url, `token ${await installationToken(installationId)}`, body, signal)
+        signal?.throwIfAborted()
+        return send(method, url, `token ${await installationToken(installationId, signal)}`, body, signal)
       }
     }
 
@@ -204,15 +248,17 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       async request<T>(method: string, path: string, body?: unknown): Promise<T> {
         return parse<T>(await call(method, resolve(path), body))
       },
-      async paginate<T>(path: string): Promise<T[]> {
+      async paginate<T>(path: string, options?: PaginateOptions) {
         const items: T[] = []
+        const maxPages = options?.maxPages ?? DEFAULT_MAX_PAGES
         let url: string | null = resolve(`${path}${path.includes("?") ? "&" : "?"}per_page=100`)
-        while (url) {
+        for (let page = 0; url && page < maxPages; page++) {
           const res = await call("GET", url)
           items.push(...(await parse<T[]>(res)))
           url = nextLink(res.headers.get("link"))
         }
-        return items
+        const capped = options?.maxItems !== undefined && items.length >= options.maxItems
+        return { items, complete: url === null && !capped }
       },
     }
   }

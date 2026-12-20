@@ -14,6 +14,7 @@ import {
   upsertCheckRun,
   upsertComment,
 } from "../github/index.ts"
+import { truncateBytes } from "../github/types.ts"
 import { probeHealth } from "../net/safe-fetch.ts"
 import {
   type AppRef,
@@ -97,12 +98,6 @@ function unsubmitted(row: AppRow): string | null {
 
 const IP_ADDRESS = /\b(?:\d{1,3}\.){3}\d{1,3}\b|\[?\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b\]?/gi
 
-function capBytes(text: string, max: number): string {
-  if (Buffer.byteLength(text) <= max) return text
-  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(max))
-  return text.slice(0, read)
-}
-
 /** Backoff for the `n`th consecutive failure, from `base` up to 30 minutes. */
 const backoff = (base: number, n: number): number => Math.min(base * 2 ** Math.max(0, n - 1), MAX_BACKOFF_MS)
 
@@ -150,7 +145,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const secret = options.secret?.(row.repo_id, value.secret)
       if (secret && secret.length >= 4) text = text.replaceAll(secret, "[secret]")
     }
-    return capBytes(text.replace(IP_ADDRESS, "[address]"), MAX_DETAIL_BYTES)
+    return truncateBytes(text.replace(IP_ADDRESS, "[address]"), MAX_DETAIL_BYTES)
   }
 
   function report(row: AppRow, sha: string, status: PreviewStatus, detail?: string, url?: string | null): void {
@@ -168,10 +163,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   // webhooks
 
   async function pathsOnly(client: GitHubClient, pr: PullRequestView, patterns: readonly string[]): Promise<boolean> {
-    const files = await client.paginate<{ filename: string }>(
+    // GitHub lists at most 3000 files; an incomplete list can't prove every change is in the skipped paths.
+    const { items: files, complete } = await client.paginate<{ filename: string }>(
       `/repos/${encodeURIComponent(pr.repo.owner)}/${encodeURIComponent(pr.repo.name)}/pulls/${pr.number}/files`,
+      { maxPages: 30, maxItems: 3000 },
     )
-    return files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    return (
+      complete && files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    )
   }
 
   async function skipFor(
@@ -343,7 +342,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       }
       if (!options.connection(row.connection)) {
         log.warn("the app's connection is gone; its provider app is left behind", { app: row.app, old: row.connection })
-        base = { ...base, connection, app_ref: null, flight: null }
+        base = { ...base, connection, app_ref: null, flight: null, stopped: 0 }
         flying = false
       }
     }
@@ -720,6 +719,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     let result: PreviewStatus
     let detail = status.error
+    let stopped = false
     if (!wanted(row)) result = "superseded"
     else if (status.sha && status.sha !== flight.sha) {
       result = "failed"
@@ -727,9 +727,12 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     } else if (status.state === "ready") {
       const health = await checkHealth(connection, row, flight, signal)
       result = health.ok ? "ready" : "unhealthy"
-      if (!health.ok) detail = health.detail
+      if (!health.ok) {
+        detail = health.detail
+        // Only a container that crashed or never came up is worth stopping; a probe stuck at the router is not.
+        stopped = health.container && (await stopUnhealthy(connection, row, signal))
+      }
     } else result = status.state as PreviewStatus
-    const stopped = result === "unhealthy" && (await stopUnhealthy(connection, row, signal))
     if (stopped) detail = `${detail ?? "unhealthy"}; the preview was stopped so a restart can't boot this build`
 
     // A push or a close may have landed while the probe ran: what the app wants is read again before writing.
@@ -738,7 +741,6 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (!fresh || fresh.flight?.id !== flight.id) return undefined
       const superseded = !wanted(fresh)
       const final: PreviewStatus = superseded ? "superseded" : result
-      // A stopped preview keeps no url: an unhealthy row without one is how the comment knows it was stopped.
       const url =
         final === "ready" || final === "unhealthy" ? (stopped ? null : `https://${fresh.spec.host}`) : fresh.url
       const next =
@@ -747,7 +749,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
           : superseded && fresh.teardown === 0 && fresh.skip_reason
             ? { status: "skipped" as AppStatus }
             : { status: final as AppStatus }
-      if (!store.update(fresh, { flight: null, flagged: null, url, ...next }, true)) return undefined
+      // A build that reached the provider as ready had its service updated, which scales a stopped preview back up.
+      const down = stopped ? 1 : status.state === "ready" ? 0 : fresh.stopped
+      if (!store.update(fresh, { flight: null, flagged: null, url, stopped: down, ...next }, true)) return undefined
       report(fresh, flight.sha, final, superseded ? undefined : detail, url)
       return final
     })
@@ -759,9 +763,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   /** Lets the adapter deal with a broken build; false when it keeps an older build serving or can't say. */
   async function stopUnhealthy(connection: Connection, row: AppRow, signal: AbortSignal): Promise<boolean> {
     const adapter = connection.adapter
-    if (!adapter.afterUnhealthy || !row.app_ref) return false
+    if (!adapter.afterUnhealthy) return false
     try {
-      return (await adapter.afterUnhealthy(row.app_ref, signal)) === "stopped"
+      return (await adapter.afterUnhealthy(row.app_ref!, signal)) === "stopped"
     } catch (error) {
       if (signal.aborted) throw error
       log.warn("could not stop the unhealthy preview", { app: row.app, error: String(error) })
@@ -774,24 +778,32 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     row: AppRow,
     flight: Flight,
     signal: AbortSignal,
-  ): Promise<{ ok: true } | { ok: false; detail: string }> {
+  ): Promise<{ ok: true } | { ok: false; detail: string; container: boolean }> {
     const host = row.spec.host
     const health = row.spec.config.health ?? "/"
     const path = health.startsWith("/") ? health : `/${health}`
     const adapter = connection.adapter
     const before = flight.containers
     const ref = row.app_ref!
+    // The last answer of the container check; unknown when it never answered or the adapter can't list containers.
+    let up: boolean | undefined
     const result = await probe({
       ...options.probeOptions,
       url: `https://${host}${path}`,
       allowedHost: host,
       ...(adapter.snapshotContainers && before
-        ? { isNewContainer: async () => newContainerUp(await adapter.snapshotContainers!(ref, signal), before) }
+        ? {
+            isNewContainer: async () => {
+              up = newContainerUp(await adapter.snapshotContainers!(ref, signal), before)
+              return up
+            },
+          }
         : {}),
     })
     signal.throwIfAborted()
     if (result.state === "ready") return { ok: true }
-    return { ok: false, detail: result.error ?? `health check ${path} answered ${result.status}` }
+    const detail = result.error ?? `health check ${path} answered ${result.status}`
+    return { ok: false, detail, container: up === false }
   }
 
   async function tearDown(connection: Connection, row: AppRow, signal: AbortSignal): Promise<void> {
@@ -805,7 +817,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const moveTo = row.target_sha !== null ? row.spec.connection : undefined
     const moving = moveTo !== undefined && moveTo !== row.connection
     const done = transaction(db, () => {
-      const patch = { status: "torn-down" as AppStatus, app_ref: null, url: null, skip_reason: null, retry_at: null }
+      const patch = {
+        status: "torn-down" as AppStatus,
+        app_ref: null,
+        url: null,
+        stopped: 0,
+        skip_reason: null,
+        retry_at: null,
+      }
       if (!store.update(row, patch, true)) return false
       if (ref && row.sha) report(row, row.sha, "torn-down")
       if (moving) {
@@ -982,15 +1001,19 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (position) app.queuePosition = position
         if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
         if (row.url) app.url = row.url
-        else if (row.status === "unhealthy") app.stopped = true
+        if (row.stopped && (row.status === "unhealthy" || row.status === "failed")) app.stopped = true
         return app
       })
-      await upsertComment<IssueComment>(client, {
+      const comment = await upsertComment<IssueComment>(client, {
         repo,
         pr: number,
         body: renderComment({ version: 1, sha: pr.head_sha, branch: pr.branch, apps }),
         findSticky: (comments) => findStickyComment(comments, client.appId),
+        knownId: pr.comment_id,
       })
+      if (!comment) {
+        log.warn("sticky comment not in the first comment pages; not posting another", { repo: repoId, pr: number })
+      } else if (comment.id !== pr.comment_id) store.saveCommentId(repoId, number, comment.id)
     }
     return unsent
   }

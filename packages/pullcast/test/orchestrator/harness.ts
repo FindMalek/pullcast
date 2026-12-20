@@ -25,7 +25,13 @@ interface CheckRun {
 
 /** GitHub's side for one repo: comments, check runs, deployments and their statuses, kept in memory. */
 function githubState() {
-  const comments: { id: number; issue: number; body: string; performed_via_github_app: { id: number } }[] = []
+  const comments: {
+    id: number
+    issue: number
+    issue_url: string
+    body: string
+    performed_via_github_app: { id: number }
+  }[] = []
   const checkRuns: CheckRun[] = []
   const deployments: { id: number; sha: string; environment: string; performed_via_github_app: { id: number } }[] = []
   const statuses: { deployment: number; state: string; environment_url?: string }[] = []
@@ -41,14 +47,21 @@ function githubState() {
     if (m1) {
       const issue = Number(m1[1])
       if (call.method === "GET") return { body: comments.filter((c) => c.issue === issue) }
-      const c = { id: ++seq, issue, body: String(body.body), performed_via_github_app: { id: APP_ID } }
+      const c = {
+        id: ++seq,
+        issue,
+        issue_url: `${API}/issues/${issue}`,
+        body: String(body.body),
+        performed_via_github_app: { id: APP_ID },
+      }
       comments.push(c)
       return { status: 201, body: c }
     }
     const m2 = /^\/issues\/comments\/(\d+)$/.exec(path)
     if (m2) {
-      const c = comments.find((x) => x.id === Number(m2[1]))!
-      c.body = String(body.body)
+      const c = comments.find((x) => x.id === Number(m2[1]))
+      if (!c) return { status: 404, body: { message: "Not Found" } }
+      if (call.method === "PATCH") c.body = String(body.body)
       return { body: c }
     }
     const m3 = /^\/commits\/([0-9a-f]+)\/check-runs/.exec(path)
@@ -156,7 +169,7 @@ export function setup(
   const other = new FakeProvider()
   const provider = options.provider ?? fake
   const gh = githubState()
-  const { app, calls: ghCalls } = fakeGitHub([...(options.routes ?? []), gh.route])
+  const { app, calls: ghCalls, apiCalls } = fakeGitHub([...(options.routes ?? []), gh.route])
   const configLoads: string[] = []
   const probes: string[] = []
   const orchestrator = createOrchestrator({
@@ -224,6 +237,7 @@ export function setup(
     fake,
     other,
     gh,
+    apiCalls,
     lines,
     clock,
     jobs,
