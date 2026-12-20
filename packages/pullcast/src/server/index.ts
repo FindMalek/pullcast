@@ -4,15 +4,17 @@ import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
+import { createGitHubApp, type GitHubApp } from "../github/index.ts"
+import { mountAction } from "./action.ts"
 import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
-import { createJobStore } from "./jobs.ts"
+import { createJobStore, type JobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 import { checkRepo, readSettings, recordRefused } from "./settings.ts"
-import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
+import { ensureSetupToken, instanceId, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
 export { createApp } from "./app.ts"
@@ -38,6 +40,8 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv
   log?: Logger
   handler?: JobHandler
+  /** Builds the handler once the database and job store exist, e.g. the orchestrator. */
+  createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger }) => JobHandler
   fetch?: typeof fetch
   /** How long close() lets in-flight requests finish before dropping their connections. */
   closeTimeoutMs?: number
@@ -109,7 +113,8 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       throw error
     }
     const jobs = createJobStore(db)
-    runner = options.handler ? createRunner({ jobs, handler: options.handler, log }) : undefined
+    const handler = options.handler ?? options.createHandler?.({ db, jobs, log })
+    runner = handler ? createRunner({ jobs, handler, log }) : undefined
 
     const admins = parseAdmins(env.PULLCAST_ADMINS)
     if (admins.logins.size > 0) {
@@ -119,6 +124,17 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       )
     }
     if (!envPublicUrl) log.warn("PULLCAST_PUBLIC_URL is not set; setup and sign-in need it")
+
+    let github: { key: string; app: GitHubApp } | undefined
+    const githubApp = (): GitHubApp | undefined => {
+      const config = readAppConfig(secrets)
+      if (!config) return undefined
+      const key = `${config.id}:${config.privateKey}`
+      if (github?.key !== key) {
+        github = { key, app: createGitHubApp({ appId: config.id, privateKey: config.privateKey, fetch: doFetch }) }
+      }
+      return github.app
+    }
 
     let setupToken: string | undefined
     if (isConfigured(secrets)) removeSetupToken(options.dataDir)
@@ -131,7 +147,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
       isRepoAllowed: (repo) => checkRepo(db, readSettings(secrets).allow, repo),
-      onRefused: (_event, repos) => recordRefused(db, repos),
+      onRefused: (_event, repos, delivery) => recordRefused(db, repos, delivery),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {
@@ -145,6 +161,11 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
             setupToken = undefined
           },
           fetch: doFetch,
+        })
+        mountAction(routes, {
+          db,
+          audience: () => `pullcast:${instanceId(secrets)}`,
+          github: (installationId) => githubApp()?.installation(installationId),
         })
         mountAdmin(routes, {
           db,

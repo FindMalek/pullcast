@@ -73,7 +73,7 @@ In the repo root:
 npx pullcast init
 ```
 
-`init` (from a local build today, `npx` from the M3 release) finds the deployable apps in your pnpm, npm, yarn or bun workspace, or a single-package repo, and writes them explicitly into `pullcast.config.ts` with the port and a `health` path it can detect. Anything after a `//` needs a decision from you, like an app with no Dockerfile yet or no detectable health route. Nothing in the repo is run, and it refuses to run below the repo root.
+`init` (from a local build today, `npx` from the M3 release) finds the deployable apps in your pnpm, npm, yarn or bun workspace, or a single-package repo, and writes them explicitly into `pullcast.config.ts` with the port and a `health` path it can detect. For a Next app that is a static page it renders (`/` when it has one), under the `basePath` from `next.config`; when that `basePath` isn't a plain string, `health` is left for you. Anything after a `//` needs a decision from you, like an app with no Dockerfile yet or no detectable health route. Nothing in the repo is run, and it refuses to run below the repo root.
 
 | Flag | What it does |
 | --- | --- |

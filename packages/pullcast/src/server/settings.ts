@@ -178,20 +178,49 @@ export interface RefusedEvents {
 }
 
 const REFUSED_KEY = "refused_events"
+const REFUSED_DELIVERIES = 100
 
-/** Counts events the allowlist dropped, so the admin page can say why a PR got nothing. */
-export function recordRefused(db: DatabaseSync, repos: readonly string[]): void {
-  const current = readRefused(db)
-  const latest = [...new Set([...repos, ...current.repos])].slice(0, 5)
+interface StoredRefused extends RefusedEvents {
+  /** Recent delivery ids, so a redelivery of a dropped event is counted once. */
+  deliveries?: string[]
+}
+
+function readStoredRefused(db: DatabaseSync): StoredRefused {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(REFUSED_KEY) as { value: unknown } | undefined
+  return row ? (JSON.parse(String(row.value)) as StoredRefused) : { count: 0, repos: [] }
+}
+
+function writeRefused(db: DatabaseSync, value: StoredRefused): void {
   db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(
     REFUSED_KEY,
-    JSON.stringify({ count: current.count + 1, repos: latest }),
+    JSON.stringify(value),
   )
 }
 
+/** Counts events the allowlist dropped, so the admin page can say why a PR got nothing. */
+export function recordRefused(db: DatabaseSync, repos: readonly string[], delivery: string): void {
+  const current = readStoredRefused(db)
+  const deliveries = current.deliveries ?? []
+  if (deliveries.includes(delivery)) return
+  writeRefused(db, {
+    count: current.count + 1,
+    repos: [...new Set([...repos, ...current.repos])].slice(0, 5),
+    deliveries: [delivery, ...deliveries].slice(0, REFUSED_DELIVERIES),
+  })
+}
+
 export function readRefused(db: DatabaseSync): RefusedEvents {
-  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(REFUSED_KEY) as { value: unknown } | undefined
-  return row ? (JSON.parse(String(row.value)) as RefusedEvents) : { count: 0, repos: [] }
+  const { count, repos } = readStoredRefused(db)
+  return { count, repos }
+}
+
+/** Drops the repos a saved allowlist now lets through; the notice goes once none of the listed ones is left. */
+export function forgetAllowedRefused(db: DatabaseSync, allowed: (repo: string) => boolean): void {
+  const current = readStoredRefused(db)
+  const repos = current.repos.filter((repo) => !allowed(repo))
+  if (repos.length === current.repos.length) return
+  if (repos.length === 0) clearRefused(db)
+  else writeRefused(db, { ...current, repos })
 }
 
 export function clearRefused(db: DatabaseSync): void {

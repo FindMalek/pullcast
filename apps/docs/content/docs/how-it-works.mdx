@@ -37,8 +37,8 @@ A new push replaces any build still waiting in the queue (`Superseded`). A build
 | `Building` | The provider accepted the job. The log link streams it once the live log page ships (M2). |
 | `Ready` | Built, and the health probe passed on the new container. |
 | `Ready, hook failed` | Ready, but the `afterDeploy` [hook](/docs/hooks) (M2) failed. |
-| `Failed` | The build failed. |
-| `Failed (unhealthy)` | Built, but the probe never passed. Nothing redeploys an older commit: either the previous build keeps serving, or the adapter stops the preview until a build passes, as Dokploy does. |
+| `Failed` | The build failed. Reads `Failed, preview stopped` when an earlier failing build already stopped the preview. |
+| `Failed (unhealthy)` | Built, but the probe never passed. Nothing redeploys an older commit: either the previous build keeps serving, or the adapter stops the preview until a build passes, as Dokploy does, and the status reads `Failed (unhealthy), preview stopped`. |
 | `Canceled` | A queued build was dropped before it started. |
 | `Lost` | The provider lost the job, for example when it restarted mid-build. |
 | `Superseded` | A newer commit replaced this one before it started. |

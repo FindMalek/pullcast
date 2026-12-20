@@ -4,9 +4,8 @@ description: The first provider, targeting Dokploy v0.31.4.
 ---
 
 <Callout title="Ships in M1">
-  The adapter is on `main`, written against Dokploy v0.31.4 and tested against a fake Dokploy server. The server drives
-  it once the orchestrator lands in M1; until then the connection settings below are saved, but nothing deploys for a
-  pull request.
+  The adapter is written against Dokploy v0.31.4 and tested against a fake Dokploy server. The orchestrator drives it for
+  each pull request.
 </Callout>
 
 ## Connection
@@ -29,10 +28,10 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 ## How it deploys
 
 - **Create**: `application.create`, then build type, environment and build args, memory limit, and a domain.
-- **Deploy**: from M1, Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
-- **Status**: Pullcast reads Dokploy's job queue (`deployment.queueList`) and the app's deployment rows. Before the upload it notes the ids of the app's rows; afterwards the oldest row with a new id gives the status, so no clocks are compared. Until that row exists, a job still in the queue reads as queued, with how many jobs are ahead of it on the same server, or as building once it starts. A job in neither is reported `lost` at once, which is what a Dokploy restart leaves. From M1, the orchestrator waits a while and resubmits the same commit once.
+- **Deploy**: Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
+- **Status**: Pullcast reads Dokploy's job queue (`deployment.queueList`) and the app's deployment rows. Before the upload it notes the ids of the app's rows; afterwards the oldest row with a new id gives the status, so no clocks are compared. Until that row exists, a job still in the queue reads as queued, with how many jobs are ahead of it on the same server, or as building once it starts. A job in neither is reported `lost` at once, which is what a Dokploy restart leaves. The orchestrator resubmits a lost build of the commit the PR still wants once; a build with no trace, or still pending, after 30 minutes (the default) counts as lost too.
 - **Logs**: streamed from Dokploy's deployment log WebSocket. A dropped socket reconnects (waiting `pollMs`, then twice as long after each drop that brought nothing new, up to five times), and Dokploy replays the log from its first line, so nothing is lost or repeated. That relies on the log only growing, which holds because Dokploy never rotates or rewrites a running build's log. A socket that never delivers (a wrong key) falls back to polling, which Dokploy caps at the last 10,000 lines: past that the log page says so and points to Dokploy.
-- **Unhealthy builds**: from M1, the orchestrator handles a build that fails its health check. Swarm rolls a crashing build back and the old container keeps serving, but Dokploy has already tagged the broken image `<appName>:latest`, so the next reboot or restart would boot it. Pullcast stops the preview with `application.stop` instead, and the comment says it is down until a build passes; the next build scales it back up.
+- **Unhealthy builds**: Swarm rolls a crashing build back and the old container keeps serving, but Dokploy has already tagged the broken image `<appName>:latest`, so the next reboot or restart would boot it. When the new container crashed or never came up, Pullcast stops the preview with `application.stop`, and the comment says it is down until a build passes, even if the next push fails to build; the next build that finishes scales it back up. A container that is up but fails the probe through Traefik (routing, TLS, a certificate still being issued) keeps serving. Stopping is best effort: Dokploy answers ok even when the stop fails, and the container list is empty whenever Docker prints anything on stderr, so a container that did come up can read as missing.
 - **Teardown**: drops the app's waiting jobs, waits for a running build to finish, deletes the application, then checks it is gone and none of its containers still run. The container check is best-effort: Dokploy answers an empty list whenever Docker prints anything on stderr, so a leftover service can go unnoticed.
 
 ## Limits

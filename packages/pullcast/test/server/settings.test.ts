@@ -9,9 +9,12 @@ import {
   isRepoAllowed,
   parseAllowlist,
   parseDomain,
+  readIdChanges,
+  readRefused,
   readRepoNames,
   readSeenNames,
   readSettings,
+  recordRefused,
   repoSecret,
   saveSettings,
   setRepoSecret,
@@ -107,6 +110,14 @@ test("clearing the server id removes it", () => {
   assert.equal(readSettings(secrets).serverId, undefined)
 })
 
+test("the dropped-event count keeps the latest 5 repos newest first, and counts a redelivery once", () => {
+  const db = openDatabase(":memory:")
+  for (const [i, repo] of ["a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/2"].entries())
+    recordRefused(db, [repo], `g-${i}`)
+  recordRefused(db, ["a/7"], "g-0")
+  assert.deepEqual(readRefused(db), { count: 7, repos: ["a/2", "a/6", "a/5", "a/4", "a/3"] })
+})
+
 test("an account entry never matches a repo id, and a repo entry never matches an owner id", () => {
   const account = { entries: [{ kind: "account" as const, id: 90, name: "acme" }], legacy: [] }
   const repo = { entries: [{ kind: "repo" as const, id: 1001, name: "acme/shop" }], legacy: [] }
@@ -121,4 +132,13 @@ test("a rename back to the saved name clears the renamed note", () => {
   assert.deepEqual(readSeenNames(db), { "repo:90": "friend/store" })
   checkRepo(db, allow, { id: 90, ownerId: 3003, owner: "Friend", name: "Shop" })
   assert.deepEqual(readSeenNames(db), {})
+})
+
+test("a repo entry is flagged as id-changed only when the repo arriving has its name", () => {
+  const db = openDatabase(":memory:")
+  const allow = { entries: [{ kind: "repo" as const, id: 90, name: "friend/shop" }], legacy: [] }
+  checkRepo(db, allow, { id: 91, ownerId: 2002, owner: "evil", name: "other" })
+  assert.deepEqual([...readIdChanges(db)], [], "another name entirely")
+  checkRepo(db, allow, { id: 91, ownerId: 3003, owner: "Friend", name: "Shop" })
+  assert.deepEqual([...readIdChanges(db)], ["repo:90"])
 })
