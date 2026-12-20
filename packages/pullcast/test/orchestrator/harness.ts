@@ -1,4 +1,4 @@
-import type { ProbeHealthOptions, ProbeResult } from "../../src/net/safe-fetch.ts"
+import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../../src/net/safe-fetch.ts"
 import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
@@ -134,6 +134,7 @@ export function setup(
     routes?: ((call: Call) => { status?: number; body?: unknown; headers?: Record<string, string> } | undefined)[]
     connections?: Record<string, { adapter: ProviderAdapter; domain: string; maxLiveApps?: number }>
     probeImpl?: (probe: ProbeHealthOptions) => Promise<ProbeResult>
+    hookFetch?: (request: SafeFetchOptions) => Promise<SafeFetchResponse>
     probeOptions?: Partial<ProbeHealthOptions>
     pollMs?: number
     stuckAfterMs?: number
@@ -181,6 +182,7 @@ export function setup(
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),
     ...(options.probeOptions ? { probeOptions: options.probeOptions } : {}),
+    ...(options.hookFetch ? { hookFetch: options.hookFetch } : {}),
     connection: (name) =>
       options.connections
         ? options.connections[name]

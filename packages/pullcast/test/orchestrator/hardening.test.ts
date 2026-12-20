@@ -649,6 +649,26 @@ test("an app created but never persisted is found again at teardown", async () =
 
 // fork approval
 
+test("a deploy command from a non-collaborator, which GitHub answers 404, is ignored like a reader's", async () => {
+  let permissionCalls = 0
+  const h = setup({
+    routes: [
+      (call) =>
+        call.url.endsWith("/collaborators/stranger/permission") && ++permissionCalls
+          ? { status: 404, body: { message: "Not Found" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  command(h, "stranger")
+  await h.run()
+  assert.equal(permissionCalls, 1, "not retried")
+  assert.equal(count(h, "SELECT count(*) AS n FROM jobs WHERE status != 'done'"), 0)
+  assert.match(h.lines.join("\n"), /deploy command from a non-writer ignored/)
+  assert.equal(h.fake.deploys.length, 0)
+})
+
 test("a deploy command approves only the head that existed when it was written", async () => {
   let permissionCalls = 0
   const h = setup({
