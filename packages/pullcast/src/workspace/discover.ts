@@ -371,26 +371,59 @@ async function hasNextConfig(fs: WorkspaceFs, dir: string): Promise<boolean> {
   return NEXT_CONFIG_EXTENSIONS.some((ext) => names.has(`next.config.${ext}`))
 }
 
+/** The source with line and block comments blanked; strings and templates are kept as they are. */
+function stripComments(text: string): string {
+  let out = ""
+  let quote: string | undefined
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote) {
+      out += ch
+      if (ch === "\\") out += text[++i] ?? ""
+      else if (ch === quote) quote = undefined
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i)
+      i = end === -1 ? text.length : end - 1
+      out += " "
+      continue
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2)
+      i = end === -1 ? text.length : end + 1
+      out += " "
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch
+    out += ch
+  }
+  return out
+}
+
 /**
- * `pageExtensions` when next.config sets it to a literal list of strings, longest first; undefined when it sets
- * it some other way, so the real list is unknown.
+ * `pageExtensions` when the first next.config sets it once, to a literal list of strings, longest first; undefined
+ * when it sets it some other way, more than once, or the file is there but can't be read (too big, a symlink out of
+ * the repo), so the real list is unknown.
  */
 async function pageExtensions(fs: WorkspaceFs, dir: string): Promise<string[] | undefined> {
-  for (const ext of NEXT_CONFIG_EXTENSIONS) {
-    const text = await fs.readFile(posix.join(dir, `next.config.${ext}`))
-    if (text === undefined) continue
-    const list = /\bpageExtensions\s*:\s*\[([^\]]{0,1000})\]/.exec(text)?.[1]
-    const items = list
-      ?.split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((item) => /^(["'])([A-Za-z0-9.]{1,32})\1$/.exec(item)?.[2])
-    if (items?.length && items.every((item) => item !== undefined))
-      return (items as string[]).sort((a, b) => b.length - a.length)
-    if (/\bpageExtensions\b/.test(text)) return undefined
-    break
-  }
-  return DEFAULT_PAGE_EXTENSIONS
+  const names = new Set((await fs.list(dir))?.map((e) => e.name))
+  const name = NEXT_CONFIG_EXTENSIONS.map((ext) => `next.config.${ext}`).find((n) => names.has(n))
+  if (name === undefined) return DEFAULT_PAGE_EXTENSIONS
+  const text = await fs.readFile(posix.join(dir, name))
+  if (text === undefined) return undefined
+  const code = stripComments(text)
+  const mentions = code.match(/\bpageExtensions\b/g)?.length ?? 0
+  if (mentions === 0) return DEFAULT_PAGE_EXTENSIONS
+  if (mentions > 1) return undefined
+  const items = /\bpageExtensions\s*:\s*\[([^\]]{0,1000})\]/
+    .exec(code)?.[1]
+    ?.split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => /^(["'])([A-Za-z0-9.]{1,32})\1$/.exec(item)?.[2])
+  if (!items?.length || items.some((item) => item === undefined)) return undefined
+  return (items as string[]).sort((a, b) => b.length - a.length)
 }
 
 /**
