@@ -269,3 +269,57 @@ test("a visibility flip rewrites the comment of every open pr of the repo", asyn
     "links come back without a pr event",
   )
 })
+
+/** Runs the visibility job and whatever else is due now, and returns the comment syncs left queued. */
+async function flip(h: ReturnType<typeof setup>) {
+  await h.run(400)
+  h.gh.repo.private = false
+  visibility(h, "publicized")
+  const flipped = () =>
+    (h.db.prepare("SELECT status FROM jobs WHERE kind = 'github.repository'").get() as { status: string }).status
+  while (flipped() !== "done") assert.ok(await h.runner.runOnce())
+  return (
+    h.db
+      .prepare(
+        "SELECT payload, run_after FROM jobs WHERE kind = 'orchestrator.sync' AND status = 'queued' ORDER BY run_after",
+      )
+      .all() as { payload: string; run_after: number }[]
+  ).map((job) => ({ ...(JSON.parse(job.payload) as { repoId: number; pr: number }), at: job.run_after }))
+}
+
+test("a visibility flip resyncs only the open prs of the repo that have build logs", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(2))
+  h.pr("opened", 14, sha(3))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.pr("closed", 13, sha(2))
+  await h.run(400)
+  h.db.exec("DELETE FROM build_log_lines; DELETE FROM build_logs WHERE pr_number = 14")
+  h.db.exec(
+    `CREATE TEMP TABLE p AS SELECT * FROM pull_requests WHERE pr_number = 12;
+     UPDATE p SET repo_id = 78, repo = 'other'; INSERT INTO pull_requests SELECT * FROM p; DROP TABLE p;
+     INSERT INTO build_logs (repo_id, pr_number, app, sha, submitted_at, connection, deploy, secret_names, created_at)
+       SELECT 78, pr_number, app, sha, submitted_at, connection, deploy, secret_names, created_at FROM build_logs WHERE pr_number = 12`,
+  )
+  assert.ok((h.db.prepare("SELECT count(*) AS n FROM build_logs WHERE pr_number = 13").get() as { n: number }).n > 0)
+  const syncs = await flip(h)
+  assert.deepEqual(
+    syncs.map(({ repoId, pr }) => [repoId, pr]),
+    [[77, 12]],
+  )
+})
+
+test("a visibility flip spreads the resyncs out instead of queuing them all at once", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  for (const n of [12, 13, 14]) h.pr("opened", n, sha(n))
+  for (let i = 0; i < 3; i++) {
+    await h.run()
+    h.fake.drain()
+  }
+  const syncs = await flip(h)
+  assert.equal(syncs.length, 3)
+  for (let i = 1; i < syncs.length; i++) assert.ok(syncs[i]!.at - syncs[i - 1]!.at >= 1_000, JSON.stringify(syncs))
+})
