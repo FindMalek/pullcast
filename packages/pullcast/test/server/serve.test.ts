@@ -247,7 +247,10 @@ test("data directory errors name the fix that fits the cause", () => {
   assert.match(text(dataDirError(errno("EROFS"), "/data")), /read-only filesystem \(EROFS\).*Mount a writable volume/)
   assert.match(text(dataDirError(errno("EACCES"), "/data")), /chown -R 1000:1000/)
   // SQLITE_READONLY_DIRECTORY (1544) in a non-English build still reads as read-only by its code.
-  assert.match(text(dataDirError(sqlite(1544, "Datenbank schreibgeschützt"), "/data")), /cannot write.*chown/)
+  assert.match(
+    text(dataDirError(sqlite(1544, "Datenbank schreibgeschützt"), "/data")),
+    /cannot write.*Datenbank schreibgeschützt.*chown/,
+  )
   const cantOpen = text(dataDirError(sqlite(14, "unable to open database file"), "/data"))
   assert.match(cantOpen, /cannot open \/data\/pullcast\.db/)
   assert.doesNotMatch(cantOpen, /chown/)

@@ -173,7 +173,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
         const closed = new Promise<void>((resolve) => (http ? http.close(() => resolve()) : resolve()))
         http?.closeIdleConnections()
         // A request that finishes during the grace period leaves a keep-alive socket idle; close those as they appear.
-        const sweep = setInterval(() => http?.closeIdleConnections(), IDLE_SWEEP_MS)
+        const sweep = setInterval(() => http?.closeIdleConnections(), IDLE_SWEEP_MS).unref()
         const hardClose = setTimeout(() => {
           log.warn("closing connections still open after the shutdown grace period")
           http?.closeAllConnections()
