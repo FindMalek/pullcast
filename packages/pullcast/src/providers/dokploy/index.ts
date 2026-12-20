@@ -326,7 +326,10 @@ export class DokployProvider implements ProviderAdapter {
     // Rows Dokploy fails before the build starts have no log file.
     if (!row.logPath) return
     let sent = 0
-    for (let reconnects = 0; ; reconnects += 1) {
+    // Counts reconnects in a row that brought nothing new; a long build may drop many times and still be followed.
+    let reconnects = 0
+    for (;;) {
+      const before = sent
       // Dokploy's socket replays the file from its first line (`tail -n +1 -f`), so a reconnect skips what was sent.
       const socket = this.follow(ref, row.logPath, signal, sent)
       for await (const line of socket.lines) {
@@ -335,7 +338,9 @@ export class DokployProvider implements ProviderAdapter {
       }
       if (signal.aborted || socket.complete()) return
       // Only a socket that never delivers (a bad key, a wrong path) falls back to polling.
+      if (sent > before) reconnects = 0
       if (!socket.delivered() || reconnects >= MAX_LOG_RECONNECTS) break
+      reconnects += 1
       if (!(await this.wait(this.pollMs, signal))) return
     }
     for await (const line of this.pollLogs(ref, row.deploymentId, sent, signal)) yield line
@@ -584,6 +589,8 @@ export class DokployProvider implements ProviderAdapter {
             nextPoll = now + self.pollMs
             if (TERMINAL_STATES.has((await self.inspect(ref, signal)).status.state)) terminalAt = now
           }
+          // A drop during that request ends this socket; quiet now proves nothing, so the reconnect reads the rest.
+          if (closed) continue
           if (terminalAt !== undefined) {
             const quiet = now - lastDataAt >= self.pollMs
             if ((received && quiet) || now - terminalAt >= grace) {
@@ -744,7 +751,7 @@ const LOG_WINDOW = 10_000
 const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
 
 const LOG_CUT_NOTICE = `pullcast: this log has at least ${LOG_WINDOW.toLocaleString("en-US")} lines, as many as Dokploy serves while polling; the full log is in Dokploy`
-/** Socket reconnects after a drop, each replaying the file; past this the log file is polled instead. */
+/** Socket reconnects in a row with no new line, each replaying the file; past this the log file is polled instead. */
 const MAX_LOG_RECONNECTS = 5
 const C1 = /[\x80-\x9f]/g
 

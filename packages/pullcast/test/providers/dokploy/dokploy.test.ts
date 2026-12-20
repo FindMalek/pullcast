@@ -477,7 +477,10 @@ test("streamLogs authenticates the socket and names the server, so it never fall
   const lines: string[] = []
   for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
   assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
-  assert.deepEqual(fake.sockets, [{ apiKey: fake.apiKey, serverId: "srv-previews" }])
+  assert.deepEqual(
+    fake.sockets.map(({ at: _, ...socket }) => socket),
+    [{ apiKey: fake.apiKey, serverId: "srv-previews" }],
+  )
   assert.deepEqual(fake.called("deployment.readLogs"), [])
 })
 
@@ -1053,4 +1056,114 @@ test("a socket that drops and then refuses the reconnect hands its count to poll
     }
   }
   assert.deepEqual(lines, ["Initializing deployment", "Building image", "Docker Deployed: done"])
+})
+
+const fileLines = (text: string): string[] => {
+  const lines = text.split("\n")
+  if (lines.at(-1) === "") lines.pop()
+  return lines
+}
+
+async function followRunning(options: Partial<DokployOptions> = {}) {
+  const { fake, adapter } = await setup(options)
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  const lines: string[] = []
+  const done = (async () => {
+    for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  })()
+  return { fake, row, lines, done }
+}
+
+test("a socket that drops while the build-end check is in flight still delivers the last lines", async () => {
+  let armed = false
+  let server: FakeDokploy | undefined
+  let logPath = ""
+  const racing: typeof fetch = async (input, init) => {
+    if (armed && String(input).includes("deployment.all") && server) {
+      armed = false
+      server.dropSockets()
+      server.appendLog(logPath, "tail one\ntail two\n")
+      server.drain()
+      await sleep(15)
+    }
+    return fetch(input, init)
+  }
+  const { fake, row, lines, done } = await followRunning({ fetch: racing, pollMs: 20 })
+  server = fake
+  logPath = row.logPath
+  await until(() => lines.length >= 2, "first lines")
+  await sleep(50)
+  armed = true
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+})
+
+test("drops that each bring new lines never use up the reconnects", { timeout: 10_000 }, async () => {
+  const { fake, row, lines, done } = await followRunning()
+  let drops = 0
+  fake.appendLog(row.logPath, "chunk 0\n")
+  await until(() => lines.includes("chunk 0"), "chunk 0")
+  for (drops = 1; drops <= 8; drops++) {
+    fake.dropSockets()
+    fake.appendLog(row.logPath, `chunk ${drops}\n`)
+    await until(() => lines.includes(`chunk ${drops}`), `chunk ${drops}`)
+  }
+  fake.drain()
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+  assert.equal(fake.called("deployment.readLogs").length, 0, "fell back to polling")
+  assert.equal(fake.sockets.length, 9)
+})
+
+test("sockets that drop with nothing new reconnect five times, pollMs apart, then poll", {
+  timeout: 10_000,
+}, async () => {
+  const { fake, row, lines, done } = await followRunning({ pollMs: 30 })
+  while (fake.called("deployment.readLogs").length === 0) {
+    await until(() => fake.openSockets > 0 || fake.called("deployment.readLogs").length > 0, "a socket")
+    await sleep(10)
+    fake.dropSockets()
+  }
+  fake.drain()
+  await done
+  assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
+  assert.equal(fake.sockets.length, 6)
+  for (let i = 1; i < fake.sockets.length; i++)
+    assert.ok(fake.sockets[i]!.at - fake.sockets[i - 1]!.at >= 25, `reconnect ${i} came too soon`)
+})
+
+test("a last line without a line break is kept when the build ends", async () => {
+  const { fake, row, lines, done } = await followRunning()
+  await until(() => lines.length >= 2, "first lines")
+  fake.drain()
+  fake.appendLog(row.logPath, "last words")
+  await done
+  assert.equal(lines.at(-1), "last words")
+})
+
+test("bytes of an unfinished character at the end of the log come out as a replacement character", async () => {
+  const cut = class extends EventTarget {
+    readonly CONNECTING = 0
+    readonly OPEN = 1
+    readyState = 1
+    binaryType = "blob"
+    constructor(_url: URL) {
+      super()
+      const bytes = new Uint8Array([...new TextEncoder().encode("ok\n"), 0xc3])
+      setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: bytes.buffer })), 1)
+    }
+    close() {
+      this.readyState = 3
+    }
+  }
+  const { fake, adapter } = await setup({ WebSocket: cut as unknown as WebSocketWithHeaders })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, ["ok", "\uFFFD"])
 })

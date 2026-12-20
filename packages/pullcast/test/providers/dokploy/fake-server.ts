@@ -111,7 +111,7 @@ export class FakeDokploy {
   /** Swarm services whose app row is gone. */
   readonly strayServices: string[] = []
   /** Log socket handshakes: the key and serverId each one carried. */
-  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null }> = []
+  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null; at: number }> = []
   url = ""
   private readonly server: Server
   private readonly tails = new Map<string, Set<Socket>>()
@@ -283,7 +283,7 @@ export class FakeDokploy {
     const logPath = url.searchParams.get("logPath") ?? ""
     const apiKey = req.headers["x-api-key"] as string | undefined
     const serverId = url.searchParams.get("serverId")
-    this.sockets.push({ apiKey, serverId })
+    this.sockets.push({ apiKey, serverId, at: Date.now() })
     // Without the app's serverId Dokploy tails a local file that does not exist, so nothing arrives.
     const row = this.rows.find((r) => r.logPath === logPath)
     const appServer = row ? (this.apps.get(row.applicationId)?.serverId ?? null) : null
