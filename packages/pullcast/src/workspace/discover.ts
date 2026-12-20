@@ -322,13 +322,21 @@ async function classify(
     return { ...app, health: null, healthReason }
   }
   const under = (path: string) => (basePath && path === "/" ? basePath : basePath + path)
+  const longReason =
+    "this Next app's basePath and page make a path a health path can't hold (256 characters at most); set health to a route that returns 2xx"
 
   const pages = framework === "next" ? await nextPages(fs, dir) : "/"
   const isWeb = kind === "static" || (framework !== undefined && !API_FRAMEWORKS.has(framework))
-  if (isWeb && pages.startsWith("/")) return { ...app, health: under(pages) }
+  if (isWeb && pages.startsWith("/")) {
+    const health = under(pages)
+    return HEALTH_PATH.test(health) ? { ...app, health } : { ...app, health: null, healthReason: longReason }
+  }
 
   const route = await findHealthRoute(fs, dir)
-  if (route) return { ...app, health: under(route) }
+  if (route) {
+    const health = under(route)
+    return HEALTH_PATH.test(health) ? { ...app, health } : { ...app, health: null, healthReason: longReason }
+  }
   const why =
     pages === "unknown"
       ? "this Next app is too big to tell whether it renders pages"
@@ -389,6 +397,11 @@ function stripComments(text: string): string {
       out += ch
       if (ch === "\\") out += text[++i] ?? ""
       else if (ch === quote) quote = undefined
+      continue
+    }
+    // An escaped character outside a string (`/\/*$/` in a regex) is copied as a pair, so it never opens a comment.
+    if (ch === "\\") {
+      out += ch + (text[++i] ?? "")
       continue
     }
     if (ch === "/" && text[i + 1] === "/") {
