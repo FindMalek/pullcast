@@ -1,6 +1,6 @@
 import type { GitHubClient } from "../github/client.ts"
 import { type GitHubError, GitHubNotFoundError } from "../github/errors.ts"
-import { ConfigError, type EvaluateOptions, evaluateConfig, LIMITS } from "./evaluate.ts"
+import { type ConfigBusyError, ConfigError, type EvaluateOptions, evaluateConfig, LIMITS } from "./evaluate.ts"
 import { type ConfigSchemaError, type PreviewConfig, validateConfig } from "./schema.ts"
 
 export const CONFIG_FILE = "pullcast.config.ts"
@@ -23,7 +23,7 @@ export class ConfigFetchError extends Error {
 }
 
 /** Everything `ConfigLoader.load` throws on purpose. */
-export type ConfigLoadError = ConfigError | ConfigSchemaError | ConfigFetchError | GitHubError
+export type ConfigLoadError = ConfigError | ConfigBusyError | ConfigSchemaError | ConfigFetchError | GitHubError
 
 /** Reads, evaluates and validates the config at `sha`; null when the repo has none, so the PR gets no preview. */
 export interface ConfigLoader {
@@ -39,7 +39,7 @@ interface ContentsFile {
 
 export function createConfigLoader(options: {
   github: (installationId: number, signal: AbortSignal) => GitHubClient
-  evaluate?: EvaluateOptions
+  evaluate?: Omit<EvaluateOptions, "signal">
 }): ConfigLoader {
   return {
     async load(repo, sha, signal) {
@@ -59,7 +59,7 @@ export function createConfigLoader(options: {
         throw new ConfigError(`GitHub returned ${CONFIG_FILE} without its content`, "", 1)
       const source = Buffer.from(file.content, "base64").toString("utf8")
       signal.throwIfAborted()
-      return validateConfig(await evaluateConfig(source, options.evaluate))
+      return validateConfig(await evaluateConfig(source, { ...options.evaluate, signal }))
     },
   }
 }

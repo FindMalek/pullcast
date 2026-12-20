@@ -21,21 +21,38 @@ const MAX_WORKERS = 2
 const MAX_WAITING = 32
 const WORKER_URL = new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url)
 const RESOURCE_LIMITS = { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 }
+const MAX_TIMER_MS = 2 ** 31 - 1
 
 const idle: Worker[] = []
 const waiting: { start: () => void }[] = []
 let busy = 0
+
+/** The evaluator had no room for the config: the config itself may be fine, so try again later. */
+export class ConfigBusyError extends Error {
+  readonly retryable = true
+
+  constructor(message: string) {
+    super(message)
+    this.name = "ConfigBusyError"
+  }
+}
 
 export interface EvaluateOptions {
   /** How long one config may run once a worker picks it up. */
   timeoutMs?: number
   /** How long a config may wait for a free worker. */
   queueTimeoutMs?: number
+  /** Aborting drops the config from the queue, or stops its worker, and rejects with the signal's reason. */
+  signal?: AbortSignal
 }
 
 export async function evaluateConfig(source: string, options: EvaluateOptions = {}): Promise<ConfigValue> {
+  const timeoutMs = delay("timeoutMs", options.timeoutMs ?? 2000)
+  const queueTimeoutMs = delay("queueTimeoutMs", options.queueTimeoutMs ?? 60_000)
   if (Buffer.byteLength(source) > LIMITS.sourceBytes) throw new ConfigError("config is larger than 256 KB", "", 1)
-  await acquire(options.queueTimeoutMs ?? 60_000)
+  const { signal } = options
+  signal?.throwIfAborted()
+  await acquire(queueTimeoutMs, signal)
   let worker: Worker
   try {
     worker = idle.pop() ?? spawn()
@@ -43,31 +60,50 @@ export async function evaluateConfig(source: string, options: EvaluateOptions = 
     release(undefined, true)
     throw error
   }
-  const reply = await run(worker, source, options.timeoutMs ?? 2000)
+  const reply = await run(worker, source, timeoutMs, signal)
   if ("error" in reply) throw new ConfigError(reply.error.reason, reply.error.path, reply.error.line)
   return decode(reply.value)
 }
 
-function acquire(queueTimeoutMs: number): Promise<void> {
+/** setTimeout fires at once on NaN, a negative delay or one past 2^31 - 1 ms, so those are refused up front. */
+function delay(name: string, ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIMER_MS)
+    throw new RangeError(`${name} must be more than 0 and at most ${MAX_TIMER_MS} ms, got ${ms}`)
+  return ms
+}
+
+function acquire(queueTimeoutMs: number, signal: AbortSignal | undefined): Promise<void> {
   if (busy < MAX_WORKERS) {
     busy += 1
     return Promise.resolve()
   }
   if (waiting.length >= MAX_WAITING) {
-    return Promise.reject(new ConfigError("config evaluator is busy, try again later", "", 1))
+    return Promise.reject(new ConfigBusyError("config evaluator is busy, try again later"))
   }
   return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+    }
+    const drop = (error: unknown) => {
+      done()
+      const i = waiting.indexOf(waiter)
+      if (i >= 0) waiting.splice(i, 1)
+      reject(error)
+    }
+    const onAbort = () => drop(signal?.reason)
     const waiter = {
       start: () => {
-        clearTimeout(timer)
+        done()
         resolve()
       },
     }
-    const timer = setTimeout(() => {
-      waiting.splice(waiting.indexOf(waiter), 1)
-      reject(new ConfigError(`config waited longer than ${queueTimeoutMs} ms for the evaluator`, "", 1))
-    }, queueTimeoutMs)
+    const timer = setTimeout(
+      () => drop(new ConfigBusyError(`config waited longer than ${queueTimeoutMs} ms for the evaluator`)),
+      queueTimeoutMs,
+    )
     waiting.push(waiter)
+    signal?.addEventListener("abort", onAbort, { once: true })
   })
 }
 
@@ -89,12 +125,22 @@ function release(worker: Worker | undefined, recycle: boolean): void {
   else busy -= 1
 }
 
-function run(worker: Worker, source: string, timeoutMs: number): Promise<WorkerReply> {
+function run(worker: Worker, source: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      release(worker, false)
+      reject(signal.reason)
+      return
+    }
     const settle = (recycle: boolean) => {
       clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
       worker.off("message", onMessage).off("error", onError).off("exit", onExit)
       release(worker, recycle)
+    }
+    const onAbort = () => {
+      settle(true)
+      reject(signal?.reason)
     }
     const onMessage = (message: { reply: WorkerReply; recycle: boolean }) => {
       settle(message.recycle)
@@ -113,6 +159,7 @@ function run(worker: Worker, source: string, timeoutMs: number): Promise<WorkerR
       reject(new ConfigError(`config took longer than ${timeoutMs} ms to evaluate`, "", 1))
     }, timeoutMs)
     worker.on("message", onMessage).on("error", onError).on("exit", onExit)
+    signal?.addEventListener("abort", onAbort, { once: true })
     try {
       worker.postMessage(source)
     } catch (error) {
