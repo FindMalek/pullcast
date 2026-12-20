@@ -156,6 +156,22 @@ test("sticky comment is created once, then edited in place across pages", async 
   )
 })
 
+test("a sticky comment edit that fails for another reason posts no second comment", async () => {
+  const mine = (comments: readonly IssueComment[]) =>
+    comments.find((comment) => comment.performed_via_github_app?.id === 4242) ?? null
+  const { client, apiCalls } = fakeGitHub([
+    (call) =>
+      call.method === "GET"
+        ? { body: [{ id: 31, body: "old", performed_via_github_app: { id: 4242 } }] }
+        : call.method === "PATCH"
+          ? { status: 422, body: { message: "Validation Failed" } }
+          : { status: 201, body: { id: 32 } },
+  ])
+
+  await assert.rejects(upsertComment(client, { repo, pr: 12, body: "new", findSticky: mine }))
+  assert.ok(!apiCalls().some((call) => call.method === "POST"))
+})
+
 test("a retried job reuses this App's check run and deployment instead of creating duplicates", async () => {
   const { client, apiCalls } = fakeGitHub([
     (call) =>

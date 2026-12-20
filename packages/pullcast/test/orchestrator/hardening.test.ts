@@ -1297,6 +1297,68 @@ test("a sticky comment that keeps failing stops being retried after ten tries", 
   assert.equal(posts, 10)
 })
 
+test("a write that keeps failing stops the comment sync after ten tries", async () => {
+  const h = setup({
+    routes: [
+      (call) =>
+        call.method !== "GET" && call.url.includes("/check-runs")
+          ? { status: 502, body: { message: "Bad Gateway" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  const mark = h.ghCalls.length
+  h.fake.drain()
+  await h.advance(7 * 24 * 3_600_000)
+  // The comment id is cached by now, so the sync shows only in its check-run writes.
+  const writes = h.ghCalls.slice(mark).filter((c) => c.method !== "GET" && c.url.includes("/check-runs"))
+  assert.equal(writes.length, 9)
+})
+
+test("a pr whose config reads as gone keeps its preview while the repo itself is not readable", async () => {
+  let lost = false
+  const h = setup({
+    configs: () => (lost ? null : config),
+    routes: [
+      (call) =>
+        lost && call.method === "GET" && call.url === "https://api.github.com/repos/acme/shop"
+          ? { status: 404, body: { message: "Not Found" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  lost = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.ok(!h.fake.calls.includes("teardown"))
+  assert.equal(h.fake.apps.size, 1)
+})
+
+test("a pr whose config is removed from a readable repo is torn down", async () => {
+  let removed = false
+  const h = setup({ configs: () => (removed ? null : config) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  removed = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.ok(h.fake.calls.includes("teardown"))
+  assert.match(row(h), /Torn down/)
+})
+
+test("a pr in a repo without a config costs no read of the repo", async () => {
+  const h = setup({ configs: () => null })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.ok(!h.ghCalls.some((c) => c.url === "https://api.github.com/repos/acme/shop"))
+})
+
 test("a config loader that throws leaves the live preview alone", async () => {
   const h = setup({
     configs: (at) => {

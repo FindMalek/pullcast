@@ -226,6 +226,18 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       .some((row) => row.teardown === 0 && row.sha === pr.headSha && RERUN.has(row.status))
   }
 
+  async function readable(repo: RepoCoords, signal: AbortSignal): Promise<boolean> {
+    try {
+      await options
+        .github(repo.installationId, signal)
+        .request("GET", `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`)
+      return true
+    } catch (error) {
+      if (error instanceof GitHubNotFoundError) return false
+      throw error
+    }
+  }
+
   async function onPullRequest(pr: PullRequestView, signal: AbortSignal, approvedSha?: string): Promise<void> {
     const key = [pr.repo.id, pr.number] as const
     const previous = store.pr(...key)
@@ -263,6 +275,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         connection = undefined
       }
       if (config && connection) skip = await skipFor(pr, config, approved === pr.headSha, signal)
+      // A missing config file and a repo the installation can no longer read are the same Not Found.
+      if (!config && store.apps(...key).some((row) => row.teardown === 0) && !(await readable(pr.repo, signal))) {
+        log.warn("repo not readable; previews kept", { repo: pr.repo.id, pr: pr.number })
+        return
+      }
     }
 
     const touched = transaction(db, () => {
@@ -994,8 +1011,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     const failures = (store.pr(repoId, number)?.sync_failures ?? 0) + 1
     store.syncFailures(repoId, number, failures)
-    // Outbox writes count their own tries; only a comment that keeps failing stops the retries.
-    if (error !== undefined && failures >= (refused(error) ? REFUSED_TRIES : WRITE_TRIES)) {
+    // Outbox writes count their own tries, but a pass that keeps failing for any reason stops the retries too.
+    if (failures >= (error !== undefined && refused(error) ? REFUSED_TRIES : WRITE_TRIES)) {
       // The next report for the PR tries once more; until then nothing is sent.
       log.warn("github writes keep failing; waiting for the next change", {
         repo: repoId,

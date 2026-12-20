@@ -41,6 +41,7 @@ function githubState() {
   const route = (call: Call) => {
     const path = call.url.startsWith(API) ? call.url.slice(API.length) : undefined
     if (path === undefined) return undefined
+    if (path === "" && call.method === "GET") return { body: { id: 77, full_name: "acme/shop" } }
     const body = call.body as Record<string, unknown>
     const m1 = /^\/issues\/(\d+)\/comments/.exec(path)
     if (m1) {
