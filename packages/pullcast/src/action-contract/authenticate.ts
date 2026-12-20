@@ -69,14 +69,22 @@ export async function verifyActionToken(
 }
 
 export async function checkActionClaims(claims: GithubOidcClaims, options: ActionAuthOptions): Promise<number> {
-  if (!/^[1-9]\d{0,15}$/.test(claims.repository_id)) mismatch("repository_id is not a GitHub id")
   const repositoryId = Number(claims.repository_id)
+  if (!/^[1-9]\d{0,15}$/.test(claims.repository_id) || !Number.isSafeInteger(repositoryId)) {
+    mismatch("repository_id is not a GitHub id")
+  }
   if (!(await options.lookup.isInstalled(repositoryId))) {
     throw new ActionContractError("repo_not_installed", "repository is not installed on this instance")
   }
   if (claims.event_name === "pull_request") return repositoryId
   if (claims.event_name === "pull_request_target") {
-    if (await options.lookup.allowsPullRequestTarget?.(repositoryId)) return repositoryId
+    let allowed: unknown
+    try {
+      allowed = await options.lookup.allowsPullRequestTarget?.(repositoryId)
+    } catch {
+      mismatch("could not check whether pull_request_target is enabled")
+    }
+    if (allowed === true) return repositoryId
     mismatch("pull_request_target is not enabled for this repository")
   }
   mismatch("event_name must be pull_request")
