@@ -271,8 +271,9 @@ test("reads multi-line flow lists and refuses YAML it does not understand", asyn
   assert.match(anchored.warnings[0] ?? "", /pnpm-workspace.yaml packages not read/)
 })
 
-test("hostile globs finish quickly", { timeout: 2000 }, async () => {
+test("hostile globs finish quickly", async () => {
   const name = "a".repeat(250)
+  const started = performance.now()
   const result = await discoverApps(
     memoryFs({
       "pnpm-workspace.yaml": `packages:\n  - "${Array(60).fill("**").join("/")}/zzz"\n  - "p/${"*a".repeat(12)}*b"\n`,
@@ -281,6 +282,7 @@ test("hostile globs finish quickly", { timeout: 2000 }, async () => {
     }),
   )
   assert.deepEqual(result.apps, [])
+  assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
 })
 
 test("caps the suggested config and never writes a refused key", async () => {
@@ -523,14 +525,16 @@ const workspace = (patterns: string[]) => `packages:\n${patterns.map((p) => `  -
 const dirs = async (files: Record<string, string>, patterns: string[]) =>
   (await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": workspace(patterns) }))).apps.map((a) => a.dir)
 
-test("a huge unreadable negation can't stall discovery", { timeout: 5000 }, async () => {
+test("a huge unreadable negation can't stall discovery", async () => {
   const positives = Array.from({ length: 99 }, (_, i) => `*${"a".repeat(62)}b/x${i}`)
   const big = "a".repeat(1_000_000)
   for (const patterns of [
     [...positives, `!${big}/{x}`],
     [...positives, "apps/*", `!${big}/{x}`],
   ]) {
+    const started = performance.now()
     assert.deepEqual(await dirs({ "apps/web/package.json": nextApp("web") }, patterns), [])
+    assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
   }
 })
 
@@ -595,11 +599,10 @@ test("Next health follows the router's own folder rules", async () => {
   assert.equal(await health({ "app/docs/page.mdx": "" }), "/docs")
 })
 
-test("when checking where unread negations reach runs out of budget, the patterns are dropped", {
-  timeout: 5000,
-}, async () => {
+test("when checking where unread negations reach runs out of budget, the patterns are dropped", async () => {
   const positives = Array.from({ length: 98 }, (_, i) => `*${"a".repeat(62)}b/x${i}`)
   const unread = Array.from({ length: 3800 }, () => `!${"a".repeat(255)}`)
+  const started = performance.now()
   const result = await discoverApps(
     memoryFs({
       "apps/web/package.json": nextApp("web"),
@@ -607,4 +610,41 @@ test("when checking where unread negations reach runs out of budget, the pattern
     }),
   )
   assert.deepEqual(result.apps, [])
+  assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
+})
+
+test("an over-cap negation with a wildcard drops the patterns under its literal start", async () => {
+  const files = { "apps/web/package.json": nextApp("web"), "sites/docs/package.json": nextApp("docs") }
+  const filler = Array.from({ length: 98 }, (_, i) => `none${i}/*`)
+  assert.deepEqual(await dirs(files, ["apps/*", "sites/*", ...filler, "!apps/*/legacy"]), ["sites/docs"])
+})
+
+test("an unreadable negation deeper than a pattern reaches doesn't drop it", async () => {
+  assert.deepEqual(await dirs({ "apps/web/package.json": nextApp("web") }, ["apps/*", "!apps/web/sub/{a,b}"]), [
+    "apps/web",
+  ])
+})
+
+test("Next health follows the page extensions the app builds", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  assert.equal(await health({ "pages/index.mdx": "" }), "/")
+  assert.equal(await health({ "pages/a.md": "", "pages/zz.tsx": "" }), "/zz")
+  assert.equal(await health({ "app/page.mjs": "", "app/page.cjs": "", "app/zz/page.tsx": "" }), "/zz")
+  assert.equal(await health({ "pages/a.d.mts": "", "pages/b.d.cts": "", "pages/zz.tsx": "" }), "/zz")
+  const custom = (config: string) => ({
+    "next.config.mjs": config,
+    "pages/about.page.tsx": "",
+    "pages/zz.tsx": "",
+  })
+  assert.equal(await health(custom('export default { pageExtensions: ["page.tsx", "page.ts"] }')), "/about")
+  assert.equal(await health(custom("export default { pageExtensions: exts }")), "/zz")
+  assert.equal(await health({ "pages/about.page.tsx": "" }), "/about.page")
+})
+
+test("Next health skips dot folders and only the top pages/api", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  assert.equal(await health({ "app/.x/page.tsx": "", "app/zz/page.tsx": "" }), "/zz")
+  assert.equal(await health({ "pages/docs/api/index.tsx": "" }), "/docs/api")
 })
