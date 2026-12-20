@@ -353,3 +353,34 @@ test("explicit railpack commands win over the package-derived ones", () => {
   })
   assert.equal(body.env, "RAILPACK_BUILD_CMD='pnpm --filter web... build'\nRAILPACK_START_CMD='node server.js'")
 })
+
+test("a dokploy call that hangs fails after its timeout, and a redirect is never followed", {
+  timeout: 5_000,
+}, async () => {
+  const seen: RequestInit[] = []
+  const hang = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    timeoutMs: 20,
+    fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+      seen.push(init ?? {})
+      return new Promise<Response>((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)),
+      )
+    }) as typeof fetch,
+  })
+  await assert.rejects(hang.get("project.all"), (error: Error) => {
+    assert.ok(error instanceof ProviderError)
+    assert.match(error.message, /no answer in 20 ms/)
+    return true
+  })
+  assert.equal(seen[0]?.redirect, "manual")
+
+  const moved = new DokployClient({
+    url: "https://dokploy.test",
+    apiKey: "k",
+    fetch: (async () =>
+      new Response(null, { status: 302, headers: { location: "https://evil.test/" } })) as typeof fetch,
+  })
+  await assert.rejects(moved.get("project.all"), /302 redirected/)
+})

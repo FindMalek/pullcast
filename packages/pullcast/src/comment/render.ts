@@ -17,6 +17,7 @@ const SKIP_LABELS = {
   cap: "preview limit reached",
   name: "app name must be a lowercase slug of at most 63 characters",
   provider: "provider isn't set up on this server",
+  denied: "repo isn't allowed on this server",
 } as const
 
 function statusLabel(app: CommentApp): string {
@@ -134,6 +135,9 @@ function render(state: CommentState, budget: Budget): string {
     parts.push([sha && `Commit ${sha}`, branch && `branch ${branch}`].filter(Boolean).join(" on "), "")
   }
 
+  if (state.configError) {
+    parts.push(`> \`pullcast.config.ts\` was refused: ${escapeText(state.configError.slice(0, 500))}`, "")
+  }
   if (apps.length > 0) {
     parts.push("| App | Status | Preview | Logs | Updated |", "| --- | --- | --- | --- | --- |")
     for (const app of apps) {

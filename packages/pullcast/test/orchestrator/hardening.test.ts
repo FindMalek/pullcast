@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { PreviewConfig } from "../../src/orchestrator/index.ts"
+import { type PreviewConfig, SpecError } from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import {
   type AppRef,
@@ -556,19 +556,39 @@ test("bot prs are skipped", async () => {
   assert.equal(h.fake.deploys.length, 0)
 })
 
-test("a connection outside the allowlist gets nothing, and a failing allowlist denies", async () => {
-  for (const allowConnection of [
-    () => false,
-    () => {
-      throw new Error("allowlist unreadable")
+test("a connection outside the allowlist gets nothing", async () => {
+  const h = setup({ allowConnection: () => false })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.equal(h.fake.apps.size, 0)
+  assert.equal(h.gh.comments.length, 0)
+})
+
+test("a failing allowlist holds the pr's previews and builds once it answers again", async () => {
+  let failing = true
+  const h = setup({
+    allowConnection: () => {
+      if (failing) throw new Error("allowlist unreadable")
+      return true
     },
-  ]) {
-    const h = setup({ allowConnection })
-    h.pr("opened", 12, sha(1))
-    await h.run()
-    assert.equal(h.fake.apps.size, 0)
-    assert.equal(h.gh.comments.length, 0)
-  }
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 0)
+  assert.match(row(h), /\| Skipped \(provider isn't set up on this server\) \|/)
+  assert.match(
+    String((h.gh.check("web", sha(1)) as { output?: { summary?: string } } | undefined)?.output?.summary ?? ""),
+    /allowlist failed/,
+  )
+
+  failing = false
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
 })
 
 test("a payload whose number, repo or state does not match its pull request is dropped", async () => {
@@ -1135,4 +1155,147 @@ test("a config loader that throws leaves the live preview alone", async () => {
   assert.ok(!h.fake.calls.includes("teardown"))
   assert.equal(h.fake.deploys.length, 1)
   assert.match(row(h), /\| Ready \|/)
+})
+
+test("a repo dropped from the allowlist builds nothing more, keeps what is live, and is torn down on close", async () => {
+  let allow = true
+  const two = { ...config, apps: { web: config.apps.web!, api: { ...config.apps.web!, port: 4000 } } }
+  const h = setup({ allowConnection: () => allow, configs: () => two })
+  h.pr("opened", 12, sha(1))
+  await h.runner.runOnce()
+  await h.runner.runOnce()
+  assert.equal(h.fake.deploys.length, 1, "web is in flight, api is queued")
+
+  allow = false
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.deploys.length, 1, "neither the queued app nor the new push builds")
+  const rows = h.db.prepare("SELECT app, status, skip_reason FROM preview_apps ORDER BY app").all()
+  assert.deepEqual(
+    rows.map((r) => ({ ...r })),
+    [
+      { app: "api", status: "skipped", skip_reason: "denied" },
+      { app: "web", status: "skipped", skip_reason: "denied" },
+    ],
+  )
+
+  h.pr("closed", 12, sha(2))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.equal(h.fake.apps.size, 0)
+})
+
+test("a pr closed and reopened while its provider is away is not torn down when the provider returns", async () => {
+  const fake = new FakeProvider()
+  const live: Record<string, { adapter: FakeProvider; domain: string }> = {
+    keep: { adapter: fake, domain: "preview.test" },
+  }
+  const h = setup({ connections: live })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  delete live.keep
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  h.pr("reopened", 12, sha(1))
+  await h.run()
+  live.keep = { adapter: fake, domain: "preview.test" }
+  h.orchestrator.resume()
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.equal(fake.apps.size, 1)
+  assert.ok(!fake.calls.includes("teardown"))
+})
+
+test("a pr closed while its provider is away is torn down once the provider is back", async () => {
+  const fake = new FakeProvider()
+  const live: Record<string, { adapter: FakeProvider; domain: string }> = {
+    keep: { adapter: fake, domain: "preview.test" },
+  }
+  const h = setup({ connections: live })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  delete live.keep
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  assert.equal(fake.apps.size, 1)
+  live.keep = { adapter: fake, domain: "preview.test" }
+  await h.advance(120_000)
+  assert.equal(fake.apps.size, 0)
+})
+
+test("a config the repo got wrong is reported on the pr once, and the live preview stays", async () => {
+  const h = setup({
+    configs: (at) => {
+      if (at === sha(2)) throw new SpecError("apps.web.protect: protect (basic auth) is not supported yet (line 1)")
+      return config
+    },
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.equal(h.configLoads.filter((at) => at === sha(2)).length, 1, "not retried")
+  assert.match(h.comment(), /`pullcast.config.ts` was refused: apps\.web\.protect/)
+  assert.match(row(h), /\| Ready \|/)
+  const check = h.gh.check("pullcast.config.ts", sha(2))
+  assert.equal(check?.conclusion, "failure")
+  assert.equal(h.fake.apps.size, 1)
+  assert.equal(h.gh.deployments.filter((d) => d.environment.includes("pullcast.config.ts")).length, 0)
+
+  h.pr("synchronize", 12, sha(3))
+  await h.run()
+  assert.doesNotMatch(h.comment(), /was refused/)
+})
+
+test("a build in flight when its pr is closed and reopened while the provider is away still goes live", async () => {
+  const fake = new FakeProvider()
+  const live: Record<string, { adapter: FakeProvider; domain: string }> = {
+    keep: { adapter: fake, domain: "preview.test" },
+  }
+  const h = setup({ connections: live })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.equal(fake.deploys.length, 1)
+  delete live.keep
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  h.pr("reopened", 12, sha(1))
+  await h.run()
+  live.keep = { adapter: fake, domain: "preview.test" }
+  fake.drain()
+  await h.advance(120_000)
+  assert.equal(fake.apps.size, 1)
+  assert.ok(!fake.calls.includes("teardown"))
+  assert.match(row(h), /\| Ready \|/)
+})
+
+test("a build in flight is not put live when the pr comes back on another commit while the provider is away", async () => {
+  const fake = new FakeProvider()
+  const live: Record<string, { adapter: FakeProvider; domain: string }> = {
+    keep: { adapter: fake, domain: "preview.test" },
+  }
+  const h = setup({ connections: live })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  delete live.keep
+  h.pr("closed", 12, sha(1))
+  await h.run()
+  h.pr("reopened", 12, sha(2))
+  await h.run()
+  live.keep = { adapter: fake, domain: "preview.test" }
+  fake.drain()
+  await h.advance(120_000)
+  assert.notEqual(h.gh.check("web", sha(1))?.conclusion, "success")
 })

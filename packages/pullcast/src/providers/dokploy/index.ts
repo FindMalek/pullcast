@@ -43,6 +43,8 @@ export interface DokployOptions {
   serverId?: string
   fetch?: typeof fetch
   rateLimitRetries?: number
+  /** Longest one API call may take; default 30 s. */
+  timeoutMs?: number
   WebSocket?: WebSocketWithHeaders
   railpackVersion?: string
   domain?: Partial<DomainSettings>

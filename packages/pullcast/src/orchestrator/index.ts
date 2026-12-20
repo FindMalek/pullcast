@@ -55,6 +55,8 @@ const BUSY_RETRY_MS = 30_000
 const REFUSED_TRIES = 3
 const WRITE_TRIES = 10
 const MAX_DETAIL_BYTES = 60_000
+/** Check run for a refused `pullcast.config.ts`; never an app name, which has no dots. */
+const CONFIG_CHECK = "pullcast.config.ts"
 const WRITE_PERMISSIONS = new Set(["admin", "maintain", "write"])
 const FORK_WARNING = "approved fork commit: it builds with the base config's env and secrets"
 /** Redelivering the webhook of a commit whose build ended in one of these builds it again. */
@@ -109,6 +111,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   const { db, jobs, log } = options
   const now = options.now ?? Date.now
   const pollMs = options.pollMs ?? 5_000
+  const connectionRetryMs = options.connectionRetryMs ?? 60_000
   const debounceMs = options.commentDebounceMs ?? 2_000
   const lostAfterMs = options.lostAfterMs ?? 30 * 60_000
   const stuckAfterMs = options.stuckAfterMs ?? 60 * 60_000
@@ -183,12 +186,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     return null
   }
 
-  function allowed(connection: string, repo: RepoCoords): boolean {
+  /** `undefined` when the allowlist itself failed: that says nothing about the repo, so its previews are held. */
+  function allowed(connection: string, repo: RepoCoords): boolean | undefined {
     try {
       return options.allowConnection?.(connection, repo) ?? true
     } catch (error) {
-      log.error("connection allowlist failed; denying", { repo: repo.id, connection, error: String(error) })
-      return false
+      log.error("connection allowlist failed; holding", { repo: repo.id, connection, error: String(error) })
+      return undefined
     }
   }
 
@@ -231,6 +235,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       seen,
       // GitHub's clock, the one a deploy command's `created_at` is on: this server's clock may be behind it.
       head_at: previous?.head_sha === pr.headSha ? previous.head_at : pr.updatedAt,
+      config_error: null as string | null,
     }
 
     let config: PreviewConfig | null = null
@@ -240,13 +245,24 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     // A repo outside the allowlist hears nothing from this server, but its existing previews are not torn down.
     let denied = false
     if (pr.open) {
-      config = await options.config.load(pr.repo, pr.fork ? pr.baseSha : pr.headSha, signal)
+      try {
+        config = await options.config.load(pr.repo, pr.fork ? pr.baseSha : pr.headSha, signal)
+      } catch (error) {
+        // A config that will never load is the PR's to fix: it hears why, and its previews stay as they are.
+        if (!(error instanceof SpecError)) throw error
+        prRow.config_error = capBytes(error.message.replace(IP_ADDRESS, "[address]"), MAX_DETAIL_BYTES)
+        log.info("pullcast.config.ts refused", { repo: pr.repo.id, pr: pr.number, error: prRow.config_error })
+      }
       connection = config ? options.connection(config.provider) : undefined
       if (config && !connection) {
         log.warn("config names an unknown connection", { repo: pr.repo.id })
         held = `provider \`${config.provider}\` isn't set up on this server`
       }
-      if (config && connection && !allowed(config.provider, pr.repo)) {
+      const allow = config && connection ? allowed(config.provider, pr.repo) : true
+      if (config && allow === undefined) {
+        held = "the connection allowlist failed on this server"
+        connection = undefined
+      } else if (config && !allow) {
         log.warn("connection not allowed for this repo", { repo: pr.repo.id, provider: config.provider })
         connection = undefined
         denied = true
@@ -258,7 +274,19 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (handled(pr, seen)) return []
       store.savePr(prRow)
       const existing = store.apps(...key)
-      if (config && denied) return markForTeardown(existing.filter((row) => !Object.hasOwn(config!.apps, row.app)))
+      if (prRow.config_error !== null) {
+        store.report({
+          repo_id: pr.repo.id,
+          pr_number: pr.number,
+          app: CONFIG_CHECK,
+          sha: pr.headSha,
+          status: "failed",
+          url: null,
+          detail: prRow.config_error,
+        })
+        return []
+      }
+      if (config && denied) return deny(existing, config)
       if (config && held) return hold(pr, config, existing, held)
       if (!config || !connection) return markForTeardown(existing)
       const names = Object.keys(config.apps)
@@ -309,12 +337,38 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       }
       const waiting = unsubmitted(row)
       if (waiting && waiting !== pr.headSha) report(row, waiting, "superseded")
+      // A close during the hold marked the row; the PR is open again, so nothing is torn down when the provider returns.
       if (row.flight === null) {
-        store.update(row, { target_sha: null, status: "skipped", skip_reason: "provider", retry_at: null }, true)
+        store.update(
+          row,
+          { teardown: 0, target_sha: null, status: "skipped", skip_reason: "provider", retry_at: null },
+          true,
+        )
+      } else if (row.teardown === 1) {
+        // The build of the head that was running at the close is what the reopened PR wants again.
+        store.update(row, { teardown: 0, target_sha: row.flight.sha === pr.headSha ? pr.headSha : null }, true)
       }
       report(row, pr.headSha, "skipped", detail)
     }
     return stale
+  }
+
+  /**
+   * The allowlist refuses the repo. Nothing new is built and work not yet live is dropped, quietly, since a refused
+   * repo hears nothing from this server; live previews stay until the PR closes or the app leaves the config.
+   */
+  function deny(existing: AppRow[], config: PreviewConfig): string[] {
+    const touched = markForTeardown(existing.filter((row) => !Object.hasOwn(config.apps, row.app)))
+    for (const row of existing) {
+      if (row.teardown === 1 || row.target_sha === null) continue
+      const patch =
+        row.flight === null
+          ? { target_sha: null, status: "skipped" as AppStatus, skip_reason: "denied" as const, retry_at: null }
+          : { target_sha: null, skip_reason: "denied" as const }
+      store.update(row, patch, true)
+      touched.push(row.connection)
+    }
+    return touched
   }
 
   function markForTeardown(rows: AppRow[]): string[] {
@@ -449,7 +503,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   async function tick(name: string, signal: AbortSignal): Promise<void> {
     const connection = options.connection(name)
     if (!connection) {
-      log.error("tick for an unknown connection", { connection: name })
+      // Down or misconfigured for now: closed PRs and builds in flight still need it, so it is tried again later.
+      log.warn("tick for a connection that isn't set up; retrying later", { connection: name })
+      if (nextTick(name) !== null && !signal.aborted) tickSoon(name, connectionRetryMs)
       return
     }
     // A successor exists before any provider call: a tick that hangs past its job timeout never ends the chain.
@@ -932,7 +988,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
 
     const rows = store.apps(repoId, number)
-    if (rows.length > 0) {
+    if (rows.length > 0 || pr.config_error !== null) {
       const apps = rows.map((row): CommentApp => {
         const app: CommentApp = { name: row.app, status: row.status, updatedAt: new Date(row.updated_at).toISOString() }
         const position = row.status === "queued" ? queuePosition(row) : undefined
@@ -944,7 +1000,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       await upsertComment<IssueComment>(client, {
         repo,
         pr: number,
-        body: renderComment({ version: 1, sha: pr.head_sha, branch: pr.branch, apps }),
+        body: renderComment({
+          version: 1,
+          sha: pr.head_sha,
+          branch: pr.branch,
+          apps,
+          ...(pr.config_error === null ? {} : { configError: pr.config_error }),
+        }),
         findSticky: (comments) => findStickyComment(comments, client.appId),
       })
     }
@@ -969,7 +1031,12 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       for (const deploymentId of store.deployments(repoId, number, entry.app)) {
         await setDeploymentStatus(client, { repo, deploymentId, status })
       }
-    } else if (status !== "queued" && status !== "skipped" && (status !== "superseded" || known?.deployment_id)) {
+    } else if (
+      entry.app !== CONFIG_CHECK &&
+      status !== "queued" &&
+      status !== "skipped" &&
+      (status !== "superseded" || known?.deployment_id)
+    ) {
       const deploymentId =
         known?.deployment_id ?? (await createDeployment(client, { repo, sha: entry.sha, app: entry.app }))
       store.saveObjects(repoId, number, entry.app, entry.sha, { deployment_id: deploymentId })

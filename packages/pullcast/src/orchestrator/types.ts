@@ -71,6 +71,8 @@ export interface OrchestratorOptions {
   probeOptions?: Partial<ProbeHealthOptions>
   now?: () => number
   pollMs?: number
+  /** How soon a connection that isn't set up (provider down, bad key) is tried again while it has work. */
+  connectionRetryMs?: number
   commentDebounceMs?: number
   /** A submitted build with no provider trace for this long is `lost`; spec minimum 30 min. */
   lostAfterMs?: number

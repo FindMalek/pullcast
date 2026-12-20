@@ -61,6 +61,8 @@ export function orchestratorConfig(config: SchemaConfig): PreviewConfig {
   for (const [name, app] of Object.entries(config.apps)) {
     if (app.build.kind === "railpack")
       throw new ConfigError("railpack builds are not supported yet", `apps.${name}.build`, 1)
+    // Dropping it would put a private repo's preview on the open internet.
+    if (app.protect) throw new ConfigError("protect (basic auth) is not supported yet", `apps.${name}.protect`, 1)
     const env: AppConfig["env"] = {}
     for (const [key, value] of Object.entries(app.env)) {
       env[key] = value.kind === "plain" ? value.template : { secret: value.name, buildArg: value.buildArg }
@@ -78,6 +80,25 @@ export function orchestratorConfig(config: SchemaConfig): PreviewConfig {
     }
   }
   return { provider: config.provider, skip: config.skip, apps }
+}
+
+const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
+
+/** The preview env vars, checked at startup so a typo fails the boot instead of every PR. */
+export function previewEnv(env: NodeJS.ProcessEnv): { connection: string; domain?: string; serverId?: string } {
+  const connection = env.PULLCAST_CONNECTION || "dokploy"
+  if (!CONNECTION_NAME.test(connection)) {
+    throw new Error(`PULLCAST_CONNECTION must be a lowercase name like dokploy, got ${JSON.stringify(connection)}`)
+  }
+  const domain = env.PULLCAST_PREVIEW_DOMAIN?.toLowerCase() || undefined
+  if (domain !== undefined && !HOSTNAME.test(domain)) {
+    throw new Error(
+      `PULLCAST_PREVIEW_DOMAIN must be a bare hostname like preview.example.com (no scheme, wildcard, port or slash), got ${JSON.stringify(env.PULLCAST_PREVIEW_DOMAIN)}`,
+    )
+  }
+  const serverId = env.PULLCAST_DOKPLOY_SERVER_ID || undefined
+  return { connection, ...(domain ? { domain } : {}), ...(serverId ? { serverId } : {}) }
 }
 
 /** The instance's own Dokploy project, created on first use, and its default environment. */
@@ -100,9 +121,7 @@ async function dokployProject(client: DokployClient, name: string, signal: Abort
 export function createPreviewService(options: PreviewServiceOptions): PreviewService {
   const { secrets, env, log } = options
   const doFetch = options.fetch ?? fetch
-  const connectionName = env.PULLCAST_CONNECTION || "dokploy"
-  const domain = env.PULLCAST_PREVIEW_DOMAIN || undefined
-  const serverId = env.PULLCAST_DOKPLOY_SERVER_ID || undefined
+  const { connection: connectionName, domain, serverId } = previewEnv(env)
 
   let github: { key: string; app: GitHubApp } | undefined
   function githubApp(): GitHubApp {
@@ -118,15 +137,27 @@ export function createPreviewService(options: PreviewServiceOptions): PreviewSer
     githubApp().installation(installationId, signal)
 
   let dokploy: { key: string; adapter: DokployProvider } | undefined
+  /**
+   * Follows what /admin stored. A failure (Dokploy down, a mistyped key) never fails the job: the last good adapter
+   * keeps serving, or the connection stays unset and the orchestrator holds and retries.
+   */
   async function refreshDokploy(signal: AbortSignal): Promise<void> {
     const { url, apiKey } = readProvider(secrets)
     if (!url || !apiKey || !domain) return
     const key = [url, apiKey, serverId ?? ""].join("\n")
     if (dokploy?.key === key) return
     const base = { url, apiKey, fetch: doFetch, ...(serverId ? { serverId } : {}), ...options.dokploy }
-    const project = await dokployProject(new DokployClient(base), `pullcast-${instance}`, signal)
-    dokploy = { key, adapter: new DokployProvider({ ...base, ...project }) }
-    log.info("dokploy connection ready", { url, projectId: project.projectId })
+    try {
+      const project = await dokployProject(new DokployClient(base), `pullcast-${instance}`, signal)
+      dokploy = { key, adapter: new DokployProvider({ ...base, ...project }) }
+      log.info("dokploy connection ready", { url, projectId: project.projectId })
+    } catch (error) {
+      if (signal.aborted) throw error
+      log.warn(dokploy ? "dokploy connection not updated; keeping the last one" : "dokploy connection not ready", {
+        url,
+        error: String(error),
+      })
+    }
   }
 
   function adapter(name: string): ProviderAdapter | undefined {
@@ -137,8 +168,14 @@ export function createPreviewService(options: PreviewServiceOptions): PreviewSer
   const loader = createConfigLoader({ github: client })
   const config: ConfigLoader = {
     async load(repo, sha, signal) {
-      const loaded = await loader.load(repo, sha, signal)
-      return loaded && orchestratorConfig(loaded)
+      try {
+        const loaded = await loader.load(repo, sha, signal)
+        return loaded && orchestratorConfig(loaded)
+      } catch (error) {
+        // Retrying a config the repo got wrong changes nothing; the PR is told instead.
+        if (error instanceof ConfigError) throw new SpecError(error.message)
+        throw error
+      }
     },
   }
   const orchestrator = createOrchestrator({

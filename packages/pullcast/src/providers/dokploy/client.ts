@@ -24,6 +24,8 @@ export interface DokployClientOptions {
   /** Retries after a 429, waiting what `Retry-After` asks (capped at 30 s), before giving up with `RateLimitedError`. */
   rateLimitRetries?: number
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** Longest one request may take before it fails. Uploads are bounded by their caller instead. */
+  timeoutMs?: number
 }
 
 const MAX_RETRY_WAIT_MS = 30_000
@@ -45,6 +47,7 @@ export class DokployClient {
   private readonly fetch: typeof fetch
   private readonly rateLimitRetries: number
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
+  private readonly timeoutMs: number
 
   constructor(options: DokployClientOptions) {
     this.base = new URL(options.url.endsWith("/") ? options.url : `${options.url}/`)
@@ -52,6 +55,7 @@ export class DokployClient {
     this.fetch = options.fetch ?? globalThis.fetch
     this.rateLimitRetries = options.rateLimitRetries ?? 3
     this.sleep = options.sleep ?? ((ms, signal) => sleep(ms, undefined, signal ? { signal } : {}))
+    this.timeoutMs = options.timeoutMs ?? 30_000
   }
 
   get<T>(procedure: string, query: Query = {}, signal?: AbortSignal): Promise<T> {
@@ -76,11 +80,12 @@ export class DokployClient {
     form.set("zip", new Blob([archive as Uint8Array<ArrayBuffer>], { type: "application/zip" }), "source.zip")
     // Dokploy answers 411 to a chunked body; Node's fetch sends a FormData of Blobs with its Content-Length.
     try {
-      await this.send("application.dropDeployment", new URL("api/application.dropDeployment", this.base), {
-        method: "POST",
-        body: form,
-        ...(signal ? { signal } : {}),
-      })
+      await this.send(
+        "application.dropDeployment",
+        new URL("api/application.dropDeployment", this.base),
+        { method: "POST", body: form, ...(signal ? { signal } : {}) },
+        null,
+      )
     } catch (error) {
       if (error instanceof DokployHttpError && error.status === 413)
         throw new ArchiveTooLargeError(archive.length, limit)
@@ -88,10 +93,15 @@ export class DokployClient {
     }
   }
 
-  private async send<T>(procedure: string, url: URL, init: RequestInit): Promise<T> {
+  private async send<T>(
+    procedure: string,
+    url: URL,
+    init: RequestInit,
+    timeoutMs: number | null = this.timeoutMs,
+  ): Promise<T> {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await this.sendOnce<T>(procedure, url, init)
+        return await this.sendOnce<T>(procedure, url, init, timeoutMs)
       } catch (error) {
         if (!(error instanceof RateLimitedError) || attempt >= this.rateLimitRetries) throw error
         const wait = Math.min(error.retryAfterMs ?? 1000, MAX_RETRY_WAIT_MS)
@@ -100,18 +110,27 @@ export class DokployClient {
     }
   }
 
-  private async sendOnce<T>(procedure: string, url: URL, init: RequestInit): Promise<T> {
+  private async sendOnce<T>(procedure: string, url: URL, init: RequestInit, timeoutMs: number | null): Promise<T> {
+    const timeout = timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs)
+    const signals = [init.signal, timeout].filter((s): s is AbortSignal => s !== undefined && s !== null)
+    const signal = signals.length > 0 ? AbortSignal.any(signals) : undefined
     let res: Response
+    let text: string
     try {
       res = await this.fetch(url, {
         ...init,
+        ...(signal ? { signal } : {}),
+        // A redirect would replay the API key to wherever the panel points; it is an error instead.
+        redirect: "manual",
         headers: { ...(init.headers as Record<string, string>), "x-api-key": this.apiKey, accept: "application/json" },
       })
+      text = await res.text()
     } catch (error) {
-      if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) throw error
+      if (init.signal?.aborted) throw error
+      if (timeout?.aborted)
+        throw new ProviderError(`dokploy ${procedure}: no answer in ${timeoutMs} ms`, { cause: error })
       throw new ProviderError(`dokploy ${procedure}: request failed`, { cause: error })
     }
-    const text = await res.text()
     if (res.ok) {
       if (!text) return undefined as T
       try {
@@ -121,6 +140,13 @@ export class DokployClient {
           cause: error,
         })
       }
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw new DokployHttpError(
+        procedure,
+        res.status,
+        "redirected; set the Dokploy URL to the address the panel answers on",
+      )
     }
     const message = errorMessage(text) || res.statusText
     if (res.status === 401 || res.status === 403) {

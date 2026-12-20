@@ -38,7 +38,7 @@ The app name becomes part of the preview host (`web-<repo>-pr<n>`): lowercase le
 | `hooks` | `Hooks` | none | HTTP requests after deploy and before teardown (M2). See [Hooks](/docs/hooks). |
 | `fields` | `Field[]` | `[]` | Extra rows in the comment. See [Fields](/docs/fields). |
 | `plugins` | `Plugin[]` | `[]` | See [Plugins](/docs/plugins). |
-| `protect` | `boolean` | `false` | Put the preview behind basic auth; credentials show on the log page (M2). |
+| `protect` | `boolean` | `false` | Put the preview behind basic auth; credentials show on the log page (M2). Not supported yet: a config that sets it is refused on the PR. |
 
 ## Builds
 

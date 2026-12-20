@@ -14,7 +14,17 @@ export const APP_STATUSES = [
 
 export type AppStatus = (typeof APP_STATUSES)[number]
 
-export const SKIP_REASONS = ["fork", "draft", "bot", "paths", "dependency", "cap", "name", "provider"] as const
+export const SKIP_REASONS = [
+  "fork",
+  "draft",
+  "bot",
+  "paths",
+  "dependency",
+  "cap",
+  "name",
+  "provider",
+  "denied",
+] as const
 
 export type SkipReason = (typeof SKIP_REASONS)[number]
 
@@ -40,6 +50,8 @@ export interface CommentState {
   sha?: string
   branch?: string
   apps: CommentApp[]
+  /** Why the head's `pullcast.config.ts` was refused. */
+  configError?: string
 }
 
 export interface IssueComment {
