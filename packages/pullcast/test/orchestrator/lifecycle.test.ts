@@ -498,3 +498,37 @@ test("a fork pr reopened after its rows were pruned needs a new /pullcast deploy
   assert.equal(h.fake.deploys.length, 1)
   assert.match(h.comment(), /\| web \| Skipped \(fork\) \|/)
 })
+
+const gitOf = (h: ReturnType<typeof setup>) => [...h.fake.apps.values()].map((a) => a.spec.git)
+
+test("a git-building provider is told to clone the base repo at the PR's base branch", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { base: "develop" })
+  await h.run()
+  assert.deepEqual(gitOf(h), [{ repository: "acme/shop", branch: "develop" }])
+})
+
+test("an approved fork clones the base repo, not the fork, and its head is built by sha", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.clock.now += 1000
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: {
+      body: "/pullcast deploy",
+      user: { login: "maintainer" },
+      created_at: new Date(h.clock.now).toISOString(),
+    },
+    repository,
+    installation: { id: 5 },
+  })
+  await h.run()
+  assert.deepEqual(gitOf(h), [{ repository: "acme/shop", branch: "main" }])
+  assert.deepEqual(
+    h.fake.deploys.map((d) => d.sha),
+    [sha(1)],
+  )
+})
