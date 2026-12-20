@@ -36,6 +36,11 @@ export interface AppSpec extends InstanceTag, AppKey {
   healthCheck?: string | false
   /** Basic auth in front of the preview host; the probe sends the same credentials. */
   protect?: { username: string; password: string }
+  /**
+   * Where a provider that builds from git (Coolify) clones from: `owner/name` and a branch that exists in it, such as
+   * the PR's base branch. The commit is fetched by SHA, so a fork's head works too. Archive-upload providers ignore it.
+   */
+  git?: { repository: string; branch: string }
 }
 
 export interface AppRef extends InstanceTag, AppKey {

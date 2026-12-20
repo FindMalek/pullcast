@@ -29,6 +29,8 @@ export interface StoredSpec {
   host: string
   /** The connection the config asks for; differs from the row's while the app moves off its old provider. */
   connection?: string
+  /** `AppSpec.git`; absent on rows stored before it existed, which archive-upload providers never read. */
+  git?: { repository: string; branch: string }
 }
 
 /**
