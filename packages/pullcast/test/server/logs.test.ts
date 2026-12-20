@@ -436,6 +436,7 @@ test("a store over the total cap is pruned when the service starts", async () =>
   markDone(first, "web", "api", "docs")
   first.service.close()
   setup({ db: first.db, limits: { bytesTotal: PER_BUILD } })
+  await tick()
   assert.deepEqual(apps(first), ["docs"])
 })
 
@@ -484,6 +485,77 @@ test("a database made before auto_vacuum gets one VACUUM at its first prune", as
   h.clock.now = T0 + LINK_LIFETIME_MS + 1
   assert.equal(h.service.prune(), 1)
   assert.equal(mode(), 2)
+})
+
+/** A database made before auto_vacuum was set, whose full VACUUM fails like on a full disk. */
+function diskFull(t: { after: (fn: () => void) => void }, legacy = true) {
+  const dir = mkdtempSync(join(tmpdir(), "pullcast-vacuum-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, "pullcast.db")
+  if (legacy) {
+    const old = new DatabaseSync(file)
+    old.exec("CREATE TABLE legacy (a)")
+    old.close()
+  }
+  const real = openDatabase(file)
+  t.after(() => real.close())
+  const state = { vacuums: 0 }
+  const db = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "exec") {
+        return (sql: string) => {
+          if (/^\s*VACUUM\b/i.test(sql)) {
+            state.vacuums++
+            throw new Error("database or disk is full")
+          }
+          return target.exec(sql)
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === "function" ? value.bind(target) : value
+    },
+  })
+  return { db, state }
+}
+
+test("a full VACUUM that failed is retried by the hourly or startup prune, not at every build end", (t) => {
+  const { db, state } = diskFull(t)
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  const finish = (app: string) => h.service.finished(h.build(app))
+  finish("web")
+  h.clock.now += LINK_LIFETIME_MS + 1
+  finish("api")
+  assert.equal(state.vacuums, 1, "the build end that pruned web tried once")
+  h.clock.now += LINK_LIFETIME_MS + 1
+  finish("docs")
+  assert.equal(state.vacuums, 1, "the next build end only drops pages")
+  h.clock.now += LINK_LIFETIME_MS + 1
+  assert.throws(() => h.service.prune(), /disk is full/)
+  assert.equal(state.vacuums, 2)
+})
+
+test("once auto_vacuum is incremental, pruning never runs a full VACUUM", (t) => {
+  const { db, state } = diskFull(t, false)
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  h.service.finished(h.build("web"))
+  h.clock.now += LINK_LIFETIME_MS + 1
+  assert.equal(h.service.prune(), 1)
+  assert.equal(state.vacuums, 0)
+})
+
+test("the startup prune runs after start-up returns, so a legacy VACUUM never delays listening", async (t) => {
+  const { db, state } = diskFull(t)
+  const first = setup({ db, adapter: () => () => undefined })
+  first.service.finished(first.build("web"))
+  first.service.close()
+  db.prepare("UPDATE build_logs SET created_at = 0").run()
+  const h = setup({ db, adapter: () => () => undefined })
+  t.after(() => h.service.close())
+  assert.equal(state.vacuums, 0)
+  await delay(5)
+  assert.equal(state.vacuums, 1)
 })
 
 test("a log collector that cannot start still serves the stream and frees its slots", async () => {

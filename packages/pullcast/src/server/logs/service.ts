@@ -178,6 +178,7 @@ export function createLogService(options: LogServiceOptions): LogService {
   const streamsByBuild = new Map<number, number>()
   let streams = 0
   let closed = false
+  let vacuumFailed = false
 
   const row = (id: number) => q.byId.get(id) as BuildRow | undefined
   const wake = (id: number) => {
@@ -195,7 +196,7 @@ export function createLogService(options: LogServiceOptions): LogService {
   function markDone(id: number): void {
     q.done.run(id)
     wake(id)
-    safePrune()
+    safePrune(false)
   }
 
   /** Reads the provider's log into the store; on a restart it skips the lines already read. */
@@ -535,8 +536,11 @@ export function createLogService(options: LogServiceOptions): LogService {
     })
   }
 
-  /** Drops logs past the retention, then the oldest finished builds until the store fits `bytesTotal`, and frees the pages. */
-  function prune(): number {
+  /**
+   * Drops logs past the retention, then the oldest finished builds until the store fits `bytesTotal`, and frees the pages.
+   * A full VACUUM that failed (disk full) is tried again only by a `full` prune: startup, hourly, or a direct call.
+   */
+  function prune(full = true): number {
     const ids = (q.expired.all(now() - limits.retentionMs) as { id: number }[]).map((r) => r.id)
     let total = (q.totalBytes.get() as { bytes: number }).bytes
     for (const id of ids) total -= row(id)?.bytes ?? 0
@@ -554,29 +558,33 @@ export function createLogService(options: LogServiceOptions): LogService {
       q.remove.run(id)
       wake(id)
     }
-    if (ids.length > 0) reclaim()
+    if (ids.length > 0) reclaim(full)
     return ids.length
   }
 
   /** Returns freed pages to the filesystem; a database made before auto_vacuum was set gets one full VACUUM. */
-  function reclaim(): void {
+  function reclaim(full: boolean): void {
     const mode = (db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum
     if (mode === 2) db.exec("PRAGMA incremental_vacuum")
-    else {
+    else if (full || !vacuumFailed) {
       db.exec("PRAGMA auto_vacuum = INCREMENTAL")
+      vacuumFailed = true
       db.exec("VACUUM")
+      vacuumFailed = false
     }
   }
 
-  function safePrune(): void {
+  function safePrune(full = true): void {
     try {
-      prune()
+      prune(full)
     } catch (error) {
       log.warn("log prune failed", { error })
     }
   }
 
-  safePrune()
+  // After start-up returns, so a legacy database's one full VACUUM never holds the port closed.
+  const startup = setImmediate(safePrune)
+  startup.unref()
   const pruner = setInterval(safePrune, 60 * 60 * 1000)
   pruner.unref()
 
@@ -588,6 +596,7 @@ export function createLogService(options: LogServiceOptions): LogService {
     prune,
     close() {
       closed = true
+      clearImmediate(startup)
       clearInterval(pruner)
       for (const timer of graceTimers.values()) clearTimeout(timer)
       for (const controller of collectors.values()) controller.abort(new Error("server closing"))

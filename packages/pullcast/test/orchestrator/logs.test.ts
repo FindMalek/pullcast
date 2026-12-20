@@ -198,3 +198,44 @@ test("a /pullcast deploy delivery that still says private doesn't reopen links o
   await h.run()
   assert.deepEqual(privateFlags(h), [0])
 })
+
+test("a repo going public loses its log links even while GitHub can't confirm it", async () => {
+  let down = false
+  const h = setup({
+    private: true,
+    logs: realLogs,
+    routes: [
+      (call) => (down && call.url === "https://api.github.com/repos/acme/shop" ? { status: 503, body: {} } : undefined),
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.deepEqual(privateFlags(h), [1])
+  down = true
+  h.gh.repo.private = false
+  visibility(h, "publicized")
+  await h.run(3)
+  assert.deepEqual(privateFlags(h), [0])
+})
+
+for (const [what, answer] of [
+  ["without `private`", { ...repository }],
+  ["for another repo id", { ...repository, id: 78, private: true }],
+] as const) {
+  test(`a repo answer ${what} leaves log links off`, async () => {
+    let answer_: object | undefined
+    const h = setup({
+      private: true,
+      logs: realLogs,
+      routes: [
+        (call) => (answer_ && call.url === "https://api.github.com/repos/acme/shop" ? { body: answer_ } : undefined),
+      ],
+    })
+    h.pr("opened", 12, sha(1))
+    await h.run()
+    answer_ = answer
+    visibility(h, "privatized")
+    await h.run()
+    assert.deepEqual(privateFlags(h), [0])
+  })
+}
