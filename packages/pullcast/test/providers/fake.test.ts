@@ -49,7 +49,21 @@ export function fakeHarness(
     describe: async (ref) => {
       const app = store.apps.get(ref.id)
       if (!app) throw new NotFoundError(ref.name)
-      return { port: app.spec.port, host: app.spec.host }
+      const { build } = app.spec
+      return {
+        port: app.spec.port,
+        host: app.spec.host,
+        env: Object.fromEntries(Object.entries(app.spec.env).map(([k, v]) => [k, v.value])),
+        memoryMb: app.spec.memoryMb,
+        build:
+          build.kind === "dockerfile"
+            ? `dockerfile:${build.dockerfile}`
+            : build.kind === "static"
+              ? `static:${build.dir}`
+              : build.kind,
+        healthCheck: typeof app.spec.healthCheck === "string" ? app.spec.healthCheck : null,
+        protect: app.spec.protect?.username ?? null,
+      }
     },
     names: async () => [...store.apps.values()].map((a) => a.ref.name),
   }

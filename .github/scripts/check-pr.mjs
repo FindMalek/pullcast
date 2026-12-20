@@ -1,7 +1,15 @@
 // Fails a pull request that carries AI attribution, skips its issue link, or has commits off the house format.
 // Env: BASE_SHA, HEAD_SHA, PR_TITLE, PR_BODY, PR_AUTHOR.
 import { execFileSync } from "node:child_process"
-import { AI_IDENTITY, AI_TEXT_PATTERNS, COMMIT_RE, ISSUE_LINK_RE, isBot, MAX_SUBJECT_WORDS } from "./policy.mjs"
+import {
+  AI_IDENTITY,
+  AI_TEXT_PATTERNS,
+  BOT_SUMMARY_PATTERNS,
+  COMMIT_RE,
+  ISSUE_LINK_RE,
+  isBot,
+  MAX_SUBJECT_WORDS,
+} from "./policy.mjs"
 
 const { BASE_SHA, HEAD_SHA, PR_TITLE = "", PR_BODY = "", PR_AUTHOR = "" } = process.env
 const problems = []
@@ -46,6 +54,7 @@ function main() {
   ]) {
     for (const name of aiTextProblems(text)) fail(`${label}: ${name}`)
   }
+  for (const { name, re } of BOT_SUMMARY_PATTERNS) if (re.test(PR_BODY)) fail(`PR body: ${name}`)
 
   if (!bot && !ISSUE_LINK_RE.test(`${PR_TITLE}\n${PR_BODY}`)) {
     fail("PR body needs an issue link like `closes #12`")
