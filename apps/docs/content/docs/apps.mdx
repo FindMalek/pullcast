@@ -88,4 +88,4 @@ apps: {
 
 ## dependsOn
 
-Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. `dependsOn` only sets the order. `{{apps.<name>.url}}` works for any app in the config, since preview hosts are known before anything deploys, so `web` and `api` can point at each other (for CORS, say) without either depending on the other.
+Apps deploy in dependency order (M1). A cycle fails validation. If a dependency fails, every app that depends on it is `Skipped` with the reason in the comment. `dependsOn` only sets the order. `{{apps.<name>.url}}` works for any app in the config, since preview hosts are known before anything deploys, so `web` and `api` can point at each other (for CORS, say) without either depending on the other. Add `dependsOn` when the other app must be up first, for example when this app calls it during its build or at startup.

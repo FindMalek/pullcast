@@ -44,13 +44,13 @@ export function createApp(options: AppOptions): Hono {
 
   app.use("*", async (c, next) => {
     await next()
-    const headers = c.res.headers
+    // c.header copies a response whose headers are immutable (Response.redirect, fetch results) before setting.
     // No includeSubDomains: previews may share the parent domain and are not ours to pin.
-    headers.set("strict-transport-security", "max-age=31536000")
-    headers.set("x-content-type-options", "nosniff")
-    headers.set("referrer-policy", "no-referrer")
-    headers.set("x-frame-options", "DENY")
-    if (PRIVATE_PATH.test(c.req.path)) headers.set("cache-control", "no-store")
+    c.header("strict-transport-security", "max-age=31536000")
+    c.header("x-content-type-options", "nosniff")
+    c.header("referrer-policy", "no-referrer")
+    c.header("x-frame-options", "DENY")
+    if (PRIVATE_PATH.test(c.req.path)) c.header("cache-control", "no-store")
   })
 
   app.use("*", async (c, next) => {

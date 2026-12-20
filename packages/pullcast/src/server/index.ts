@@ -36,6 +36,7 @@ export interface ServeOptions {
 }
 
 const CLOSE_TIMEOUT_MS = 8_000
+const IDLE_SWEEP_MS = 100
 
 function openDataDir(dataDir: string): DatabaseSync {
   try {
@@ -43,10 +44,17 @@ function openDataDir(dataDir: string): DatabaseSync {
     return openDatabase(join(dataDir, "pullcast.db"))
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code !== "EACCES" && code !== "EPERM" && code !== "EROFS") throw error
+    const message = error instanceof Error ? error.message : ""
+    if (code === "EROFS") {
+      throw new Error(
+        `the data directory ${dataDir} is on a read-only filesystem (EROFS). Mount a writable volume there; with a read-only root filesystem, /data must still be a volume.`,
+      )
+    }
+    const readonlyDb = code === "ERR_SQLITE_ERROR" && /readonly database|unable to open database/i.test(message)
+    if (code !== "EACCES" && code !== "EPERM" && !readonlyDb) throw error
     const uid = process.getuid?.()
     throw new Error(
-      `cannot write to the data directory ${dataDir} (${code}). The server runs as uid ${uid ?? "?"}; make the directory writable by it (the image runs as uid 1000: chown 1000:1000 on a bind mount, or use a named volume).`,
+      `cannot write to the data directory ${dataDir} (${readonlyDb ? message : code}). The server runs as uid ${uid ?? "?"}; make the directory and pullcast.db writable by it (the image runs as uid 1000: chown -R 1000:1000 on a bind mount, or use a named volume).`,
     )
   }
 }
@@ -154,6 +162,8 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
         const http = server as Server | undefined
         const closed = new Promise<void>((resolve) => (http ? http.close(() => resolve()) : resolve()))
         http?.closeIdleConnections()
+        // A request that finishes during the grace period leaves a keep-alive socket idle; close those as they appear.
+        const sweep = setInterval(() => http?.closeIdleConnections(), IDLE_SWEEP_MS)
         const hardClose = setTimeout(() => {
           log.warn("closing connections still open after the shutdown grace period")
           http?.closeAllConnections()
@@ -163,6 +173,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
           await closed
         } finally {
           clearTimeout(hardClose)
+          clearInterval(sweep)
           db.close()
         }
       },
