@@ -120,5 +120,6 @@ test("signed pull_request webhooks deploy through Dokploy, report a check run an
     await delay(10)
   }
   assert.equal(dokploy.appsOf(dokploy.environmentId).length, 0)
-  assert.equal(gh.check("web", head)?.conclusion, "success")
+  for (let i = 0; i < 300 && !/\| web \| Torn down \|/.test(gh.comments[0]?.body ?? ""); i++) await delay(10)
+  assert.match(gh.comments[0]!.body, /\| web \| Torn down \|/)
 })
