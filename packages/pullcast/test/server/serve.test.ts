@@ -8,7 +8,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { createLogger, createSecretStore, type Job, openDatabase, startServer } from "../../src/server/index.ts"
+import {
+  createLogger,
+  createSecretStore,
+  dataDirError,
+  type Job,
+  openDatabase,
+  startServer,
+} from "../../src/server/index.ts"
 import { saveSettings } from "../../src/server/settings.ts"
 
 test("a replayed webhook over HTTP reaches the job handler", async (t) => {
@@ -120,6 +127,8 @@ test("close drops a stalled request after the grace period", { timeout: 10_000 }
     closeTimeoutMs: 200,
   })
   const socket = connect(server.address.port, "127.0.0.1")
+  // If close regresses, the open socket would keep the server and the test process alive past the timeout.
+  t.after(() => socket.destroy())
   socket.on("error", () => {})
   await new Promise((resolve) => socket.once("connect", resolve))
   socket.write("POST /webhooks/github HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
@@ -127,7 +136,6 @@ test("close drops a stalled request after the grace period", { timeout: 10_000 }
   const started = Date.now()
   await server.close()
   assert.ok(Date.now() - started < 2000, `close took ${Date.now() - started} ms`)
-  socket.destroy()
 })
 
 test("serve exits 0 on SIGTERM", async (t) => {
@@ -221,6 +229,7 @@ test("a request that finishes during shutdown doesn't hold its keep-alive connec
     closeTimeoutMs: 8_000,
   })
   const socket = connect(server.address.port, "127.0.0.1")
+  t.after(() => socket.destroy())
   socket.on("error", () => {})
   await new Promise((resolve) => socket.once("connect", resolve))
   socket.write(
@@ -233,7 +242,6 @@ test("a request that finishes during shutdown doesn't hold its keep-alive connec
   socket.write("0\r\n\r\n")
   await closing
   assert.ok(Date.now() - started < 2_000, `close waited ${Date.now() - started} ms on an idle keep-alive socket`)
-  socket.destroy()
 })
 
 test("a database the server can open but not write names the fix", { skip: process.getuid?.() === 0 }, async (t) => {
@@ -251,4 +259,23 @@ test("a database the server can open but not write names the fix", { skip: proce
     startServer({ dataDir, port: 0, hostname: "127.0.0.1", env, log: createLogger(() => {}) }),
     /cannot write to the data directory/,
   )
+})
+
+test("data directory errors name the fix that fits the cause", () => {
+  const errno = (code: string) => Object.assign(new Error(code), { code })
+  const sqlite = (errcode: number, message: string) =>
+    Object.assign(new Error(message), { code: "ERR_SQLITE_ERROR", errcode })
+  const text = (error: unknown) => (error instanceof Error ? error.message : "")
+  assert.match(text(dataDirError(errno("EROFS"), "/data")), /read-only filesystem \(EROFS\).*Mount a writable volume/)
+  assert.match(text(dataDirError(errno("EACCES"), "/data")), /chown -R 1000:1000/)
+  // SQLITE_READONLY_DIRECTORY (1544) in a non-English build still reads as read-only by its code.
+  assert.match(
+    text(dataDirError(sqlite(1544, "Datenbank schreibgeschützt"), "/data")),
+    /cannot write.*Datenbank schreibgeschützt.*chown/,
+  )
+  const cantOpen = text(dataDirError(sqlite(14, "unable to open database file"), "/data"))
+  assert.match(cantOpen, /cannot open \/data\/pullcast\.db/)
+  assert.doesNotMatch(cantOpen, /chown/)
+  const other = errno("ENOSPC")
+  assert.equal(dataDirError(other, "/data"), other)
 })

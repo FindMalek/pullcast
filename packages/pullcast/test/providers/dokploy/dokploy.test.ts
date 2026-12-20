@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { after, test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
+import { parseEnv } from "node:util"
 import { type DokployOptions, DokployProvider } from "../../../src/providers/dokploy/index.ts"
 import {
   ArchiveRejectedError,
@@ -84,8 +85,25 @@ async function dokployHarness(): Promise<ContractHarness> {
     spec,
     describe: async (ref) => {
       const domain = fake.domainOf(ref.id)
-      if (!domain) throw new NotFoundError(ref.name)
-      return { port: domain.port ?? 0, host: domain.host }
+      const app = fake.apps.get(ref.id)
+      if (!domain || !app) throw new NotFoundError(ref.name)
+      const s = app.settings as {
+        env?: string
+        memoryLimit?: string
+        buildType?: string
+        dockerfile?: string | null
+        publishDirectory?: string
+        healthCheckSwarm?: { Test: string[] } | null
+      }
+      return {
+        port: domain.port ?? 0,
+        host: domain.host,
+        env: { ...parseEnv(s.env ?? "") } as Record<string, string>,
+        memoryMb: Number(s.memoryLimit) / 1024 / 1024,
+        build: [s.buildType, s.dockerfile ?? s.publishDirectory].filter(Boolean).join(":"),
+        healthCheck: s.healthCheckSwarm?.Test[1] ?? null,
+        protect: null,
+      }
     },
     names: async () => fake.appsOf(fake.environmentId).map((a) => a.name),
   }
@@ -768,4 +786,181 @@ test("a log stream ends quietly when the app is torn down under it", async () =>
   const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
   fake.apps.delete(app.id)
   for await (const _ of adapter.streamLogs(deploy, new AbortController().signal)) assert.fail("no log expected")
+})
+
+test("an aborted teardown stops waiting for a leftover service", { timeout: 5000 }, async () => {
+  const { fake, adapter } = await setup({ pollMs: 60_000 })
+  const app = await adapter.ensureApp(spec())
+  fake.leaveServiceOnDelete = true
+  const abort = new AbortController()
+  const teardown = adapter.teardown(app, abort.signal)
+  await until(() => fake.called("docker.getContainersByAppNameMatch").length > 0, "the first container check")
+  // By now teardown sleeps until the next check, so the abort has to reach that sleep.
+  await sleep(50)
+  abort.abort()
+  await assert.rejects(teardown, { name: "AbortError" })
+})
+
+test("teardown does not wait on a leftover container that has stopped", async () => {
+  const { fake, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const app = await adapter.ensureApp(spec())
+  fake.leaveServiceOnDelete = true
+  fake.containerState = "exited"
+  await adapter.teardown(app)
+  assert.equal(fake.apps.has(app.id), false)
+})
+
+test("an ensureApp waiting behind another for the same name rejects on its own abort", { timeout: 5000 }, async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const slow: typeof fetch = async (input, init) => {
+    if (String(input).includes("project.all")) await held
+    return fetch(input, init)
+  }
+  const { adapter } = await setup({ fetch: slow })
+  const first = adapter.ensureApp(spec())
+  const abort = new AbortController()
+  const second = adapter.ensureApp(spec(), abort.signal)
+  abort.abort()
+  await assert.rejects(second, { name: "AbortError" })
+  release()
+  await first
+})
+
+test("an ensureApp that is already aborted rejects at once, not when its turn comes", { timeout: 5000 }, async () => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const slow: typeof fetch = async (input, init) => {
+    if (String(input).includes("project.all")) await held
+    return fetch(input, init)
+  }
+  const { adapter } = await setup({ fetch: slow })
+  const first = adapter.ensureApp(spec())
+  const second = adapter.ensureApp(spec(), AbortSignal.abort())
+  const outcome = await Promise.race([
+    second.then(
+      () => "resolved",
+      (e: Error) => e.name,
+    ),
+    sleep(200).then(() => "waiting"),
+  ])
+  assert.equal(outcome, "AbortError")
+  release()
+  await first
+})
+
+test("a failed row's own errorMessage is cut on a code point and loses C1 controls", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip(FAIL_MARKER) })
+  fake.drain()
+  fake.rows.at(-1)!.errorMessage = `\u009b31ma${"\u{1F600}".repeat(3000)}`
+  const error = (await adapter.status(deploy)).error ?? ""
+  assert.ok(error.isWellFormed(), "no lone surrogate")
+  assert.ok(!/[\x80-\x9f]/.test(error))
+  assert.equal(Array.from(error).length, 2001)
+})
+
+test("a failed row's own errorMessage is stripped of terminal bytes and capped", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip(FAIL_MARKER) })
+  fake.drain()
+  fake.rows.at(-1)!.errorMessage = `\x1b[31m${"x".repeat(3000)}\x07\x1b[0m`
+  const error = (await adapter.status(deploy)).error ?? ""
+  assert.ok(error.length <= 2001)
+  assert.ok(!error.includes("\x07") && !error.includes("\x1b"))
+})
+
+test("two apps asking for one host at once can't both get it", async () => {
+  const { adapter } = await setup()
+  const host = "shared.preview.test"
+  const results = await Promise.allSettled([
+    adapter.ensureApp(spec({ app: "web", host })),
+    adapter.ensureApp(spec({ app: "api", host })),
+  ])
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"])
+  assert.ok(results.some((r) => r.status === "rejected" && r.reason instanceof HostConflictError))
+})
+
+test("hosts that differ only in case take the same lock", async () => {
+  const { adapter } = await setup()
+  const results = await Promise.allSettled([
+    adapter.ensureApp(spec({ app: "web", host: "Shared.preview.test" })),
+    adapter.ensureApp(spec({ app: "api", host: "shared.preview.test" })),
+  ])
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"])
+})
+
+test("teardown of a gone app ignores a sibling named with one more 6-character segment", async () => {
+  const { fake, make, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const web = await adapter.ensureApp(spec({ app: "web" }))
+  const backup = await adapter.ensureApp(spec({ app: "web-backup", host: "backup.preview.test" }))
+  await adapter.deploy(backup, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.apps.delete(web.id)
+  await make().teardown(web)
+})
+
+test("teardown after a restart tells a long name's containers from its sibling's", async () => {
+  const long = "a".repeat(40)
+  const { fake, make, adapter } = await setup({ teardownTimeoutMs: 50 })
+  const one = await adapter.ensureApp(spec({ app: `${long}-one` }))
+  const two = await adapter.ensureApp(spec({ app: `${long}-two` }))
+  await adapter.deploy(two, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  fake.apps.delete(one.id)
+  await make().teardown(one)
+  const base = fake.apps.get(two.id)!.appName.slice(0, -7)
+  fake.strayServices.push(`${base}-zzzzzz`)
+  await assert.rejects(make().teardown(one), /can't be told/)
+})
+
+test("streamLogs says so and stops when a polled log passes the 10,000 lines readLogs serves", {
+  timeout: 10_000,
+}, async () => {
+  const withoutKey = class extends WebSocket {
+    constructor(url: URL) {
+      super(url)
+    }
+  }
+  const { fake, adapter } = await setup({ WebSocket: withoutKey })
+  const app = await adapter.ensureApp(spec())
+  const deploy = await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.advance()
+  const row = fake.rows.at(-1)!
+  const numbered = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => `line ${from + i}\n`).join("")
+  fake.logs.set(row.logPath, numbered(0, 10_000))
+  const lines: string[] = []
+  for await (const line of adapter.streamLogs(deploy, new AbortController().signal)) {
+    lines.push(line)
+    if (lines.length === 10_000) fake.logs.set(row.logPath, fake.logs.get(row.logPath)! + numbered(10_000, 10_015))
+  }
+  assert.equal(lines.length, 10_001)
+  assert.equal(lines[9_999], "line 9999")
+  assert.match(lines.at(-1)!, /past the 10,000 lines Dokploy serves/)
+})
+
+test("an unhealthy build stops the preview, so a restart can't boot the broken latest image, until a good build", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+  await adapter.deploy(app, { sha: sha("b"), archive: zip("crashes on boot") })
+  fake.drain()
+  assert.equal(await adapter.afterUnhealthy(app), "stopped")
+  assert.deepEqual(
+    fake.called("application.stop").map((c) => c.body),
+    [{ applicationId: app.id }],
+  )
+  assert.deepEqual(await adapter.snapshotContainers(app), [])
+  await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
 })

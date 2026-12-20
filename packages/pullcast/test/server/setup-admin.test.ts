@@ -185,7 +185,7 @@ test("the manifest asks for exactly the spec's permissions and events", async (t
         contents: "read",
         metadata: "read",
       },
-      default_events: ["pull_request", "issue_comment"],
+      default_events: ["pull_request", "issue_comment", "repository"],
     },
   )
 
@@ -394,7 +394,9 @@ test("setup refuses to build a manifest without PULLCAST_PUBLIC_URL, whatever th
   const env = await boot(t, { PULLCAST_PUBLIC_URL: "" })
   const res = await fetch(`${env.base}/setup?token=${env.token()}`, { headers: { "x-forwarded-proto": "https" } })
   assert.equal(res.status, 503)
-  assert.doesNotMatch(await res.text(), /name="manifest"/)
+  const body = await res.text()
+  assert.doesNotMatch(body, /name="manifest"/)
+  assert.match(body, /restart, then reload this page/)
 })
 
 async function adminSession(env: Awaited<ReturnType<typeof boot>>) {
@@ -550,6 +552,7 @@ test("the callback checks PULLCAST_PUBLIC_URL before GitHub converts the code", 
   const second = await boot(t, { PULLCAST_PUBLIC_URL: "" }, [], { dataDir: first.dataDir, key: first.key })
   const res = await second.get(`/setup/callback?code=good&state=${state.pair.split("=")[1]}`, state.pair)
   assert.equal(res.status, 503)
+  assert.match(await res.text(), /restart, then reload this page/)
   assert.equal(
     second.calls.some((c) => c.url.pathname.startsWith("/app-manifests/")),
     false,
@@ -561,7 +564,8 @@ test("the sign-in token is revoked even when reading the user fails", async (t) 
   const env = await boot(t)
   await setUp(env)
   const res = await signIn(env, "broken")
-  assert.ok(res.status >= 500)
+  assert.equal(res.status, 502)
+  assert.match(await res.text(), /GitHub did not return the user/)
   const revoke = env.calls.find((c) => c.url.pathname === "/applications/Iv1.client/token")
   assert.deepEqual(JSON.parse(String(revoke?.init?.body)), { access_token: "token-for-broken" })
 })

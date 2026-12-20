@@ -53,7 +53,10 @@ export interface DokployOptions {
   /** How long streamLogs waits for the socket's first bytes once the build is over before reading the log file instead. */
   logGraceMs?: number
   teardownTimeoutMs?: number
-  /** Swarm health check for apps that set `health`; on by default, `{ enabled: false }` turns it off. See `SwarmHealthCheck`. */
+  /**
+   * Swarm health check derived from an app's `health`; off by default, `{ enabled: true }` turns it on. An app's own
+   * `healthCheck` command is sent either way. See `SwarmHealthCheck`.
+   */
   healthCheck?: Partial<SwarmHealthCheck>
   /** A build running longer than this keeps `building` but carries an `error` note: Dokploy cannot stop it and it holds the build slot. */
   stuckBuildMs?: number
@@ -182,7 +185,7 @@ export class DokployProvider implements ProviderAdapter {
       case "done":
         return { state: "ready", id }
       case "error":
-        return { state: "failed", id, error: row.errorMessage || (await this.failureReason(id, signal)) }
+        return { state: "failed", id, error: ownReason(row.errorMessage) || (await this.failureReason(id, signal)) }
       case "cancelled":
         // Dokploy cancels every running row when it boots, so the build died with a restart.
         return { state: "lost", id, error: "dokploy restarted during the build" }
@@ -202,9 +205,13 @@ export class DokployProvider implements ProviderAdapter {
 
   async ensureApp(spec: AppSpec, signal?: AbortSignal): Promise<AppRef> {
     const name = appName(spec, spec)
-    return this.serialized(`ensure:${name}`, signal, () => this.ensureAppOnce(spec, name, signal))
+    // Keyed by host too, so two apps asking for one host can't both pass the host check.
+    return this.serialized(`ensure:${name}`, signal, () =>
+      this.serialized(`host:${spec.host.toLowerCase()}`, signal, () => this.ensureAppOnce(spec, name, signal)),
+    )
   }
 
+  /** A waiter that aborts rejects at once; its turn still comes and is skipped, so the order holds. */
   private serialized<T>(key: string, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
     const run = (this.locks.get(key) ?? Promise.resolve())
       .catch(() => {})
@@ -213,8 +220,15 @@ export class DokployProvider implements ProviderAdapter {
         return work()
       })
     this.locks.set(key, run)
-    return run.finally(() => {
+    const done = run.finally(() => {
       if (this.locks.get(key) === run) this.locks.delete(key)
+    })
+    if (!signal) return done
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason)
+      if (signal.aborted) onAbort()
+      signal.addEventListener("abort", onAbort, { once: true })
+      done.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
     })
   }
 
@@ -357,12 +371,15 @@ export class DokployProvider implements ProviderAdapter {
       if (!(error instanceof NotFoundError)) throw error
     }
     // A wrong base URL also 404s, so "gone" is confirmed by the project listing, not by the 404 alone.
-    const listed = (await this.projectApps(signal)).some((a) => a.applicationId === ref.id)
-    if (listed) throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
+    const apps = await this.projectApps(signal)
+    if (apps.some((a) => a.applicationId === ref.id))
+      throw new ProviderError(`dokploy still has ${ref.name} after deleting it`)
     // Dokploy deletes the row first and ignores a failed `docker service rm`, so the service is checked separately.
+    // Best-effort: Dokploy answers `[]` whenever Docker prints anything on stderr, so a leftover can go unseen.
+    const siblings = new Set(apps.flatMap((a) => (a.appName ? [a.appName] : [])))
     const stopBy = Date.now() + Math.min(this.options.teardownTimeoutMs ?? 30 * 60_000, 2 * 60_000)
     for (;;) {
-      const left = await this.runningContainers(ref, signal)
+      const left = await this.runningContainers(ref, siblings, signal)
       if (!left) break
       if (Date.now() > stopBy)
         throw new ProviderError(`dokploy deleted ${ref.name} but ${left} of its containers still run`)
@@ -372,15 +389,26 @@ export class DokployProvider implements ProviderAdapter {
   }
 
   /**
-   * Without the `appName` (the row is gone and this process never saw it), containers are matched by the name prefix
-   * Pullcast chose plus Dokploy's 6-character suffix, so `-web` never matches `-web-api`.
+   * Containers are matched by the `appName` this process saw. Without it (the row is gone and this process never saw
+   * it), they are matched by the name prefix Pullcast chose plus Dokploy's 6-character suffix, so `-web` never matches
+   * `-web-api`. Names over 56 characters are cut to a base their siblings may share: containers of apps still listed
+   * are left out, and any others are refused as ambiguous.
    */
-  private async runningContainers(ref: AppRef, signal?: AbortSignal): Promise<number> {
+  private async runningContainers(ref: AppRef, siblings: Set<string>, signal?: AbortSignal): Promise<number> {
     const known = this.tornDown.get(ref.id)
     const base = appNameBase(ref.name)
-    const ours = new RegExp(`^${base.replaceAll(".", "\\.")}-[a-z0-9]{6}\\.`)
-    const containers = await this.containers(known ?? base, signal)
-    return containers.filter((c) => c.state === "running" && (known !== undefined || ours.test(c.name ?? ""))).length
+    const service = (c: DockerContainer): string => (c.name ?? "").split(".")[0]!
+    const ours = new RegExp(`^${base.replaceAll(".", "\\.")}-[a-z0-9]{6}$`)
+    const running = (await this.containers(known ?? base, signal)).filter(
+      (c) => c.state === "running" && (known !== undefined ? service(c) === known : ours.test(service(c))),
+    )
+    if (known !== undefined || base === ref.name) return running.length
+    const unclaimed = running.filter((c) => !siblings.has(service(c)))
+    if (unclaimed.length)
+      throw new ProviderError(
+        `dokploy: ${ref.name} is cut to ${base}, so its containers can't be told from a removed sibling's (${service(unclaimed[0]!)})`,
+      )
+    return 0
   }
 
   async snapshotContainers(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]> {
@@ -391,6 +419,16 @@ export class DokployProvider implements ProviderAdapter {
       running: c.state === "running",
       health: containerHealth(c.status),
     }))
+  }
+
+  /**
+   * Every build is tagged `<appName>:latest`, so after Swarm rolls a crashing build back the old container serves an
+   * image the tag no longer names, and a reboot or OOM restart boots the broken one. Dokploy can't retag, so the preview
+   * is stopped (scaled to 0) until the next build, whose service update scales it back up.
+   */
+  async afterUnhealthy(ref: AppRef, signal?: AbortSignal): Promise<"stopped"> {
+    await this.client.post("application.stop", { applicationId: ref.id }, signal)
+    return "stopped"
   }
 
   private containers(appName: string, signal?: AbortSignal): Promise<DockerContainer[]> {
@@ -411,10 +449,7 @@ export class DokployProvider implements ProviderAdapter {
       if (!(error instanceof ProviderError)) throw error
       return `build failed; its log could not be read (${error.message})`
     }
-    const tail = text
-      .replace(ANSI, "")
-      .replace(/\r\n?/g, "\n")
-      .replace(CONTROL, "")
+    const tail = stripTerminal(text)
       .split("\n")
       .map((l) => l.trimEnd())
       .filter(Boolean)
@@ -571,7 +606,11 @@ export class DokployProvider implements ProviderAdapter {
     return { lines: lines(), complete: () => ended }
   }
 
-  /** `deployment.readLogs` returns the whole file (up to 10,000 lines), so lines already sent are skipped by count. */
+  /**
+   * `deployment.readLogs` returns the file up to its last `LOG_WINDOW` lines, so lines already sent are skipped by
+   * count. Past that the window no longer starts at the file's first line and can't be placed, so the stream says so
+   * and stops instead of skipping or repeating lines.
+   */
   private async *pollLogs(
     ref: DeployRef,
     deploymentId: string,
@@ -582,14 +621,19 @@ export class DokployProvider implements ProviderAdapter {
     for (;;) {
       if (signal.aborted) return
       const terminal = TERMINAL_STATES.has((await this.inspect(ref, signal)).status.state)
-      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: 10_000 }, signal)
+      const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: LOG_WINDOW }, signal)
       const lines = (text ?? "").split(/\r?\n/)
+      const full = lines.length - (lines.at(-1) === "" ? 1 : 0) >= LOG_WINDOW
       // Until the build ends the last segment may be a line still being written.
       if (!terminal) lines.pop()
       else while (lines.at(-1) === "") lines.pop()
       for (; sent < lines.length; sent += 1) {
         if (signal.aborted) return
         yield lines[sent]!
+      }
+      if (full) {
+        yield LOG_CUT_NOTICE
+        return
       }
       if (terminal || !(await this.wait(this.pollMs, signal))) return
     }
@@ -684,6 +728,24 @@ const FAILURE_MAX_CHARS = 2000
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 // biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal control bytes from build logs
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/g
+/** `deployment.readLogs` serves at most this many lines from the end of the file. */
+const LOG_WINDOW = 10_000
+
+const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
+
+const LOG_CUT_NOTICE = `pullcast: the log is past the ${LOG_WINDOW.toLocaleString("en-US")} lines Dokploy serves while polling; the rest is in Dokploy`
+// biome-ignore lint/suspicious/noControlCharactersInRegex: C1 controls, which some terminals act on
+const C1 = /[\x80-\x9f]/g
+
+/** Dokploy's own `errorMessage` may carry a raw command output, so it gets the same cleaning as the log tail. */
+function ownReason(message: string | null | undefined): string {
+  const points = Array.from(
+    stripTerminal(message ?? "")
+      .replace(C1, "")
+      .trim(),
+  )
+  return points.length > FAILURE_MAX_CHARS ? `${points.slice(0, FAILURE_MAX_CHARS).join("")}…` : points.join("")
+}
 
 interface DockerContainer {
   containerId: string
