@@ -20,7 +20,7 @@ Pullcast gives every pull request a Vercel-style preview comment on a self-hoste
 4. A check run and a GitHub deployment per app; inactive and provider resources deleted on PR close.
 5. A live build log page streaming provider logs over SSE.
 6. `pullcast.config.ts` with `definePreview()`: apps, ports, env, fields, HTTP hooks, plugins.
-7. `npx pullcast init` that detects apps, writes config, checks the provider connection.
+7. `npx pullcast init` that detects apps and writes config; `pullcast doctor` checks it.
 8. Landing page and docs site in findplate's docs style.
 
 Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying fork PRs without approval; k8s/Vercel/Railway/Fly adapters; per-PR databases; executing repo code on the server. After launch: Lighthouse and bundle-size plugins, compose apps, affected-only rebuilds.
@@ -29,7 +29,7 @@ Non-goals: a multi-tenant hosted App; building images inside Pullcast; deploying
 
 Operator, once: deploy `ghcr.io/findmalek/pullcast` with a volume for SQLite; first boot prints a one-time setup token; open `/setup?token=<token>`, which posts a GitHub App manifest (one click creates the App); add a provider connection (Dokploy URL, API key, optional `serverId`, wildcard domain, allowlist of installations/repos). After setup the admin page requires GitHub sign-in as the App owner.
 
-Repo owner, once: install the App; `npx pullcast init` detects apps, writes explicit `apps` in `pullcast.config.ts`, calls `/api/doctor`; open a PR with the config, it previews itself. A repo with no config gets nothing.
+Repo owner, once: install the App; `npx pullcast init` detects apps and writes explicit `apps` in `pullcast.config.ts`, `pullcast doctor` checks it; open a PR with the config, it previews itself. A repo with no config gets nothing.
 
 Every PR: comment with every app `Queued` (with queue position) and a check run per app; each app builds (`Building` with live logs, then `Ready` or `Failed` with log tail); after Ready the stable URL serves the new commit, HTTP hooks run, fields fill in; a new push replaces any queued build, a running build finishes first then the newest commit deploys; on close, queued jobs drop, running builds finish, then everything is deleted and the comment says `Torn down`.
 
@@ -119,11 +119,11 @@ export default definePreview({
 })
 ```
 
-- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.afterDeploy.<key>}}`; `apps.<name>.url` is the preview URL of an app in `dependsOn` for the same PR; hook keys work in fields only; unknown keys fail validation.
+- Templates `{{url}} {{pr}} {{sha}} {{shortSha}} {{branch}} {{apps.<name>.url}} {{hooks.afterDeploy.<key>}}`; `apps.<name>.url` is the preview URL of any app in the config for the same PR (hosts are deterministic, so two apps can name each other); hook keys work in fields only; unknown keys fail validation.
 - Plain env values go in as runtime env and Docker build args. Secret values are runtime-only unless the variable sets `buildArg: true`. Approving a fork SHA warns that it runs with the base config's secrets.
-- `dependsOn` graph; cycles fail validation; a failed dependency makes dependants `Skipped`.
+- `dependsOn` graph sets deploy order only; cycles fail validation; a failed dependency makes dependants `Skipped`.
 - `{ secret: "NAME" }` reads the server's per-repo secret store (set in the admin page); masked in logs, never in the comment.
-- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s from `afterDeploy` becomes `{{hooks.afterDeploy.*}}`; failure = `Ready, hook failed`.
+- Server hooks are declarative HTTP requests: config gives method and path; the host is always the app's preview host, resolved once and connected by IP (no rebinding), redirects never followed, private/loopback refused unless the operator allows a range (LAN wildcard, NAT hairpin), secret headers go nowhere else; JSON response capped at 16 KB / 30 s from `afterDeploy` becomes `{{hooks.afterDeploy.*}}`, with line breaks escaped; failure = `Ready, hook failed`.
 - Function fields and Chromium plugins run in the optional `pullcast` GitHub Action, which posts results authenticated by the run's GitHub OIDC token. Only pure plugins (QR) run on the server.
 - Field values are untrusted: markdown-escaped, `@` mentions neutralised, links only for https on the preview's host, 200 chars per value, 20 fields per app.
 - `secret: true` values never enter the comment; the log page shows them after GitHub sign-in with repo read access.

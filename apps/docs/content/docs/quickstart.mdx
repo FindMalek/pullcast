@@ -66,7 +66,24 @@ In the repo root:
 npx pullcast init
 ```
 
-`init` (M2 from a local build, `npx` from the M3 release) detects the apps in your pnpm or turborepo workspace, writes them explicitly into `pullcast.config.ts`, sets a `health` path per app and calls the server's `/api/doctor` to check the connection, DNS and certificate. You can also write the file by hand:
+`init` (M2 from a local build, `npx` from the M3 release) finds the deployable apps in your pnpm, npm, yarn or bun workspace, or a single-package repo, and writes them explicitly into `pullcast.config.ts` with the port and a `health` path it can detect. Anything after a `//` needs a decision from you, like an app with no Dockerfile yet or no detectable health route. Nothing in the repo is run, and it refuses to run below the repo root.
+
+| Flag | What it does |
+| --- | --- |
+| `--provider <name>` | Writes `provider: "<name>"`. Without it, add the line yourself. |
+| `--dry-run` | Prints the config instead of writing it. |
+| `--force` | Replaces an existing `pullcast.config.ts`. It refuses a symlink. |
+| `--yes` | Accepted for scripts; `init` never prompts. |
+
+Then check it:
+
+```bash
+npx pullcast doctor
+```
+
+`doctor` reads the config as data without running it, then checks that it names a provider, matches the [config schema](/docs/configuration), and that every app has a Dockerfile or static directory in the repo and a port. It warns on a missing `health` path and exits 1 on any failure. It does not talk to your server: a check of the connection, DNS and certificate comes later.
+
+You can also write the file by hand:
 
 ```ts title="pullcast.config.ts"
 import { definePreview } from "pullcast"
