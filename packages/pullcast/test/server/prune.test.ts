@@ -360,6 +360,25 @@ test("forgets at most maxRowsPerTable prs a run and leaves the rest for the next
   assert.equal(count("pull_requests"), 0)
 })
 
+test("forgetting a pr deletes at most maxRowsPerTable github objects a run, and the pr goes with its last one", async () => {
+  // 365 days: only the forget deletes them; 7: the closed-pr drain spends the cap first.
+  for (const closedPrMs of [365 * DAY, 7 * DAY]) {
+    const { db, clock, pruner, count } = setup(openDatabase(":memory:"), { maxRowsPerTable: 2, closedPrMs })
+    closedPr(db, 1, 0, clock.t - 91 * DAY)
+    const object = db.prepare(
+      "INSERT INTO github_objects (repo_id, pr_number, app, sha, check_run_id, deployment_id) VALUES (1, 1, 'web', ?, 1, 2)",
+    )
+    object.run("sha2")
+    object.run("sha3")
+    const first = await pruner.prune()
+    assert.deepEqual([first.github_objects, first.pull_requests], [2, 0])
+    assert.equal(count("pull_requests"), 1)
+    const second = await pruner.prune()
+    assert.deepEqual([second.github_objects, second.pull_requests], [1, 1])
+    assert.equal(count("pull_requests"), 0)
+  }
+})
+
 test("a pr or app touched exactly forgetPrMs ago is kept, a millisecond older is forgotten", async () => {
   const { db, clock, pruner } = setup()
   const edge = clock.t - 90 * DAY
