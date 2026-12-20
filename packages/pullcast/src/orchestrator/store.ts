@@ -66,6 +66,8 @@ export interface AppRow {
   /** A row that failed or found the provider busy waits until then before its next step. */
   retry_at: number | null
   url: string | null
+  /** 1 once the provider stopped the app after an unhealthy build, until a build reaches the provider as ready. */
+  stopped: number
   flagged: string | null
   updated_at: number
 }

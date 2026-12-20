@@ -434,6 +434,126 @@ test("only a new container that is running and healthy, or has no health check, 
   assert.match(await run([], [{ id: "b", running: true, health: "none" }]), /\| Ready \|/, "no health check")
 })
 
+/** A build whose new container never comes up, on a provider that answers `afterUnhealthy` with `after`. */
+function noContainer(after: (ref: AppRef) => Promise<"older" | "stopped">, probe?: () => Promise<void>) {
+  const fake = new FakeProvider()
+  const provider = override(fake, { snapshotContainers: async () => [], afterUnhealthy: after })
+  const h = setup({
+    provider,
+    probeImpl: async (o) => {
+      await probe?.()
+      return (await o.isNewContainer?.()) ? { state: "ready", status: 200 } : { state: "unhealthy", error: "never" }
+    },
+  })
+  return { fake, h }
+}
+
+async function opened({ fake, h }: { fake: FakeProvider; h: Harness }) {
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+}
+
+test("an adapter that keeps an older build serving leaves the preview up", async () => {
+  const t = noContainer(async () => "older")
+  await opened(t)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+  assert.doesNotMatch(JSON.stringify(t.h.gh.checkRuns), /stopped/)
+})
+
+test("an adapter that fails to stop the preview leaves it up and logs it", async () => {
+  const t = noContainer(async () => {
+    throw new ProviderError("stop refused")
+  })
+  await opened(t)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+  assert.ok(t.h.lines.some((l) => l.includes("could not stop the unhealthy preview") && l.includes("stop refused")))
+})
+
+test("a stop interrupted by the job's abort ends the job instead of reporting", async () => {
+  const controller = new AbortController()
+  const t = noContainer(async () => {
+    controller.abort()
+    throw new Error("aborted")
+  })
+  t.h.pr("opened", 12, sha(1))
+  await t.h.run()
+  t.fake.drain()
+  await assert.rejects(
+    t.h.orchestrator.handler(job("orchestrator.tick", { connection: "keep" }), controller.signal),
+    /aborted/,
+  )
+  assert.equal(t.h.gh.check("web", sha(1))?.conclusion, undefined)
+})
+
+test("a container check that never answers is no reason to stop the preview", async () => {
+  const fake = new FakeProvider()
+  let stops = 0
+  let snapshots = 0
+  const provider = override(fake, {
+    async snapshotContainers() {
+      if (snapshots++ > 0) throw new ProviderError("docker ps failed")
+      return []
+    },
+    async afterUnhealthy() {
+      stops++
+      return "stopped" as const
+    },
+  })
+  const h = setup({
+    provider,
+    probeImpl: async (o) => {
+      await o.isNewContainer?.().catch(() => false)
+      return { state: "unhealthy", error: "never" }
+    },
+  })
+  await opened({ fake, h })
+  assert.equal(stops, 0)
+  assert.match(row(h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+})
+
+test("the check run of a stopped preview says it was stopped", async () => {
+  const t = noContainer(async () => "stopped")
+  await opened(t)
+  assert.match(
+    JSON.stringify(t.h.gh.check("web", sha(1))),
+    /never; the preview was stopped so a restart can't boot this build/,
+  )
+})
+
+test("a push that lands while the probe runs still gets the failing build stopped", async () => {
+  let stops = 0
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let probing = false
+  const t = noContainer(
+    async () => {
+      stops++
+      return "stopped"
+    },
+    async () => {
+      if (probing) await gate
+    },
+  )
+  t.h.pr("opened", 12, sha(1))
+  await t.h.run()
+  t.fake.drain()
+  probing = true
+  const signal = new AbortController().signal
+  const tick = t.h.orchestrator.handler(job("orchestrator.tick", { connection: "keep" }), signal)
+  await new Promise((resolve) => setImmediate(resolve))
+  t.h.gh.pulls.set(12, pullRequest(12, sha(2)))
+  await t.h.orchestrator.handler(job("github.pull_request", event("synchronize", 12, sha(2))), signal)
+  release()
+  await tick
+  await t.h.run()
+  assert.equal(stops, 1)
+  assert.equal(t.h.gh.check("web", sha(1))?.conclusion, "neutral")
+})
+
 test("a provider build of another commit than submitted fails", async () => {
   const fake = new FakeProvider()
   const provider = override(fake, {
