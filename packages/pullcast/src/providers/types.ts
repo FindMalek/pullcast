@@ -9,7 +9,14 @@ export interface AppKey {
   app: string
 }
 
-export type BuildSpec = { kind: "dockerfile"; dockerfile: string; context?: string } | { kind: "static"; dir: string }
+export type BuildSpec =
+  | { kind: "dockerfile"; dockerfile: string; context?: string }
+  | { kind: "static"; dir: string }
+  /**
+   * `package` scopes a pnpm workspace build and start to one package and its dependencies; `buildCmd` and `startCmd`
+   * replace the commands railpack would pick.
+   */
+  | { kind: "railpack"; package?: string; buildCmd?: string; startCmd?: string }
 
 export interface EnvVar {
   value: string
@@ -25,6 +32,8 @@ export interface AppSpec extends InstanceTag, AppKey {
   memoryMb: number
   /** Path the orchestrator probes before reporting Ready; adapters only route it. */
   health?: string
+  /** Command the provider runs inside the container as its health check, or false for none; default derives one from `health`. */
+  healthCheck?: string | false
   /** Basic auth in front of the preview host; the probe sends the same credentials. */
   protect?: { username: string; password: string }
 }
@@ -42,12 +51,18 @@ export interface SourceRef {
   archive: Uint8Array
 }
 
+/**
+ * Single-use: once `status` reports a terminal state the ref is dead. Never resubmit its sha or keep polling it, since a
+ * stale ref read after later builds of the same app may describe one of those builds instead.
+ */
 export interface DeployRef {
   app: AppRef
   sha: string
   /** Provider deployment id once known; providers that return none on submit fill it in from `status`. */
   id?: string
   submittedAt: number
+  /** Provider-defined state needed to find this deploy again (e.g. ids that existed before it); persist it with the ref. */
+  cursor?: string
 }
 
 export type DeployState = "pending" | "queued" | "building" | "ready" | "failed" | "canceled" | "lost"
@@ -58,6 +73,9 @@ export interface DeployStatus {
   id?: string
   /** The commit the provider built, when it can tell; differs from the submitted sha if a later upload overwrote a queued job. */
   sha?: string
+  /** At least this many builds are ahead in the provider's queue, when it exposes one (it may hide some). */
+  ahead?: number
+  /** May quote the build log, so it is masked like the log before it is shown anywhere. */
   error?: string
 }
 
@@ -71,7 +89,10 @@ export function canTeardown(state: DeployState): boolean {
 
 export interface ProviderCapabilities {
   pinCommit: boolean
-  cancel: boolean
+  /** A build still waiting in the provider's queue can be dropped. */
+  cancelQueued: boolean
+  /** A build that already started can be stopped. */
+  cancelRunning: boolean
   logStream: "stream" | "poll"
   compose: boolean
 }
@@ -84,6 +105,7 @@ export interface ProviderAdapter {
   /** May throw `BusyError` while the app already has a build queued or running. */
   deploy(ref: AppRef, source: SourceRef, signal?: AbortSignal): Promise<DeployRef>
   status(ref: DeployRef, signal?: AbortSignal): Promise<DeployStatus>
+  /** Present when either cancel capability is; throws for a state the capabilities exclude. */
   cancel?(ref: DeployRef, signal?: AbortSignal): Promise<void>
   streamLogs(ref: DeployRef, signal: AbortSignal): AsyncIterable<string>
   list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]>
@@ -94,6 +116,11 @@ export interface ProviderAdapter {
    * not in the snapshot is running with health `healthy` or `none`, and only then does the HTTP probe count.
    */
   snapshotContainers?(ref: AppRef, signal?: AbortSignal): Promise<ContainerInfo[]>
+  /**
+   * Called once a build is found unhealthy. `older` means the last healthy build keeps serving, even across a restart;
+   * `stopped` means the adapter took the preview down, because a restart would boot the broken build.
+   */
+  afterUnhealthy?(ref: AppRef, signal?: AbortSignal): Promise<"older" | "stopped">
 }
 
 export interface ContainerInfo {
@@ -102,6 +129,8 @@ export interface ContainerInfo {
   /** From the container's health check; `none` when it has none. `starting` is not serving yet. */
   health: "healthy" | "unhealthy" | "starting" | "none"
 }
+
+export { ArchiveRejectedError, BusyError } from "./errors.ts"
 
 export const MAX_APP_NAME_LENGTH = 63
 

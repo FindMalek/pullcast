@@ -107,10 +107,11 @@ export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full
 export function pullRequest(
   number: number,
   head: string,
-  opts: { fork?: boolean; draft?: boolean; bot?: boolean; state?: "open" | "closed" } = {},
+  opts: { fork?: boolean; draft?: boolean; bot?: boolean; state?: "open" | "closed"; updatedAt?: number } = {},
 ) {
   return {
     number,
+    updated_at: new Date(opts.updatedAt ?? T0).toISOString(),
     state: opts.state ?? "open",
     draft: opts.draft ?? false,
     user: { login: opts.bot ? "renovate[bot]" : "dev", type: opts.bot ? "Bot" : "User" },
@@ -141,6 +142,8 @@ export function setup(
     useRealProbe?: boolean
     backoff?: number
     configs?: (sha: string) => PreviewConfig | null
+    reconcileMs?: number
+    reconcileBatch?: number
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -172,6 +175,8 @@ export function setup(
     },
     source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
     ...(options.pollMs ? { pollMs: options.pollMs } : {}),
+    reconcileMs: options.reconcileMs ?? 0,
+    ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),
@@ -230,7 +235,11 @@ export function setup(
       jobs.enqueue(`github.${event}`, { delivery: `d-${++delivery}`, event, payload })
     },
     pr(action: string, number: number, head: string, opts: Parameters<typeof pullRequest>[2] = {}) {
-      const pr = pullRequest(number, head, { ...opts, ...(action === "closed" ? { state: "closed" } : {}) })
+      const pr = pullRequest(number, head, {
+        updatedAt: clock.now,
+        ...opts,
+        ...(action === "closed" ? { state: "closed" } : {}),
+      })
       gh.pulls.set(number, pr)
       this.deliver("pull_request", { action, number, pull_request: pr, repository, installation: { id: 5 } })
     },
