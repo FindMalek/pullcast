@@ -1,0 +1,26 @@
+name: pullcast
+description: Fills in a Pullcast preview's function fields from this repo's own runner and sends them to the server.
+inputs:
+  server-url:
+    description: The Pullcast server, like https://pullcast.example.com
+    required: true
+  instance-id:
+    description: The instance id shown on the server's admin page
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+      with:
+        package_json_file: ${{ github.action_path }}/package.json
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 26
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      run: pnpm install --frozen-lockfile --prod --filter pullcast
+    - shell: bash
+      env:
+        PULLCAST_SERVER_URL: ${{ inputs.server-url }}
+        PULLCAST_INSTANCE_ID: ${{ inputs.instance-id }}
+      run: node "$GITHUB_ACTION_PATH/packages/pullcast/src/action/run.ts"

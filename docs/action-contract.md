@@ -20,6 +20,26 @@ const token = await core.getIDToken(`pullcast:${instanceId}`)
 
 `createActionClient` (same module) is the Action's side: it mints a fresh token per request, polls the preview until no app is `queued` or `building`, checks the results body against the validator before sending it, and turns `409 stale_sha` into `{ stale: true }` so the run drops its results instead of failing. `githubIdToken()` mints tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, as `core.getIDToken` does. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
 
+## The Action
+
+`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. A function that throws shows as a `Field error` field. Chromium plugins do not run yet and post a "Not yet" item.
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  pullcast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: FindMalek/pullcast@main
+        with:
+          server-url: https://pullcast.example.com
+          instance-id: abc123
+```
+
 ## Preview discovery
 
 `GET /api/action/preview?repo_id=<repository_id>&repo=<owner/name>&pr=<n>&sha=<head sha>`
