@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { BuildLogKey, BuildLogs } from "../../src/orchestrator/index.ts"
+import { FakeProvider } from "../../src/providers/fake/index.ts"
+import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
 import { createLogger } from "../../src/server/log.ts"
 import { createLogService } from "../../src/server/logs/service.ts"
 import { config, setup, sha } from "./harness.ts"
@@ -81,4 +83,28 @@ test("a failing log service never stops a deploy", async () => {
   assert.ok(h.lines.some((line) => line.includes("build log not started")))
   assert.ok(h.lines.some((line) => line.includes("build log not finished")))
   assert.ok(h.lines.some((line) => line.includes("log link not signed")))
+})
+
+test("a build whose id only shows up in its status is handed to the log service again with the id", async () => {
+  const fake = new FakeProvider()
+  const provider = Object.assign(Object.create(fake) as FakeProvider, {
+    async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
+      const { id: _id, ...deployed } = await fake.deploy(ref, source)
+      return deployed
+    },
+    async status(ref: DeployRef) {
+      return fake.status({ ...ref, id: ref.id ?? fake.deploys.at(-1)?.id })
+    },
+  })
+  const started: (string | undefined)[] = []
+  const logs: BuildLogs = {
+    started: (build) => started.push(build.deploy.id),
+    finished: () => {},
+    link: () => undefined,
+  }
+  const h = setup({ provider, logs: () => logs })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  await h.run()
+  assert.deepEqual(started, [undefined, fake.deploys[0]?.id])
 })

@@ -82,9 +82,11 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       adapter: (connection) => options.logAdapter?.(connection),
       secret: (repoId, name) => secrets.get(`repo:${repoId}`, name),
       globalSecrets: () =>
-        [...APP_SECRET_NAMES.map((name) => secrets.get("app", name)), env.PULLCAST_WEBHOOK_SECRET].filter(
-          (value) => value !== undefined,
-        ),
+        [
+          ...APP_SECRET_NAMES.map((name) => secrets.get("app", name)),
+          secrets.get("provider:dokploy", "api_key"),
+          env.PULLCAST_WEBHOOK_SECRET,
+        ].filter((value) => value !== undefined),
       log,
     })
     const handler = options.handler ?? options.createHandler?.({ db, jobs, log, logs })

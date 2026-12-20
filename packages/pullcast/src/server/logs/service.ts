@@ -103,6 +103,17 @@ export function clientAddress(forwardedFor: string | undefined, socket: string |
   return socket ?? "unknown"
 }
 
+/** The lines of a chunk one at a time, as `split` would give them, so a huge chunk is never copied into an array. */
+function* splitLines(chunk: string): Generator<string> {
+  const breaks = /\r\n|\r|\n/g
+  let start = 0
+  for (let match = breaks.exec(chunk); match; match = breaks.exec(chunk)) {
+    yield chunk.slice(start, match.index)
+    start = breaks.lastIndex
+  }
+  yield chunk.slice(start)
+}
+
 export function createLogService(options: LogServiceOptions): LogService {
   const { db, log } = options
   const now = options.now ?? Date.now
@@ -110,6 +121,7 @@ export function createLogService(options: LogServiceOptions): LogService {
   const graceMs = options.graceMs ?? 30_000
   const heartbeatMs = options.heartbeatMs ?? 15_000
   const trusted = options.trustedProxies ?? 0
+  let proxyWarned = false
   const clientIp =
     options.clientIp ??
     ((c: Context) => {
@@ -117,7 +129,14 @@ export function createLogService(options: LogServiceOptions): LogService {
       try {
         socket = getConnInfo(c).remote.address
       } catch {}
-      return clientAddress(c.req.header("x-forwarded-for"), socket, trusted)
+      const forwarded = c.req.header("x-forwarded-for")
+      if (trusted === 0 && forwarded && !proxyWarned) {
+        proxyWarned = true
+        log.warn(
+          "a log stream came through a proxy but PULLCAST_TRUSTED_PROXIES is 0, so every viewer shares one per-ip limit; set it to the number of proxies",
+        )
+      }
+      return clientAddress(forwarded, socket, trusted)
     })
   const publicUrl = options.publicUrl.replace(/\/+$/, "")
 
@@ -213,7 +232,7 @@ export function createLogService(options: LogServiceOptions): LogService {
     void (async () => {
       try {
         for await (const chunk of adapter.streamLogs(deploy, controller.signal)) {
-          for (const raw of chunk.split(/\r\n|\r|\n/)) {
+          for (const raw of splitLines(chunk)) {
             seen += 1
             // Lines already stored still go through the redactor, so a key block that spans a restart stays hidden.
             const kept = redactor.lines(raw)
@@ -367,6 +386,12 @@ export function createLogService(options: LogServiceOptions): LogService {
     ) {
       return refuse(429, "too many log streams", { "retry-after": "30" })
     }
+    // Before any slot is taken: a collector that cannot start still leaves the stored lines to serve.
+    try {
+      collect(build.id)
+    } catch (error) {
+      log.warn("log collector not started", { build: build.id, error })
+    }
     const lastId = Number(c.req.header("last-event-id") ?? c.req.query("after") ?? "0")
     let sent = Number.isSafeInteger(lastId) && lastId > 0 ? lastId : 0
     const encoder = new TextEncoder()
@@ -387,9 +412,20 @@ export function createLogService(options: LogServiceOptions): LogService {
     const set = listeners.get(build.id) ?? new Set()
     listeners.set(build.id, set)
     set.add(listener)
+    let output: ReadableStreamDefaultController<Uint8Array> | undefined
+    let ended = false
+    const end = () => {
+      cleanup()
+      if (ended) return
+      ended = true
+      try {
+        output?.close()
+      } catch {}
+    }
+    // A client that stopped reading leaves `pull` idle, so the lifetime ends the stream itself.
     const lifetime = setTimeout(() => {
       expired = true
-      signal()
+      end()
     }, limits.streamLifetimeMs)
     lifetime.unref()
     const cleanup = () => {
@@ -404,7 +440,6 @@ export function createLogService(options: LogServiceOptions): LogService {
       signal()
     }
     c.req.raw.signal.addEventListener("abort", cleanup, { once: true })
-    collect(build.id)
 
     /** Waits for a new line, the end, a heartbeat or a disconnect; true when the heartbeat fired. */
     const wait = () =>
@@ -420,6 +455,9 @@ export function createLogService(options: LogServiceOptions): LogService {
     // Pull-driven, so a slow client holds back reads instead of the whole log being queued in memory.
     const body = new ReadableStream<Uint8Array>(
       {
+        start(controller) {
+          output = controller
+        },
         async pull(controller) {
           while (open) {
             const rows = readPage(build, sent)
@@ -441,8 +479,7 @@ export function createLogService(options: LogServiceOptions): LogService {
               return
             }
           }
-          cleanup()
-          controller.close()
+          end()
         },
         cancel() {
           cleanup()

@@ -1,8 +1,16 @@
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
+import { setTimeout as delay } from "node:timers/promises"
+import vm from "node:vm"
 import { Hono } from "hono"
 import type { DeployRef, ProviderAdapter } from "../../src/providers/index.ts"
 import { openDatabase } from "../../src/server/db.ts"
+import { createSecretStore, type LogService, startServer } from "../../src/server/index.ts"
 import { createLogger } from "../../src/server/log.ts"
 import { clientAddress, createLogService, type LOG_LIMITS, TRUNCATED } from "../../src/server/logs/service.ts"
 import { LINK_LIFETIME_MS, signLogToken } from "../../src/server/logs/token.ts"
@@ -54,12 +62,14 @@ function setup(
     global?: string[]
     limits?: Partial<typeof LOG_LIMITS>
     trustedProxies?: number
+    adapter?: (fake: FakeLog) => (name: string) => ProviderAdapter | undefined
   } = {},
 ) {
   const db = openDatabase(":memory:")
   const clock = { now: T0 }
   const provider = new FakeLog()
   const secrets = options.secrets ?? {}
+  const lines: string[] = []
   for (const pr of [12, 13]) {
     db.prepare(
       `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
@@ -70,10 +80,10 @@ function setup(
     db,
     key: KEY,
     publicUrl: "https://pullcast.test/",
-    adapter: (name) => (name === "keep" ? provider.adapter() : undefined),
+    adapter: options.adapter?.(provider) ?? ((name) => (name === "keep" ? provider.adapter() : undefined)),
     secret: (repoId, name) => (repoId === REPO ? secrets[name] : undefined),
     globalSecrets: () => options.global ?? [],
-    log: createLogger(() => {}),
+    log: createLogger((line) => lines.push(line)),
     now: () => clock.now,
     graceMs: 0,
     ...(options.trustedProxies === undefined
@@ -99,7 +109,7 @@ function setup(
     (h0.db.prepare("SELECT line FROM build_log_lines ORDER BY build_id, seq").all() as { line: string }[]).map(
       (r) => r.line,
     )
-  const h0 = { db, clock, provider, service, secrets, hono, build, page, stream, get, stored }
+  const h0 = { db, clock, provider, service, secrets, hono, build, page, stream, get, stored, lines }
   return h0
 }
 
@@ -277,12 +287,13 @@ test("the page renders a bounded slice and leaves the rest to the stream", async
   h.provider.push(Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n"))
   await tick()
   h.service.finished(key)
-  await tick()
+  await delay(10)
+  assert.equal((h.db.prepare("SELECT done FROM build_logs").get() as { done: number }).done, 1)
   const html = await (await h.get(h.page())).text()
   assert.doesNotMatch(html, /line 40/)
   const after = Number(/data-after="(\d+)"/.exec(html)?.[1])
   assert.ok(after > 0 && after < 40)
-  assert.match(html, /data-done="0"/)
+  assert.match(html, /data-done="0"/, "a finished build whose page was cut still streams the rest")
 })
 
 test("streams are capped per ip, per build and in total; cross-site requests are refused", async () => {
@@ -380,4 +391,235 @@ test("logs older than the retention are pruned", async () => {
   h.clock.now = T0 + LINK_LIFETIME_MS + 1
   assert.equal(h.service.prune(), 1)
   assert.equal((h.db.prepare("SELECT count(*) AS n FROM build_log_lines").get() as { n: number }).n, 0)
+})
+
+test("a log collector that cannot start still serves the stream and frees its slots", async () => {
+  let broken = true
+  const h = setup({
+    limits: { streams: 1, streamsPerIp: 1, streamsPerBuild: 1 },
+    adapter: (fake) => (name) => {
+      if (broken) throw new Error("adapter factory down")
+      return name === "keep" ? fake.adapter() : undefined
+    },
+  })
+  assert.throws(() => h.build("web"), /adapter factory down/)
+  const first = await h.get(h.stream())
+  assert.equal(first.status, 200)
+  await first.body?.cancel()
+  await tick()
+  broken = false
+  const second = await h.get(h.stream())
+  assert.equal(second.status, 200, "the ip is not stuck at 429")
+  await second.body?.cancel()
+  assert.ok(h.lines.some((line) => line.includes("log collector not started")))
+})
+
+test("a stream whose client stopped reading still ends at its lifetime and frees its slot", async () => {
+  const h = setup({ limits: { streamLifetimeMs: 30, streamsPerIp: 1, pageLines: 5 } })
+  h.build("web")
+  h.provider.push(Array.from({ length: 100 }, (_, i) => `line ${i}`).join("\n"))
+  await tick()
+  const stalled = await h.get(h.stream())
+  assert.equal(stalled.status, 200)
+  assert.equal((await h.get(h.stream())).status, 429)
+  await delay(80)
+  const next = await h.get(h.stream())
+  assert.equal(next.status, 200)
+  await next.body?.cancel()
+  assert.match(await stalled.text(), /data: line 0\n/, "the stalled stream ends with what it had queued")
+})
+
+test("a proxied request without trusted proxies warns once", async () => {
+  const h = setup({ trustedProxies: 0 })
+  h.build("web")
+  for (let i = 0; i < 2; i++) await (await h.get(h.stream(), { "x-forwarded-for": `9.9.9.${i}` })).body?.cancel()
+  assert.equal(h.lines.filter((line) => line.includes("PULLCAST_TRUSTED_PROXIES is 0")).length, 1)
+})
+
+test("the page renders every page of a short log and hands the stream the last line", async () => {
+  const h = setup({ limits: { pageLines: 7 } })
+  const key = h.build("web")
+  h.provider.push(Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join("\n"))
+  await tick()
+  const running = await (await h.get(h.page())).text()
+  assert.match(running, /line 50/)
+  assert.match(running, /data-after="50"/)
+  assert.match(running, /data-done="0"/)
+  h.service.finished(key)
+  await delay(10)
+  assert.match(await (await h.get(h.page())).text(), /data-done="1"/)
+})
+
+test("the page script streams after the rendered line and resumes after the last line it got", async () => {
+  const h = setup({ limits: { streamLifetimeMs: 50 } })
+  h.build("web")
+  h.provider.push("one\ntwo")
+  await tick()
+  const pageUrl = h.page()
+  const rendered = /data-after="(\d+)"/.exec(await (await h.get(pageUrl)).text())?.[1]
+  assert.equal(rendered, "2")
+  h.provider.push("three")
+  await tick()
+  const script = await (await h.get("/logs/assets/log.js")).text()
+  const urls: string[] = []
+  const appended: string[] = []
+  const status = { textContent: "", after() {} }
+  let retry = () => {}
+  const button = {
+    type: "",
+    textContent: "",
+    hidden: true,
+    addEventListener: (_event: string, fn: () => void) => {
+      retry = fn
+    },
+  }
+  const pre = {
+    dataset: { after: rendered, done: "0" },
+    textContent: "one\ntwo",
+    append: (t: string) => appended.push(t),
+  }
+  vm.runInNewContext(script, {
+    document: {
+      getElementById: (id: string) => (id === "log" ? pre : id === "status" ? status : null),
+      createElement: () => button,
+      body: { scrollHeight: 0 },
+    },
+    window: { innerHeight: 0, scrollY: 0, scrollTo() {} },
+    location: { search: new URL(pageUrl, "http://x").search },
+    URLSearchParams,
+    TextDecoderStream,
+    fetch: async (url: string, init: RequestInit) => {
+      urls.push(url)
+      return h.hono.request(url, init)
+    },
+  })
+  for (let i = 0; i < 200 && status.textContent !== "Connection lost."; i++) await delay(5)
+  assert.equal(status.textContent, "Connection lost.")
+  assert.match(urls[0] ?? "", /&after=2$/)
+  assert.deepEqual(appended, ["\nthree"])
+  retry()
+  for (let i = 0; i < 200 && urls.length < 2; i++) await delay(5)
+  assert.match(urls[1] ?? "", /&after=3$/)
+})
+
+test("a stream reads one page ahead of its client, never the whole log", async () => {
+  const h = setup({ limits: { pageLines: 7 } })
+  const key = h.build("web")
+  h.provider.push(Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join("\n"))
+  await tick()
+  h.service.finished(key)
+  await tick()
+  const res = await h.get(h.stream())
+  await tick()
+  h.db.prepare("DELETE FROM build_log_lines").run()
+  const text = await res.text()
+  const sent = [...text.matchAll(/^id: /gm)].length
+  assert.ok(sent > 0 && sent <= 7, `${sent} lines were read ahead of the client`)
+  assert.match(text, /event: end/)
+})
+
+test("closing a stream frees its per-build slot", async () => {
+  const h = setup({ limits: { streamsPerBuild: 1 } })
+  h.build("web")
+  const controller = new AbortController()
+  const first = await h.hono.request(h.stream(), { signal: controller.signal, headers: { "x-test-ip": "1.1.1.1" } })
+  assert.equal(first.status, 200)
+  assert.equal((await h.get(h.stream(), { "x-test-ip": "2.2.2.2" })).status, 429)
+  controller.abort()
+  await tick()
+  const again = await h.get(h.stream(), { "x-test-ip": "3.3.3.3" })
+  assert.equal(again.status, 200)
+  await again.body?.cancel()
+})
+
+test("a line and the build's counters are stored together or not at all", async () => {
+  const h = setup()
+  h.db.exec(`CREATE TRIGGER fail_second BEFORE UPDATE OF lines ON build_logs WHEN NEW.lines = 2
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+  h.build("web")
+  h.provider.push("one\ntwo\nthree")
+  await tick()
+  const { lines } = h.db.prepare("SELECT lines FROM build_logs").get() as { lines: number }
+  assert.equal(h.stored().length, lines)
+})
+
+test("a huge chunk is only read as far as the log cap", async () => {
+  const h = setup({ limits: { linesPerBuild: 5 } })
+  h.build("web")
+  const chunk = "x\n".repeat(10_000_000)
+  const start = performance.now()
+  h.provider.push(chunk)
+  await tick()
+  const took = performance.now() - start
+  assert.equal(h.stored().length, 5)
+  assert.ok(took < 50, `${Math.round(took)} ms`)
+})
+
+test("serve wires trusted proxies, repo secrets and server secrets into the log service", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pullcast-logs-"))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const key = randomBytes(32).toString("base64")
+  const seed = openDatabase(join(dataDir, "pullcast.db"))
+  const store = createSecretStore(seed, Buffer.from(key, "base64"))
+  store.set(`repo:${REPO}`, "DB_PASS", "repo-secret-value")
+  store.set("app", "webhook_secret", "webhook-secret-value")
+  store.set("provider:dokploy", "api_key", "dokploy-api-key-value")
+  seed.close()
+  const env = { PULLCAST_SECRET_KEY: key, PULLCAST_PUBLIC_URL: "https://pullcast.test", PULLCAST_TRUSTED_PROXIES: "1" }
+  const quiet = createLogger(() => {})
+  for (const bad of ["11", "-1", "1.5", "two"]) {
+    const options = { dataDir, port: 0, hostname: "127.0.0.1", log: quiet }
+    await assert.rejects(startServer({ ...options, env: { ...env, PULLCAST_TRUSTED_PROXIES: bad } }), /TRUSTED_PROXIES/)
+  }
+
+  const provider = new FakeLog()
+  provider.push("repo-secret-value webhook-secret-value dokploy-api-key-value")
+  let deps: { db: DatabaseSync; logs: LogService } | undefined
+  const server = await startServer({
+    dataDir,
+    port: 0,
+    hostname: "127.0.0.1",
+    env,
+    log: quiet,
+    logAdapter: (name) => (name === "keep" ? provider.adapter() : undefined),
+    createHandler: (d) => {
+      deps = d
+      return async () => {}
+    },
+  })
+  t.after(() => server.close())
+  const { db, logs } = deps!
+  db.prepare(
+    `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
+       private, seen, updated_at) VALUES (?, 12, 'acme', 'shop', 5, ?, 'x', 1, 0, 1, '', 0)`,
+  ).run(REPO, SHA)
+  const deploy = { app: {} as DeployRef["app"], sha: SHA, id: "dep-web", submittedAt: T0 }
+  logs.started({
+    repoId: REPO,
+    pr: 12,
+    app: "web",
+    sha: SHA,
+    submittedAt: T0,
+    connection: "keep",
+    deploy,
+    secretNames: ["DB_PASS"],
+  })
+  await tick()
+  const base = `http://127.0.0.1:${server.address.port}`
+  const path = (logs.link(REPO, 12, "web", SHA) ?? assert.fail("no link")).slice("https://pullcast.test".length)
+  const page = await (await fetch(base + path)).text()
+  assert.doesNotMatch(page, /repo-secret-value|webhook-secret-value|dokploy-api-key-value/)
+  assert.match(page, /\*\*\* \*\*\* \*\*\*/)
+
+  const viewers = Array.from({ length: 5 }, () => new AbortController())
+  const statuses: number[] = []
+  for (const [i, controller] of viewers.entries()) {
+    const res = await fetch(base + path.replace("/logs?", "/logs/stream?"), {
+      signal: controller.signal,
+      headers: { "x-forwarded-for": `9.9.9.${i}` },
+    })
+    statuses.push(res.status)
+  }
+  for (const controller of viewers) controller.abort()
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200], "five viewers behind one proxy are five ips")
 })
