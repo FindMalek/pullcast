@@ -1014,3 +1014,125 @@ test("a close while a submit is still preparing uploads nothing", async () => {
   assert.equal(fake.apps.size, 0)
   assert.match(row(h), /Torn down/)
 })
+
+// fork approval clocks
+
+function commentAt(h: Harness, login: string, at: number, body = "/pullcast deploy") {
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: { body, user: { login }, created_at: new Date(at).toISOString() },
+    repository,
+    installation: { id: 5 },
+  })
+}
+
+test("a push right after a deploy command is not approved by it when this server's clock is behind GitHub's", async () => {
+  const behind = 3_000
+  const h = setup()
+  h.gh.permissions.set("maintainer", "write")
+  h.pr("opened", 12, sha(1), { fork: true, updatedAt: h.clock.now + behind })
+  await h.run()
+  const comment = h.clock.now + behind + 5_000
+  h.clock.now = comment + 1_000 - behind
+  h.pr("synchronize", 12, sha(2), { fork: true, updatedAt: comment + 1_000 })
+  await h.run()
+  h.clock.now = comment + 2_500 - behind
+  commentAt(h, "maintainer", comment)
+  await h.run()
+  assert.equal(h.fake.deploys.length, 0, "the unreviewed head never deploys")
+  assert.ok(h.gh.comments.some((c) => c.body.includes(`head moved to \`${sha(2).slice(0, 7)}\` after your comment`)))
+})
+
+test("a deploy command naming a sha approves only that head", async () => {
+  const [reviewed, pushed] = ["a".repeat(40), "b".repeat(40)]
+  const h = setup()
+  h.gh.permissions.set("maintainer", "write")
+  h.pr("opened", 12, reviewed, { fork: true })
+  await h.run()
+  h.clock.now += 1_000
+  h.pr("synchronize", 12, pushed, { fork: true })
+  await h.run()
+  h.clock.now += 1_000
+  commentAt(h, "maintainer", h.clock.now, `/pullcast deploy ${reviewed.slice(0, 7)}`)
+  await h.run()
+  assert.equal(h.fake.deploys.length, 0)
+  assert.ok(h.gh.comments.some((c) => c.body.includes("`aaaaaaa` isn't the head of this pull request, it's `bbbbbbb`")))
+
+  h.clock.now += 1_000
+  commentAt(h, "maintainer", h.clock.now, `/pullcast deploy ${pushed.slice(0, 12).toUpperCase()}`)
+  await h.run()
+  assert.deepEqual(
+    h.fake.deploys.map((d) => d.sha),
+    [pushed],
+  )
+})
+
+// github write retries
+
+test("a check run write that fails is retried, and the app's later writes wait for it", async () => {
+  let failures = 2
+  const sent: string[] = []
+  const h = setup({
+    routes: [
+      (call) => {
+        if (call.method === "GET" || !call.url.includes("/check-runs")) return undefined
+        const status = (call.body as { status?: string }).status
+        if (status === "queued" && failures > 0) {
+          failures--
+          return { status: 502, body: { message: "Bad Gateway" } }
+        }
+        sent.push(String(status))
+        return undefined
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.advance(3_600_000)
+  assert.match(row(h), /\| Ready \|/)
+  assert.deepEqual(
+    sent.filter((status, i) => status !== sent[i - 1]),
+    ["queued", "in_progress", "completed"],
+  )
+  assert.equal(h.gh.checkRuns.length, 1)
+})
+
+test("a sticky comment that keeps failing stops being retried after ten tries", async () => {
+  let posts = 0
+  const h = setup({
+    routes: [
+      (call) => {
+        if (call.method !== "POST" || !call.url.endsWith("/issues/12/comments")) return undefined
+        posts++
+        return { status: 502, body: { message: "Bad Gateway" } }
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.advance(24 * 3_600_000)
+  assert.equal(posts, 10)
+})
+
+test("a config loader that throws leaves the live preview alone", async () => {
+  const h = setup({
+    configs: (at) => {
+      if (at === sha(2)) throw new Error("config store down")
+      return config
+    },
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.equal(h.fake.apps.size, 1)
+  assert.ok(!h.fake.calls.includes("teardown"))
+  assert.equal(h.fake.deploys.length, 1)
+  assert.match(row(h), /\| Ready \|/)
+})
