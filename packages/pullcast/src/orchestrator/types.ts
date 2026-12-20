@@ -8,6 +8,8 @@ import type { Logger } from "../server/log.ts"
 
 export interface RepoCoords {
   id: number
+  /** The owning account's id, which an account allowlist entry matches; absent on rows stored before it was kept. */
+  ownerId?: number
   owner: string
   name: string
   installationId: number
@@ -69,6 +71,11 @@ export interface OrchestratorOptions {
   connection: (name: string) => Connection | undefined
   /** The operator's allowlist; defaults to allowing every repo. */
   allowConnection?: (name: string, repo: RepoCoords) => boolean
+  /**
+   * The operator's repo allowlist, checked on every pass over a PR (webhook, reconcile, recheck, deploy command); a repo
+   * it refuses gets no builds and its previews torn down. Must not write. Defaults to allowing every repo.
+   */
+  allowed?: (repo: { id: number; ownerId?: number; owner: string; name: string }) => boolean
   secret?: (repoId: number, name: string) => string | undefined
   probe?: (options: ProbeHealthOptions) => Promise<ProbeResult>
   /** Extra options for every health probe (allowed private ranges, resolver). */

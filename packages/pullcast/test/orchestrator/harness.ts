@@ -1,5 +1,10 @@
 import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../../src/net/safe-fetch.ts"
-import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../src/orchestrator/index.ts"
+import {
+  createOrchestrator,
+  type OrchestratorOptions,
+  type PreviewConfig,
+  type RepoCoords,
+} from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
 import { createJobStore, createLogger, createRunner, openDatabase } from "../../src/server/index.ts"
@@ -101,7 +106,7 @@ function githubState() {
   return { comments, checkRuns, deployments, statuses, permissions, pulls, route, check }
 }
 
-export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full_name: "acme/shop" }
+export const repository = { id: 77, name: "shop", owner: { login: "acme", id: 7 }, full_name: "acme/shop" }
 
 export function pullRequest(
   number: number,
@@ -126,7 +131,11 @@ export function pullRequest(
       ref: "feature/x",
       repo: opts.fork ? { id: 900, full_name: "evil/shop" } : { id: repository.id, full_name: "acme/shop" },
     },
-    base: { sha: sha(0xba5e), ref: opts.base ?? "main", repo: { id: repository.id, full_name: "acme/shop" } },
+    base: {
+      sha: sha(0xba5e),
+      ref: opts.base ?? "main",
+      repo: { id: repository.id, full_name: "acme/shop", owner: repository.owner },
+    },
   }
 }
 
@@ -145,6 +154,7 @@ export function setup(
     pollMs?: number
     stuckAfterMs?: number
     allowConnection?: (name: string, repo: RepoCoords) => boolean
+    allowed?: OrchestratorOptions["allowed"]
     secret?: (repoId: number, name: string) => string | undefined
     useRealProbe?: boolean
     backoff?: number
@@ -186,6 +196,7 @@ export function setup(
     ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
+    ...(options.allowed ? { allowed: options.allowed } : {}),
     ...(options.secret ? { secret: options.secret } : {}),
     ...(options.probeOptions ? { probeOptions: options.probeOptions } : {}),
     ...(options.hookFetch ? { hookFetch: options.hookFetch } : {}),

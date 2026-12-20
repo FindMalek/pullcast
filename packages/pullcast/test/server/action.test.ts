@@ -51,6 +51,7 @@ function seed(db: DatabaseSync) {
     owner: "acme",
     repo: "shop",
     installation_id: 9,
+    owner_id: null,
     head_sha: HEAD,
     branch: "feature",
     open: 1,

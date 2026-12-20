@@ -1374,3 +1374,74 @@ test("the reconcile never rebuilds a failed build whose PR has not moved", async
   await h.advance(60_000)
   assert.equal(fake.deploys.length, 1)
 })
+
+// repo allowlist
+
+test("a repo taken off the allowlist gets no new commit from the reconcile, and its preview comes down", async () => {
+  let allowed = true
+  const h = setup({ reconcileMs: 10 * 60_000, allowed: () => allowed })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1"])
+  allowed = false
+  h.gh.pulls.set(12, pullRequest(12, sha(2)))
+  h.fake.drain()
+  await h.advance(11 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1"])
+  assert.equal(h.fake.apps.size, 0)
+  assert.match(row(h), /Torn down/)
+})
+
+test("a deploy command on a repo taken off the allowlist deploys nothing", async () => {
+  let allowed = true
+  const h = setup({ allowed: () => allowed })
+  h.gh.permissions.set("maintainer", "write")
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  allowed = false
+  h.clock.now += 1_000
+  commentAt(h, "maintainer", h.clock.now)
+  await h.run()
+  assert.equal(h.fake.deploys.length, 0)
+})
+
+test("an account entry matches by owner id, also for a pr stored before owner ids were kept", async () => {
+  const seen: (number | undefined)[] = []
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    allowed: (repo) => {
+      seen.push(repo.ownerId)
+      return repo.ownerId === 7
+    },
+  })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  h.db.prepare("UPDATE pull_requests SET owner_id = NULL").run()
+  h.gh.pulls.set(12, pullRequest(12, sha(2)))
+  h.fake.drain()
+  await h.advance(11 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1", "2"])
+  assert.ok(seen.length >= 2 && seen.every((id) => id === 7))
+})
+
+test("the reconcile tears down a refused repo's preview even when the pr has not moved", async () => {
+  let allowed = true
+  const h = setup({ reconcileMs: 10 * 60_000, allowed: () => allowed })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.equal(h.fake.apps.size, 1)
+  allowed = false
+  await h.advance(11 * 60_000)
+  assert.equal(h.fake.apps.size, 0)
+  allowed = true
+  await h.advance(11 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.equal(h.fake.apps.size, 1, "back on the list, the reconcile builds it again")
+})

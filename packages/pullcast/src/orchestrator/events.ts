@@ -32,9 +32,11 @@ function str(value: unknown, path: string, pattern?: RegExp, max = 255): string 
 
 function repoCoords(payload: Obj): RepoCoords {
   const repository = obj(payload.repository, "repository")
+  const owner = obj(repository.owner, "repository.owner")
   return {
     id: id(repository.id, "repository.id"),
-    owner: str(obj(repository.owner, "repository.owner").login, "repository.owner.login", LOGIN),
+    ...(owner.id === undefined ? {} : { ownerId: id(owner.id, "repository.owner.id") }),
+    owner: str(owner.login, "repository.owner.login", LOGIN),
     name: str(repository.name, "repository.name", REPO_NAME),
     installationId: id(obj(payload.installation, "installation").id, "installation.id"),
   }
@@ -71,11 +73,14 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
   if (id(baseRepo.id, "pull_request.base.repo.id") !== repo.id)
     throw new PayloadError("pull request is for another repo")
   const headRepo = head.repo === null ? null : obj(head.repo, "pull_request.head.repo")
+  const baseOwner = baseRepo.owner === undefined ? undefined : obj(baseRepo.owner, "pull_request.base.repo.owner")
+  // Fresh from GitHub on every read, so a PR stored before owner ids were kept still matches an account entry.
+  const ownerId = baseOwner?.id === undefined ? repo.ownerId : id(baseOwner.id, "pull_request.base.repo.owner.id")
   const user = obj(pr.user, "pull_request.user")
   const state = str(pr.state, "pull_request.state")
   if (state !== "open" && state !== "closed") throw new PayloadError("pull_request.state is unknown")
   return {
-    repo,
+    repo: ownerId === undefined ? repo : { ...repo, ownerId },
     number: id(pr.number, "pull_request.number"),
     headSha: str(head.sha, "pull_request.head.sha", SHA),
     baseSha: str(base.sha, "pull_request.base.sha", SHA),

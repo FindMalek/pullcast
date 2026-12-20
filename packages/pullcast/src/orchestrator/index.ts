@@ -148,6 +148,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
 
   const coords = (pr: PrRow): RepoCoords => ({
     id: pr.repo_id,
+    ...(pr.owner_id === null ? {} : { ownerId: pr.owner_id }),
     owner: pr.owner,
     name: pr.repo,
     installationId: pr.installation_id,
@@ -208,6 +209,16 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
   }
 
+  function repoAllowed(repo: RepoCoords): boolean {
+    if (!options.allowed) return true
+    try {
+      return options.allowed({ id: repo.id, ownerId: repo.ownerId, owner: repo.owner, name: repo.name })
+    } catch (error) {
+      log.error("repo allowlist failed; denying", { repo: repo.id, error: String(error) })
+      return false
+    }
+  }
+
   const validName = (repoId: number, pr: number, name: string): boolean => {
     try {
       return APP_NAME.test(name) && appName(tag, { repoId, pr, app: name }) !== ""
@@ -216,8 +227,9 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
   }
 
-  const seenOf = (pr: PullRequestView, approved: string | null): string =>
-    JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha])
+  // A refused repo marks the state, so the next pass after it is taken off (or put back on) the list is never skipped.
+  const seenOf = (pr: PullRequestView, approved: string | null, refused: boolean): string =>
+    JSON.stringify([pr.headSha, pr.draft, pr.open, approved === pr.headSha, ...(refused ? ["refused"] : [])])
 
   /** The event was handled already, unless it redelivers a commit whose build failed: that builds it again. */
   function handled(pr: PullRequestView, seen: string): boolean {
@@ -231,7 +243,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     const key = [pr.repo.id, pr.number] as const
     const previous = store.pr(...key)
     const approved = approvedSha ?? (previous?.approved_sha === pr.headSha ? pr.headSha : null)
-    const seen = seenOf(pr, approved)
+    const refused = pr.open && !repoAllowed(pr.repo)
+    const seen = seenOf(pr, approved, refused)
     if (handled(pr, seen)) {
       log.info("pull request event already handled", { repo: pr.repo.id, pr: pr.number, sha: pr.headSha })
       return
@@ -242,6 +255,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       owner: pr.repo.owner,
       repo: pr.repo.name,
       installation_id: pr.repo.installationId,
+      owner_id: pr.repo.ownerId ?? null,
       head_sha: pr.headSha,
       branch: pr.branch,
       open: pr.open ? 1 : 0,
@@ -255,7 +269,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     let config: PreviewConfig | null = null
     let connection: Connection | undefined
     let skip: SkipReason | null = null
-    if (pr.open) {
+    if (refused) log.warn("repo not on the allowlist; previews torn down", { repo: pr.repo.id, pr: pr.number })
+    else if (pr.open) {
       config = await options.config.load(pr.repo, pr.fork ? pr.baseSha : pr.headSha, signal)
       connection = config ? options.connection(config.provider) : undefined
       if (config && !connection) log.warn("config names an unknown connection", { repo: pr.repo.id })
@@ -937,7 +952,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         try {
           const current = await currentPullRequest(coords(stored), stored.pr_number, signal)
           const approved = stored.approved_sha === current.headSha ? current.headSha : null
-          if (stored.seen !== "" && stored.seen === seenOf(current, approved)) continue
+          const refused = current.open && !repoAllowed(current.repo)
+          if (stored.seen !== "" && stored.seen === seenOf(current, approved, refused)) continue
           log.info("reconcile found a change", { repo: stored.repo_id, pr: stored.pr_number, sha: current.headSha })
           await onPullRequest(current, signal)
         } catch (error) {
