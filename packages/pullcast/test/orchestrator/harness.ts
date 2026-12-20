@@ -142,6 +142,8 @@ export function setup(
     useRealProbe?: boolean
     backoff?: number
     configs?: (sha: string) => PreviewConfig | null
+    reconcileMs?: number
+    reconcileBatch?: number
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -173,6 +175,8 @@ export function setup(
     },
     source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
     ...(options.pollMs ? { pollMs: options.pollMs } : {}),
+    reconcileMs: options.reconcileMs ?? 0,
+    ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),

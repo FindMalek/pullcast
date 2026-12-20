@@ -182,6 +182,7 @@ HTTP 500 {"message":"Dangerous node entries are not allowed: link.txt"}
 
 - Remote Dokploy servers: SFTP extraction time, `serverId` partitions, `buildServerId`, log socket with `serverId`.
 - The `:latest` trap actually firing (restarting the old task on the broken image), and crash on a first deploy.
+- A crash-on-boot redeploy without a healthcheck.
 - The Traefik tie-break live (source and a simulation only), and delete-then-create gap.
 - A successful large upload over the internet.
 
@@ -189,7 +190,7 @@ HTTP 500 {"message":"Dangerous node entries are not allowed: link.txt"}
 
 - status: read `queueList`, then `deployment.all`; match the first new deployment id; `cancelled` is terminal; lost = unrequested `cancelled` or in neither list; keep a stuck-build ceiling for operators only.
 - cancel: `cancelQueued = true` via `cleanQueues` then verify gone; `cancelRunning = false`.
-- Ready: `done` starts probing; new healthy container id (with `healthCheckSwarm`) then HTTP probe; marker optional.
+- Ready: `done` starts probing; a new container id that is running and not unhealthy (healthy too when `healthCheckSwarm` is set), then HTTP probe; marker optional.
 - ensureApp: `healthCheckSwarm` only with a working probe command from config, port from config, `StartPeriod` ≥ Ready window; explicit `railpackVersion`; railpack via `RAILPACK_BUILD_CMD` / `RAILPACK_START_CMD`.
 - deploy: run Pullcast near Dokploy; `Content-Length`; finish within 60 s through Traefik; never upload over a waiting or active job (wipe).
 - logs: `&serverId=` for remote apps; skip empty `logPath`; keep Pullcast's own copy.
