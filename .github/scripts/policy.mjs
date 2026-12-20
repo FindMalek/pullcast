@@ -39,5 +39,5 @@ const LINK_VERB = "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\\s+of|refs?)"
 const ISSUE_REF = "(?:[\\w.-]+/[\\w.-]+)?#\\d+|https://github\\.com/[\\w.-]+/[\\w.-]+/issues/\\d+"
 export const ISSUE_LINK_RE = new RegExp(`\\b${LINK_VERB}\\s*:?\\s+(?:${ISSUE_REF})`, "i")
 
-/** Bot accounts (dependabot, renovate) write their own commit messages and PR bodies. */
-export const isBot = (login) => /\[bot\]$/i.test(login ?? "")
+/** Bot accounts (dependabot, renovate) write their own commit messages and PR bodies. Takes a login or a `name <email>` author. */
+export const isBot = (who) => /\[bot\](?:\s*<[^>]*>)?$/i.test(who ?? "")
