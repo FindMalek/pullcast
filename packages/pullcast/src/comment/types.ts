@@ -14,7 +14,7 @@ export const APP_STATUSES = [
 
 export type AppStatus = (typeof APP_STATUSES)[number]
 
-export const SKIP_REASONS = ["fork", "draft", "bot", "paths", "dependency", "cap"] as const
+export const SKIP_REASONS = ["fork", "draft", "bot", "paths", "dependency", "cap", "name"] as const
 
 export type SkipReason = (typeof SKIP_REASONS)[number]
 

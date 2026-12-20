@@ -42,7 +42,7 @@ export function fakeHarness(
         store.apps.delete(id)
       }
     },
-    overwritesQueuedUpload: true,
+    queuedDeploy: "overwrites",
     archive: new TextEncoder().encode("ok"),
     failingArchive: FAKE_FAILING_ARCHIVE,
     spec,

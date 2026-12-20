@@ -129,11 +129,9 @@ test("a repo going public takes the log links of all its PRs away at once, and g
   h.pr("opened", 13, sha(2))
   await h.run()
   assert.deepEqual(privateFlags(h), [1, 1])
-  h.db
-    .prepare(
-      "INSERT INTO pull_requests SELECT 78, pr_number, owner, 'other', installation_id, head_sha, branch, open, fork, approved_sha, seen, updated_at, private FROM pull_requests WHERE pr_number = 12",
-    )
-    .run()
+  h.db.exec(
+    "CREATE TEMP TABLE copy AS SELECT * FROM pull_requests WHERE pr_number = 12; UPDATE copy SET repo_id = 78, repo = 'other'; INSERT INTO pull_requests SELECT * FROM copy; DROP TABLE copy",
+  )
   const otherRepo = () => h.db.prepare("SELECT private FROM pull_requests WHERE repo_id = 78").get()
   h.gh.repo.private = false
   visibility(h, "publicized")

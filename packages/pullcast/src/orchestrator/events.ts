@@ -6,7 +6,9 @@ export class PayloadError extends Error {}
 type Obj = Record<string, unknown>
 
 const SHA = /^[0-9a-f]{40}$/
-const LOGIN = /^[A-Za-z0-9-]{1,39}(\[bot\])?$/
+const SHA_PREFIX = /^[0-9a-f]{7,40}$/
+// Enterprise managed users carry an `_shortcode` suffix.
+const LOGIN = /^[A-Za-z0-9_-]{1,100}(\[bot\])?$/
 const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/
 
 function obj(value: unknown, path: string): Obj {
@@ -49,6 +51,14 @@ export interface PullRequestView {
   draft: boolean
   bot: boolean
   open: boolean
+  /** GitHub's `updated_at`, on GitHub's clock like a comment's `created_at`; never earlier than the head's push. */
+  updatedAt: number
+}
+
+function time(value: unknown, path: string): number {
+  const at = Date.parse(str(value, path))
+  if (!Number.isFinite(at)) throw new PayloadError(`${path} is not a time`)
+  return at
 }
 
 /** A `pull_request` object, from a webhook or `GET /pulls/:n`, checked against the repo it belongs to. */
@@ -74,12 +84,13 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
     draft: pr.draft === true,
     bot: user.type === "Bot",
     open: state === "open",
+    updatedAt: time(pr.updated_at, "pull_request.updated_at"),
   }
 }
 
 export type OrchestratorEvent =
   | { kind: "pull_request"; pr: PullRequestView }
-  | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string }
+  | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string; createdAt: number; sha?: string }
   | { kind: "visibility"; repo: RepoCoords }
   | { kind: "ignore"; reason: string }
 
@@ -103,12 +114,16 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
     obj(issue.pull_request, "issue.pull_request")
     const comment = obj(payload.comment, "comment")
     const body = str(comment.body, "comment.body", undefined, 65536)
-    if (!/^\/pullcast deploy(\s|$)/.test(body.trim())) return { kind: "ignore", reason: "not a deploy command" }
+    const command = /^\/pullcast deploy(?:\s+(\S+))?(?:\s|$)/.exec(body.trim())
+    if (!command) return { kind: "ignore", reason: "not a deploy command" }
+    const named = command[1]?.toLowerCase()
     return {
       kind: "deploy_command",
       repo: repoCoords(payload),
       number: id(issue.number, "issue.number"),
       login: str(obj(comment.user, "comment.user").login, "comment.user.login", LOGIN),
+      createdAt: time(comment.created_at, "comment.created_at"),
+      ...(named && SHA_PREFIX.test(named) ? { sha: named } : {}),
     }
   }
   if (event === "repository") {

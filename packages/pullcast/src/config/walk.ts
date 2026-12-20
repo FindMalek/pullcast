@@ -1,35 +1,13 @@
 import { stripTypeScriptTypes } from "node:module"
 import { type Node, parse } from "acorn"
+import { type ConfigValue, FunctionMarker, PluginCall } from "./markers.ts"
 
 /**
  * The allowlist walk behind `evaluateConfig`. It only runs inside the config worker: anything outside the
  * allowlist below is rejected, and functions are kept as markers for the GitHub Action, never called.
  */
 
-export class FunctionMarker {
-  readonly source: string
-  readonly line: number
-
-  constructor(source: string, line: number) {
-    this.source = source
-    this.line = line
-    Object.freeze(this)
-  }
-}
-
-export class PluginCall {
-  readonly name: string
-  readonly options: ConfigValue
-
-  constructor(name: string, options: ConfigValue) {
-    this.name = name
-    this.options = options
-    Object.freeze(this)
-  }
-}
-
-export type ConfigValue =
-  string | number | boolean | null | ConfigValue[] | { [key: string]: ConfigValue } | FunctionMarker | PluginCall
+export { type ConfigValue, FunctionMarker, PluginCall }
 
 export class ConfigError extends Error {
   readonly reason: string
