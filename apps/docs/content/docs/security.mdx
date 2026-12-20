@@ -22,23 +22,23 @@ Pullcast deploys code from pull requests onto your server. The design starts fro
 
 ## Fork pull requests
 
-Fork PRs are `Skipped` and use the base branch's config. A user with write access approves a specific commit by commenting `/pullcast deploy`; the reply warns that the commit runs with the base config's secrets. A new push needs a new approval.
+Fork PRs are `Skipped` and use the base branch's config. A user with write access approves a specific commit by commenting `/pullcast deploy`; the reply warns that the commit runs with the base config's secrets. The comment approves the head Pullcast had already seen when it was written, judged by GitHub's own timestamps so a server clock that drifts cannot widen the window. If a push landed after the comment, or before Pullcast processed it, Pullcast replies with the new head and the writer comments again. `/pullcast deploy <sha>` names the commit the writer reviewed (7 to 40 characters); it deploys only when that is still the head. A new push needs a new approval.
 
 ## Connection allowlist
 
-A provider connection lists which installations and repos may use it. Installing the App on a repo doesn't give that repo your server.
+A provider connection (M1) lists which installations and repos may use it. Installing the App on a repo doesn't give that repo your server.
 
 ## Hooks
 
-Hook requests go only to the app's preview host, connected by IP after one DNS lookup (no rebinding), never follow redirects, refuse private and loopback addresses unless the operator allows a range, and cap the response at 16 KB and 30 seconds. Secret headers go nowhere else. The health probe follows the same rules.
+Hook requests (M2) go only to the app's preview host, connected by IP after one DNS lookup (no rebinding), never follow redirects, refuse private and loopback addresses unless the operator allows a range, and cap the response at 16 KB and 30 seconds. Secret headers go nowhere else. The health probe follows the same rules.
 
 ## Same-site previews
 
-Previews often live under the same registrable domain as the server, which makes them same-site. Pullcast:
+Previews often live under the same registrable domain as the server, which makes them same-site. From M1, Pullcast:
 
 - uses `__Host-` host-only cookies for the session and OAuth state
 - rejects non-GET and API requests unless `Sec-Fetch-Site: same-origin` (an Origin check when the header is missing)
-- exempts only the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links
+- exempts only the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links (M2)
 - uses CSRF tokens on mutations and sends no CORS headers
 
 A separate registrable domain for previews is still recommended.
@@ -49,7 +49,7 @@ Previews run on the provider's network next to whatever else runs there. Put pre
 
 ## Encryption at rest
 
-The App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory. That file sits in the same volume as the database, so a backup of the volume holds both the encrypted data and the key that opens it; set `PULLCAST_SECRET_KEY` and store it elsewhere if that matters to you.
+From M1, the App private key, webhook secret, provider API keys and repo secrets are encrypted with `PULLCAST_SECRET_KEY` using AES-256-GCM. When the variable is unset, the server generates a key in `secret.key` (mode `0600`) in its data directory. That file sits in the same volume as the database, so a backup of the volume holds both the encrypted data and the key that opens it; set `PULLCAST_SECRET_KEY` and store it elsewhere if that matters to you.
 
 ## Reporting a vulnerability
 

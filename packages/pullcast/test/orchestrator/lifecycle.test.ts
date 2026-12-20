@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
-import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
+import { type AppRef, BusyError, type DeployRef, type SourceRef } from "../../src/providers/index.ts"
 import { config, repository, setup, sha } from "./harness.ts"
 
 const HOST = "web-shop-pr12.preview.test"
@@ -78,11 +78,12 @@ test("a fork pr is skipped until a writer comments /pullcast deploy, and a new p
   assert.deepEqual(h.configLoads, [sha(0xba5e)], "forks read the base config")
   assert.equal(h.fake.deploys.length, 0)
 
+  h.clock.now += 1000
   const command = (login: string) =>
     h.deliver("issue_comment", {
       action: "created",
       issue: { number: 12, pull_request: {} },
-      comment: { body: "/pullcast deploy", user: { login } },
+      comment: { body: "/pullcast deploy", user: { login }, created_at: new Date(h.clock.now).toISOString() },
       repository,
       installation: { id: 5 },
     })
@@ -243,6 +244,8 @@ test("one app that keeps failing does not block other prs on the connection", as
     fake.deploys.map((d) => d.sha),
     [sha(2)],
   )
+  fake.drain()
+  await h.run(80)
   assert.ok(h.gh.comments.some((c) => /\| web \| Failed \|/.test(c.body)))
 })
 
@@ -270,7 +273,7 @@ test("a provider busy with the app gets the upload again later", async () => {
   let calls = 0
   const provider = Object.assign(Object.create(fake) as FakeProvider, {
     async deploy(ref: AppRef, source: SourceRef): Promise<DeployRef> {
-      if (++calls === 1) throw Object.assign(new Error("a build of this app is still queued"), { name: "BusyError" })
+      if (++calls === 1) throw new BusyError("a build of this app is still queued")
       return fake.deploy(ref, source)
     },
   })

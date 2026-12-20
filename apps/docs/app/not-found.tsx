@@ -1,9 +1,12 @@
+import type { Metadata } from "next"
 import Link from "next/link"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { SITE } from "@/lib/site"
 
 const LINK =
   "flex items-center justify-between border-b px-6 py-4 font-mono text-sm outline-offset-[-2px] transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring sm:px-8"
+
+export const metadata: Metadata = { title: "Page not found" }
 
 export default function NotFound() {
   return (

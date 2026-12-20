@@ -32,7 +32,10 @@ export interface PreviewConfig {
   apps: Record<string, AppConfig>
 }
 
-/** Reads and evaluates the config at `sha`; null when the repo has none, so the PR gets no preview. */
+/**
+ * Reads and evaluates the config at `sha`; null only when the repo has no config, so the PR gets no preview and its
+ * apps are torn down. A failed read must throw, never return null.
+ */
 export interface ConfigLoader {
   load(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<PreviewConfig | null>
 }
