@@ -58,7 +58,7 @@ function workspace(t: { after: (fn: () => void) => void }, config = CONFIG, head
 }
 
 /** The server side of the action contract: preview polling, then results, each needing a fresh token. */
-function fakeServer(options: { head?: string } = {}) {
+function fakeServer(options: { head?: string; url?: string } = {}) {
   const posted: ActionResultsRequest[] = []
   const tokens: string[] = []
   let polls = 0
@@ -76,7 +76,7 @@ function fakeServer(options: { head?: string } = {}) {
         pr: 7,
         sha: head,
         apps: {
-          web: { status, url: "https://web.preview.test" },
+          web: { status, url: options.url ?? "https://web.preview.test" },
           api: { status: "failed", url: null },
         },
       })
@@ -231,4 +231,37 @@ test("a fork pr, or a job without id-token: write, is skipped with a notice befo
   assert.deepEqual(calls, [])
   assert.match(notices.join("\n"), /fork/)
   assert.match(notices.join("\n"), /id-token: write/)
+})
+
+async function postedPlugins(t: { after: (fn: () => void) => void }, url: string) {
+  const config = `import { definePreview } from "pullcast"
+import { qr, screenshot } from "pullcast/plugins"
+
+export default definePreview({
+  provider: "keep",
+  apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, plugins: [screenshot({ paths: ["/"] }), qr()] } },
+})
+`
+  const server = fakeServer({ url })
+  assert.equal(await runAction(workspace(t, config), { ...server, sleep: async () => {}, log: quiet }), "posted")
+  return server.posted[0]!.apps.web!.plugins
+}
+
+test("screenshot() never gets a QR code, and a long url is cut in the text but whole in the code", async (t) => {
+  const url = `https://web.preview.test/${"p".repeat(250)}`
+  const [shot, code] = await postedPlugins(t, url)
+  assert.deepEqual(shot, {
+    plugin: "screenshot",
+    items: [{ label: "Not yet", text: "the action does not run browser plugins yet" }],
+  })
+  const item = code!.items[0]!
+  assert.equal(item.text, `${url.slice(0, 199)}…`)
+  assert.equal(decodeQrPng(Buffer.from(item.image!.base64, "base64")), url)
+})
+
+test("a url too long for a QR code posts a QR error instead of failing the run", async (t) => {
+  const [, code] = await postedPlugins(t, `https://web.preview.test/${"p".repeat(2400)}`)
+  assert.equal(code!.items.length, 1)
+  assert.equal(code!.items[0]!.label, "QR error")
+  assert.equal(code!.items[0]!.image, undefined)
 })

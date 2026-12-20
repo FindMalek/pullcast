@@ -35,7 +35,12 @@ function pluginItems(name: string, url: string): ActionPluginItem[] {
   if (name !== "qr") return [PLUGIN_NOT_YET]
   try {
     const image = { contentType: "image/png" as const, base64: qrPng(url).toString("base64") }
-    return [{ label: "QR code", text: safeText(url, LIMITS.itemText, "preview URL"), image }]
+    // A url past the item limit is cut in the text, with an ellipsis to say so; the code itself holds all of it.
+    const text =
+      url.length > LIMITS.itemText
+        ? `${safeText(url, LIMITS.itemText - 1, "preview URL")}…`
+        : safeText(url, LIMITS.itemText, "preview URL")
+    return [{ label: "QR code", text, image }]
   } catch (error) {
     return [
       {

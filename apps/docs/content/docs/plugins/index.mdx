@@ -21,8 +21,10 @@ The server never runs code from your repo, so plugins split in two:
 
 | Plugin | Runs on | What it adds |
 | --- | --- | --- |
-| `qr()` | your GitHub Action | A QR code of the preview URL as a PNG, for opening it on a phone. No browser needed. |
+| `qr()` | your GitHub Action | A QR code of the preview URL as a PNG, for opening it on a phone. No browser needed. The caption cuts a URL over 200 characters with `…`; the code holds all of it. |
 | `screenshot({ paths })` | your GitHub Action | Screenshots of the listed paths, taken with Chromium. |
+
+Each plugin can appear once per app; listing it twice fails validation.
 
 Plugins that need Chromium or your code run in the optional `pullcast` GitHub Action on your runner, after the preview is `Ready`. The Action posts the results to your Pullcast server, authenticated with the run's GitHub OIDC token, and they show up in the comment.
 

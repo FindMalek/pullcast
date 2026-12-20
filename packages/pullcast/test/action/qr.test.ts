@@ -10,3 +10,9 @@ test("the QR png decodes back to the url it encodes", () => {
   ])
     assert.equal(decodeQrPng(qrPng(url)), url)
 })
+
+test("the QR code uses error correction level M", () => {
+  // 41 modules at L, 45 at M, 49 at Q with the border, 8 px each.
+  const png = qrPng("https://shop-frontend-pr1234.preview.example.com/some/longer/path?x=1")
+  assert.equal(png.readUInt32BE(16), 45 * 8)
+})
