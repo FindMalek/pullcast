@@ -1,9 +1,35 @@
 #!/usr/bin/env node
-const USAGE =
-  "usage: pullcast serve\n\nenv: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY"
+import { doctor } from "./doctor.ts"
+import { init } from "./init.ts"
+
+const USAGE = `usage: pullcast <command>
+
+  init     find the apps in this repo and write pullcast.config.ts
+  doctor   check pullcast.config.ts
+  serve    run the Pullcast server
+
+pullcast <command> --help for its options.
+serve env: PORT (3000), HOST (0.0.0.0), PULLCAST_DATA_DIR (./data), PULLCAST_SECRET_KEY,
+  PULLCAST_PUBLIC_URL, PULLCAST_ADMINS`
 const SERVE_NODE_MAJOR = 26
 
 async function serve(): Promise<void> {
+  let server: { close(): Promise<void> } | undefined
+  let stopping = false
+  const stop = () => {
+    if (!server) return
+    server.close().then(
+      () => process.exit(0),
+      () => process.exit(1),
+    )
+  }
+  const onSignal = () => {
+    if (stopping) return
+    stopping = true
+    stop()
+  }
+  process.once("SIGTERM", onSignal)
+  process.once("SIGINT", onSignal)
   const major = Number(process.versions.node.split(".")[0])
   if (major < SERVE_NODE_MAJOR) {
     console.error(
@@ -18,23 +44,32 @@ async function serve(): Promise<void> {
     console.error(`invalid PORT: ${process.env.PORT}`)
     process.exit(1)
   }
-  const server = await startServer({
+  server = await startServer({
     dataDir: process.env.PULLCAST_DATA_DIR ?? "./data",
     port,
     hostname: process.env.HOST ?? "0.0.0.0",
   })
-  const shutdown = () => {
-    server.close().then(
-      () => process.exit(0),
-      () => process.exit(1),
-    )
-  }
-  process.once("SIGTERM", shutdown)
-  process.once("SIGINT", shutdown)
+  if (stopping) stop()
 }
 
-const [command] = process.argv.slice(2)
-if (command === "serve") {
+const [command, ...rest] = process.argv.slice(2)
+const local = command === "init" ? init : command === "doctor" ? doctor : undefined
+if (local) {
+  local(rest, process.cwd()).then(
+    (code) => {
+      process.exitCode = code
+    },
+    (error: unknown) => {
+      console.error(`pullcast ${command} failed: ${error instanceof Error ? error.message : String(error)}`)
+      process.exitCode = 1
+    },
+  )
+} else if (command === "serve" && rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+  console.log(USAGE)
+} else if (command === "serve" && rest.length > 0) {
+  console.error(`unknown option ${rest[0]}\n\n${USAGE}`)
+  process.exitCode = 1
+} else if (command === "serve") {
   serve().catch((error: unknown) => {
     console.error(`pullcast serve failed: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(1)
