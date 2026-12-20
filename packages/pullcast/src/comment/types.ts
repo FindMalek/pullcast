@@ -46,6 +46,8 @@ export interface CommentState {
 
 export interface IssueComment {
   id: number
+  /** `https://api.github.com/repos/<owner>/<repo>/issues/<n>`: the PR the comment is on. */
+  issue_url?: string
   body?: string | null
   performed_via_github_app?: { id: number } | null
 }

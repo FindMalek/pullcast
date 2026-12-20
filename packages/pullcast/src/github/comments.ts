@@ -25,10 +25,13 @@ export async function upsertComment<T extends IssueComment>(
   input: UpsertCommentInput<T>,
 ): Promise<UpsertCommentResult | null> {
   const base = repoPath(input.repo)
+  const issue = `${base}/issues/${input.pr}`.toLowerCase()
   let sticky: T | null = null
   if (input.knownId) {
     try {
-      sticky = input.findSticky([await client.request<T>("GET", `${base}/issues/comments/${input.knownId}`)])
+      const known = await client.request<T>("GET", `${base}/issues/comments/${input.knownId}`)
+      // An id restored from an older database may name this App's comment on another PR.
+      if (known.issue_url?.toLowerCase().endsWith(issue)) sticky = input.findSticky([known])
     } catch (error) {
       // A 403 is treated like a 404: an id this App can no longer read, e.g. after a database restore, is scanned for.
       if (!(error instanceof GitHubNotFoundError) && !(error instanceof GitHubPermissionError)) throw error
@@ -41,15 +44,22 @@ export async function upsertComment<T extends IssueComment>(
     sticky = input.findSticky(items)
     if (!sticky && !complete) return null
   }
-  if (!sticky) {
-    // Not retried on a 5xx: the caller's retry scans again first, so a comment that did land isn't posted twice.
+  // Not retried on a 5xx: the caller's retry scans again first, so a comment that did land isn't posted twice.
+  const post = async (): Promise<UpsertCommentResult> => {
     const created = await client.request<{ id: number }>("POST", `${base}/issues/${input.pr}/comments`, {
       body: input.body,
     })
     return { id: created.id, created: true }
   }
+  if (!sticky) return post()
   if (sticky.body !== input.body) {
-    await client.request("PATCH", `${base}/issues/comments/${sticky.id}`, { body: input.body })
+    try {
+      await client.request("PATCH", `${base}/issues/comments/${sticky.id}`, { body: input.body })
+    } catch (error) {
+      // Deleted after it was read. Only a 404 on the list or the POST means the PR itself is gone.
+      if (!(error instanceof GitHubNotFoundError)) throw error
+      return post()
+    }
   }
   return { id: sticky.id, created: false }
 }

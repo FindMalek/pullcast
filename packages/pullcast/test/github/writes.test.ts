@@ -210,10 +210,11 @@ const mine = (comments: readonly IssueComment[]) =>
   comments.find((c) => c.performed_via_github_app?.id === 4242 && c.body?.startsWith(MARK)) ?? null
 
 /** One PR's comments on GitHub; ids 31 (ours) and 32 (a human's) exist, `endless` links comment pages forever. */
-function commentsOn(options: { endless?: boolean; status?: Record<number, number> } = {}) {
+function commentsOn(options: { endless?: boolean; status?: Record<number, number>; deletedOnPatch?: boolean } = {}) {
   const comments = new Map<number, IssueComment>([
-    [31, { id: 31, body: `${MARK} a`, performed_via_github_app: { id: 4242 } }],
-    [32, { id: 32, body: "lgtm", performed_via_github_app: null }],
+    [31, { id: 31, issue_url: `${API}/issues/12`, body: `${MARK} a`, performed_via_github_app: { id: 4242 } }],
+    [32, { id: 32, issue_url: `${API}/issues/12`, body: "lgtm", performed_via_github_app: null }],
+    [33, { id: 33, issue_url: `${API}/issues/7`, body: `${MARK} pr 7`, performed_via_github_app: { id: 4242 } }],
   ])
   return fakeGitHub([
     (call) => {
@@ -224,6 +225,10 @@ function commentsOn(options: { endless?: boolean; status?: Record<number, number
         if (status && call.method === "GET") return { status, body: { message: "nope" } }
         const comment = comments.get(id)
         if (!comment) return { status: 404, body: { message: "Not Found" } }
+        if (call.method === "PATCH" && options.deletedOnPatch) {
+          comments.delete(id)
+          return { status: 404, body: { message: "Not Found" } }
+        }
         if (call.method === "PATCH") comment.body = (call.body as { body: string }).body
         return { body: comment }
       }
@@ -317,4 +322,62 @@ test("a huge failure detail is cut by bytes so the check run summary stays under
     assert.ok(summary.trimEnd().endsWith("```"), `${char} fence closes`)
     assert.ok(!summary.includes("\uFFFD"))
   }
+})
+
+test("a sticky comment deleted between its read and the patch is posted again", async () => {
+  const { client, apiCalls } = commentsOn({ deletedOnPatch: true })
+  const result = await upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId: 31 })
+  assert.deepEqual(result, { id: 40, created: true })
+  assert.deepEqual(
+    apiCalls().map((c) => c.method),
+    ["GET", "PATCH", "POST"],
+  )
+})
+
+test("a cached id naming this app's comment on another pr is not patched", async () => {
+  const { client, apiCalls } = commentsOn()
+  const result = await upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId: 33 })
+  assert.deepEqual(result, { id: 31, created: false })
+  assert.deepEqual(
+    apiCalls()
+      .filter((c) => c.method === "PATCH")
+      .map((c) => c.url),
+    [`${API}/issues/comments/31`],
+  )
+})
+
+/** One sticky comment (31) on the scanned PR; the cached id 31 answers with `issueUrl`, a PATCH with `patchStatus`. */
+function cachedComment(pr: number, issueUrl: string | undefined, patchStatus?: number) {
+  const sticky = { id: 31, body: `${MARK} a`, performed_via_github_app: { id: 4242 } }
+  return fakeGitHub([
+    (call) => {
+      if (/\/issues\/comments\/31$/.test(call.url)) {
+        if (call.method === "PATCH" && patchStatus) return { status: patchStatus, body: { message: "nope" } }
+        return { body: { ...sticky, ...(issueUrl === undefined ? {} : { issue_url: issueUrl }) } }
+      }
+      if (call.method === "GET" && call.url.includes(`/issues/${pr}/comments`)) return { body: [sticky] }
+      if (call.method === "POST") return { status: 201, body: { id: 40 } }
+      return undefined
+    },
+  ])
+}
+
+test("a patch that fails for any reason but 404 is thrown, and nothing is posted", async () => {
+  for (const status of [502, 403]) {
+    const { client, apiCalls } = cachedComment(12, `${API}/issues/12`, status)
+    await assert.rejects(upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId: 31 }))
+    assert.equal(apiCalls().filter((c) => c.method === "POST").length, 0, `patch ${status}`)
+  }
+})
+
+test("a cached id is trusted only when its issue_url is this repo and pr, whatever the owner's case", async () => {
+  const scans = async (pr: number, issueUrl: string | undefined, owner = "acme", name = "shop") => {
+    const { client, apiCalls } = cachedComment(pr, issueUrl)
+    await upsertComment(client, { repo: { owner, repo: name }, pr, body: `${MARK} b`, findSticky: mine, knownId: 31 })
+    return apiCalls().some((c) => c.method === "GET" && c.url.includes(`/issues/${pr}/comments`))
+  }
+  assert.equal(await scans(12, "https://api.github.com/repos/NixOS/nixpkgs/issues/12", "nixos", "nixpkgs"), false)
+  assert.equal(await scans(5, `${API}/issues/52`), true, "pr 5 is not pr 52")
+  assert.equal(await scans(12, "https://api.github.com/repos/acme/other/issues/12"), true, "same number, other repo")
+  assert.equal(await scans(12, undefined), true, "no issue_url")
 })

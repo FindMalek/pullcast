@@ -275,3 +275,69 @@ test("a 304 is an error, not a redirect", async () => {
   assert.ok(error instanceof GitHubError && !(error instanceof GitHubRedirectError))
   assert.equal(error.status, 304)
 })
+
+test("a 401 does not refresh the token once the caller has aborted", async () => {
+  const controller = new AbortController()
+  const { app, apiCalls, calls } = fakeGitHub([
+    () => {
+      controller.abort(new Error("job timed out"))
+      return { status: 401, body: { message: "Bad credentials" } }
+    },
+  ])
+  await assert.rejects(app.installation(7, controller.signal).request("GET", "/x"), /job timed out/)
+  assert.equal(apiCalls().length, 1)
+  assert.equal(calls.filter((c) => c.url.endsWith("/access_tokens")).length, 1)
+})
+
+test("a jwt rejected for clock skew is not re-signed once the caller has aborted", async () => {
+  const controller = new AbortController()
+  const { app, calls } = fakeGitHub([], {
+    token: () => {
+      controller.abort(new Error("job timed out"))
+      return { status: 401, body: { message: "'Issued at' claim" }, headers: { date: new Date(T0).toUTCString() } }
+    },
+  })
+  await assert.rejects(app.installationToken(7, controller.signal), /job timed out/)
+  assert.equal(calls.length, 1)
+})
+
+test("the 401 token refresh and the clock skew re-sign carry the caller's signal", async () => {
+  const controller = new AbortController()
+  const seen: { url: string; signal: AbortSignal | null | undefined }[] = []
+  let exchanges = 0
+  let calls = 0
+  const app = createGitHubApp({
+    appId: 4242,
+    privateKey,
+    now: () => T0,
+    fetch: (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      seen.push({ url, signal: init?.signal })
+      if (url.endsWith("/access_tokens")) {
+        exchanges++
+        if (exchanges === 1)
+          return Response.json(
+            { message: "'Issued at' claim" },
+            { status: 401, headers: { date: new Date(T0).toUTCString() } },
+          )
+        return Response.json(
+          { token: `tok-${exchanges}`, expires_at: new Date(T0 + 3_600_000).toISOString() },
+          { status: 201 },
+        )
+      }
+      calls++
+      return calls === 1 ? Response.json({ message: "Bad credentials" }, { status: 401 }) : Response.json({})
+    }) as typeof fetch,
+  })
+  await app.installation(7, controller.signal).request("GET", "/x")
+  assert.deepEqual(
+    seen.map((s) => [s.url.replace(/.*\/(access_tokens|x)$/, "$1"), s.signal === controller.signal]),
+    [
+      ["access_tokens", true],
+      ["access_tokens", true],
+      ["x", true],
+      ["access_tokens", true],
+      ["x", true],
+    ],
+  )
+})

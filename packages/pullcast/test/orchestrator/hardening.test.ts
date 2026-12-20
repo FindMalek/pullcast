@@ -1374,3 +1374,53 @@ test("the reconcile never rebuilds a failed build whose PR has not moved", async
   await h.advance(60_000)
   assert.equal(fake.deploys.length, 1)
 })
+
+test("a sticky comment deleted between its read and the patch is posted again, and the outbox is kept", async () => {
+  let armed = false
+  let checkFailures = 0
+  const h = setup({
+    routes: [
+      (call) => {
+        if (!armed) return undefined
+        if (call.method === "PATCH" && /\/issues\/comments\/\d+$/.test(call.url)) {
+          armed = false
+          h.gh.comments.length = 0
+          return { status: 404, body: { message: "Not Found" } }
+        }
+        if (call.method === "POST" && call.url.endsWith("/check-runs") && checkFailures < 1) {
+          checkFailures++
+          return { status: 500, body: { message: "boom" } }
+        }
+        return undefined
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  armed = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.equal(armed, false, "the patch was refused")
+  assert.equal(checkFailures, 1)
+  assert.equal(h.gh.comments.length, 1)
+  assert.ok(h.gh.check("web", sha(2)), "the check run waiting for a retry was not dropped")
+})
+
+test("the sticky comment still updates while an app's outbox write waits for a retry", async () => {
+  const h = setup({
+    routes: [
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/check-runs")
+          ? { status: 500, body: { message: "boom" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.ok(count(h, "SELECT count(*) AS n FROM github_outbox") > 0, "the check run write is still waiting")
+  assert.match(row(h), /\| Ready \|/)
+})
