@@ -707,6 +707,136 @@ test("admin says how many events the allowlist dropped, until the list changes",
   assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/)
 })
 
+async function fakeDokploy(t: { after(fn: () => unknown): void }) {
+  const dokploy = createServer((req, res) => {
+    const ok = req.url === "/api/project.all" && req.headers["x-api-key"] === "dokploy-key-value"
+    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" })
+    res.end(ok ? "[{}]" : "{}")
+  })
+  await new Promise<void>((resolve) => dokploy.listen(0, "127.0.0.1", resolve))
+  t.after(() => dokploy.close())
+  return `http://127.0.0.1:${(dokploy.address() as AddressInfo).port}`
+}
+
+test("the doctor endpoint answers only the owner's token, reports each check, and shows no secret", async (t) => {
+  const env = await boot(t, {}, [githubRepo])
+  const { csrf, sameOrigin } = await adminSession(env)
+  const dokployUrl = await fakeDokploy(t)
+  await env.post("/admin/provider", { csrf, url: dokployUrl, apiKey: "dokploy-key-value" }, sameOrigin)
+  await env.post("/admin/previews", { csrf, domain: "preview.example.com", serverId: "" }, sameOrigin)
+  await env.post("/admin/allowlist", { csrf, allow: "acme/shop" }, sameOrigin)
+  const doctor = (token?: string, query = "") =>
+    fetch(`${env.base}/api/doctor${query}`, token ? { headers: { authorization: `Bearer ${token}` } } : {})
+
+  assert.equal((await doctor()).status, 401)
+  assert.equal((await doctor("pcd_guess")).status, 401, "no token made yet")
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  assert.ok(token, "the new token is shown once")
+  assert.equal((await doctor(`${token}x`)).status, 401)
+
+  const res = await doctor(token, "?repo=acme/shop")
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("cache-control"), "no-store")
+  const text = await res.text()
+  const checks = (JSON.parse(text) as { checks: { name: string; status: string }[] }).checks
+  assert.deepEqual(
+    checks.map((c) => [c.name, c.status]),
+    [
+      ["app", "pass"],
+      ["installations", "pass"],
+      ["dokploy", "pass"],
+      ["domain", "pass"],
+      ["allowlist", "pass"],
+      ["repo", "pass"],
+    ],
+  )
+  for (const secret of [
+    "dokploy-key-value",
+    CONVERSION.client_secret,
+    CONVERSION.webhook_secret,
+    "PRIVATE KEY",
+    token,
+  ]) {
+    assert.ok(!text.includes(secret), "no secret in the answer")
+  }
+  assert.ok(!(await (await env.get("/admin", sameOrigin.cookie)).text()).includes(token), "shown only once")
+
+  const notAllowed = (await (await doctor(token, "?repo=acme/tagged")).json()) as {
+    checks: { name: string; status: string; detail: string }[]
+  }
+  assert.match(notAllowed.checks.at(-1)?.detail ?? "", /not in the allowed repos/)
+  assert.equal(notAllowed.checks.at(-1)?.status, "fail")
+
+  await env.post("/admin/doctor-token", { csrf }, sameOrigin)
+  assert.equal((await doctor(token)).status, 401, "a new token replaces the old one")
+})
+
+test("the doctor matches a repo by its GitHub id, so a new repo on an allowed name is not allowed", async (t) => {
+  let shopId = 77
+  const env = await boot(t, {}, [
+    (url, init) => {
+      if (url.pathname === "/repos/acme/flaky/installation") return json({ message: "Bad Gateway" }, 502)
+      if (url.pathname === "/repos/acme/shop") return json({ id: shopId, full_name: "acme/shop", owner: { id: 1001 } })
+      return githubRepo(url, init)
+    },
+  ])
+  const { csrf, sameOrigin } = await adminSession(env)
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "acme/shop" }, sameOrigin)).status, 303)
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  const repoCheck = async (repo: string) => {
+    const res = await fetch(`${env.base}/api/doctor?repo=${repo}`, { headers: { authorization: `Bearer ${token}` } })
+    const text = await res.text()
+    assert.ok(!text.includes("ghs_installation"), "no token in the answer")
+    return (JSON.parse(text) as { checks: { name: string; status: string; detail: string }[] }).checks.at(-1)
+  }
+  assert.deepEqual(await repoCheck("acme/shop"), {
+    name: "repo",
+    status: "pass",
+    detail: "acme/shop: the App is installed and the repo is allowed",
+  })
+  shopId = 99
+  assert.deepEqual(await repoCheck("acme/shop"), {
+    name: "repo",
+    status: "fail",
+    detail: "acme/shop is not in the allowed repos",
+  })
+  assert.deepEqual(await repoCheck("acme/flaky"), {
+    name: "repo",
+    status: "warn",
+    detail: "GitHub didn't answer, try again",
+  })
+  assert.deepEqual(await repoCheck("acme/gone"), {
+    name: "repo",
+    status: "fail",
+    detail: "the App is not installed on acme/gone",
+  })
+})
+
+test("the doctor endpoint reports what is missing and is rate limited", async (t) => {
+  const env = await boot(t)
+  const { csrf, sameOrigin } = await adminSession(env)
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  const res = await fetch(`${env.base}/api/doctor`, { headers: { authorization: `Bearer ${token}` } })
+  const checks = ((await res.json()) as { checks: { name: string; status: string }[] }).checks
+  assert.deepEqual(
+    checks.filter((c) => c.status !== "pass").map((c) => [c.name, c.status]),
+    [
+      ["dokploy", "fail"],
+      ["domain", "fail"],
+      ["allowlist", "warn"],
+    ],
+  )
+  let limited = 0
+  for (let i = 0; i < 40; i++) {
+    const r = await fetch(`${env.base}/api/doctor`, { headers: { authorization: "Bearer pcd_wrong" } })
+    if (r.status === 429) limited += 1
+  }
+  assert.ok(limited > 0, "repeated calls are refused for a while")
+})
+
 const signedPush = (env: Awaited<ReturnType<typeof boot>>, delivery: string, repository: unknown) => {
   const body = JSON.stringify({ action: "opened", number: 3, repository })
   return fetch(`${env.base}/webhooks/github`, {
@@ -775,6 +905,13 @@ test("a list saved before ids allows nothing and asks to be saved again", async 
 
   const csrf = decodeEntities(/name="csrf" value="([^"]+)"/.exec(html)?.[1] ?? "")
   const sameOrigin = { cookie: session, "sec-fetch-site": "same-origin" }
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  const doctor = await fetch(`${env.base}/api/doctor`, { headers: { authorization: `Bearer ${token}` } })
+  assert.deepEqual(
+    ((await doctor.json()) as { checks: { name: string }[] }).checks.find((c) => c.name === "allowlist"),
+    { name: "allowlist", status: "warn", detail: "saved before ids were pinned, save it again on /admin" },
+  )
   assert.equal((await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)).status, 303)
   assert.doesNotMatch(await (await env.get("/admin", session)).text(), /save the list again/)
   assert.equal(

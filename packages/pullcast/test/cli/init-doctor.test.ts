@@ -281,3 +281,56 @@ test("both commands answer --help and reject unknown options", async (t) => {
     assert.match(bad.err, /unknown option --nope/)
   }
 })
+
+test("doctor --server prints the server's checks with the token from PULLCAST_TOKEN", async (t) => {
+  const { createServer } = await import("node:http")
+  const seen: { auth?: string; url?: string }[] = []
+  const server = createServer((req, res) => {
+    seen.push({ auth: req.headers.authorization, url: req.url })
+    if (req.headers.authorization !== "Bearer pcd_test") {
+      res.writeHead(401, { "content-type": "application/json" })
+      return res.end('{"error":"unauthorized"}')
+    }
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(
+      JSON.stringify({
+        checks: [
+          { name: "dokploy", status: "pass", detail: "Dokploy answered with 2 projects" },
+          { name: "repo", status: "fail", detail: "acme/shop is not in the allowed repos\u001b[31m" },
+        ],
+      }),
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const root = await repo(t, {
+    "pullcast.config.ts":
+      'export default { provider: "keep", apps: { web: { build: { dockerfile: "Dockerfile" }, port: 3000, health: "/" } } }\n',
+    Dockerfile: "FROM scratch\n",
+  })
+  const runWith = (token: string | undefined, ...args: string[]) =>
+    new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" }
+      delete env.PULLCAST_TOKEN
+      if (token) env.PULLCAST_TOKEN = token
+      execFile(process.execPath, [CLI, ...args], { cwd: root, env, timeout: 20_000 }, (error, out, err) =>
+        resolve({ code: error ? Number(error.code ?? 1) : 0, out, err }),
+      )
+    })
+
+  const result = await runWith("pcd_test", "doctor", "--server", url, "--repo", "acme/shop")
+  assert.equal(result.code, 1, result.err)
+  assert.match(result.out, /server\.dokploy\s+pass\s+Dokploy answered with 2 projects/)
+  assert.match(result.out, /server\.repo\s+fail\s+acme\/shop is not in the allowed repos/)
+  assert.ok(!result.out.includes("\u001b"), "server text is cleaned")
+  assert.equal(seen.at(-1)?.url, "/api/doctor?repo=acme%2Fshop")
+
+  const noToken = await runWith(undefined, "doctor", "--server", url)
+  assert.match(noToken.out, /server\s+fail\s+set PULLCAST_TOKEN/)
+  const wrong = await runWith("pcd_nope", "doctor", "--server", url)
+  assert.match(wrong.out, /server\s+fail\s+the server refused the token/)
+  const cleartext = await runWith("pcd_test", "doctor", "--server", "http://example.com")
+  assert.match(cleartext.out, /server\s+fail\s+use https/)
+  assert.ok(!seen.some((s) => s.url === undefined), "nothing else was called")
+})
