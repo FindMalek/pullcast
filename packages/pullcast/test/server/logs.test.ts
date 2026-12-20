@@ -8,6 +8,7 @@ import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import vm from "node:vm"
 import { Hono } from "hono"
+import type { GitHubClient } from "../../src/github/client.ts"
 import type { DeployRef, ProviderAdapter } from "../../src/providers/index.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createSecretStore, type LogService, startServer } from "../../src/server/index.ts"
@@ -64,6 +65,7 @@ function setup(
     trustedProxies?: number
     adapter?: (fake: FakeLog) => (name: string) => ProviderAdapter | undefined
     db?: DatabaseSync
+    github?: (installationId: number) => GitHubClient
   } = {},
 ) {
   const db = options.db ?? openDatabase(":memory:")
@@ -91,6 +93,7 @@ function setup(
       ? { clientIp: (c) => c.req.header("x-test-ip") ?? "1.1.1.1" }
       : { trustedProxies: options.trustedProxies }),
     ...(options.limits ? { limits: options.limits } : {}),
+    ...(options.github ? { github: options.github } : {}),
   })
   const hono = new Hono()
   service.mount(hono)
@@ -382,6 +385,54 @@ test("public repos get no link and are refused until sign-in exists", async () =
     assert.equal(res.status, 403)
     assert.match(await res.text(), /sign-in/)
   }
+})
+
+/** GitHub's `GET /repos/acme/shop`, one answer per call; a thrown answer is a failed request. */
+function repoReads(...answers: ({ id: number; private: boolean } | Error)[]) {
+  const paths: string[] = []
+  const github = (installationId: number) =>
+    ({
+      async request<T>(_method: string, path: string): Promise<T> {
+        assert.equal(installationId, 5)
+        paths.push(path)
+        const answer = answers.shift() ?? assert.fail("unexpected repo read")
+        if (answer instanceof Error) throw answer
+        return answer as T
+      },
+    }) as unknown as GitHubClient
+  return { github, paths }
+}
+
+test("a link stops opening once GitHub says the repo went public, even with the event missed", async () => {
+  const gh = repoReads({ id: REPO, private: false })
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const url = h.page()
+  const res = await h.get(url)
+  assert.equal(res.status, 403)
+  assert.deepEqual(gh.paths, ["/repos/acme/shop"])
+  assert.equal(h.service.link(REPO, 12, "web", SHA), undefined, "no new links either")
+})
+
+test("a repo's visibility is read once per cache window, and a failed read opens nothing", async () => {
+  const gh = repoReads({ id: REPO, private: true }, new Error("github down"), { id: REPO, private: true })
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const url = h.page()
+  assert.equal((await h.get(url)).status, 200)
+  assert.equal((await h.get(url)).status, 200)
+  assert.equal(gh.paths.length, 1)
+  h.clock.now += 5 * 60_000 + 1
+  assert.equal((await h.get(url)).status, 403)
+  assert.equal((await h.get(url)).status, 200)
+  assert.equal(gh.paths.length, 3)
+})
+
+test("a repo name that now points at another repo opens nothing", async () => {
+  const gh = repoReads({ id: REPO + 1, private: true })
+  const h = setup({ github: gh.github })
+  h.build("web")
+  assert.equal((await h.get(h.page())).status, 403)
 })
 
 test("logs older than the retention are pruned", async () => {
