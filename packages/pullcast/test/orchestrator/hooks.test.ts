@@ -272,3 +272,43 @@ test("a fork build without hook secret headers gets the plain fork warning", asy
   assert.match(check, /approved fork commit/)
   assert.doesNotMatch(check, /hook secret headers/)
 })
+
+for (const [kind, warned] of [
+  ["plain", false],
+  ["secret", true],
+] as const) {
+  test(`a fork build whose hook has only a ${kind} header ${warned ? "names" : "doesn't name"} hook secret headers`, async () => {
+    const value =
+      kind === "secret" ? { kind: "secret" as const, name: "SEED_KEY" } : { kind: "plain" as const, template: "{{pr}}" }
+    const only: PreviewConfig = {
+      ...config,
+      apps: {
+        web: {
+          ...seeded.apps.web!,
+          hooks: { afterDeploy: { method: "POST", path: "/seed", headers: { "x-a": value } } },
+        },
+      },
+    }
+    const h = setup({ configs: () => only, secret: () => "seed-secret", hookFetch: async () => answer(200, {}) })
+    h.pr("opened", 12, sha(1), { fork: true })
+    await h.run()
+    h.gh.permissions.set("maintainer", "write")
+    h.gh.pulls.set(12, pullRequest(12, sha(1), { fork: true }))
+    h.clock.now += 1000
+    h.deliver("issue_comment", {
+      action: "created",
+      issue: { number: 12, pull_request: {} },
+      comment: {
+        body: "/pullcast deploy",
+        user: { login: "maintainer" },
+        created_at: new Date(h.clock.now).toISOString(),
+      },
+      repository,
+      installation: { id: 5 },
+    })
+    await h.run()
+    const check = JSON.stringify(h.gh.check("web", sha(1)))
+    assert.match(check, /approved fork commit/)
+    assert.equal(/hook secret headers/.test(check), warned)
+  })
+}

@@ -121,6 +121,11 @@ Use a separate registrable domain for previews, for example the server at `pullc
 
 Drafts and bot PRs are skipped by default.
 
+## Upgrading
+
+- **Allowed repos**: entries are now pinned to GitHub ids. A list saved by an older Pullcast, in the old name-only format, allows nothing after the upgrade, so no repo gets previews until you open `/admin` and save the list again. Saving looks each name up on GitHub and pins it. See [the allowlist](/docs/security#connection-allowlist).
+- **GitHub App events**: an App created by an older Pullcast needs **Repository** events ticked by hand; see [GitHub App](/docs/self-hosting/github-app).
+
 ## Example
 
 [the-keep](/docs/self-hosting/the-keep) is the reference install that will run Pullcast's own previews.
