@@ -842,7 +842,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       ...(adapter.snapshotContainers && before
         ? {
             isNewContainer: async () => {
-              up = newContainerUp(await adapter.snapshotContainers!(ref, signal), before)
+              const current = await adapter.snapshotContainers!(ref, signal)
+              // Start-first keeps the old container until the new one is healthy, so an empty list after a snapshot
+              // that had one, or after the new one was seen up, is a bad read, not a crash: the last answer stands.
+              if (current.length === 0 && (before.length > 0 || up === true)) return false
+              up = newContainerUp(current, before)
               return up
             },
           }

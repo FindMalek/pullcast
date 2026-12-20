@@ -513,6 +513,44 @@ test("a container check that never answers is no reason to stop the preview", as
   assert.match(row(h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
 })
 
+/** Container lists answered in order (the first is the pre-deploy snapshot), a probe that never passes, counted stops. */
+function containerLists(...lists: ContainerInfo[][]) {
+  const fake = new FakeProvider()
+  let stops = 0
+  const provider = override(fake, {
+    async snapshotContainers() {
+      return lists.shift() ?? []
+    },
+    async afterUnhealthy() {
+      stops++
+      return "stopped" as const
+    },
+  })
+  const h = setup({
+    provider,
+    probeImpl: async (o) => {
+      await o.isNewContainer?.()
+      await o.isNewContainer?.()
+      return { state: "unhealthy", error: "certificate not ready" }
+    },
+  })
+  return { fake, h, stops: () => stops }
+}
+
+test("an empty container list after the new container was seen up does not stop the preview", async () => {
+  const t = containerLists([], [{ id: "b", running: true, health: "healthy" }], [])
+  await opened(t)
+  assert.equal(t.stops(), 0)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+})
+
+test("an empty container list on a redeploy, while start-first keeps the old one, does not stop the preview", async () => {
+  const t = containerLists([{ id: "a", running: true, health: "healthy" }], [], [])
+  await opened(t)
+  assert.equal(t.stops(), 0)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+})
+
 test("the check run of a stopped preview says it was stopped", async () => {
   const t = noContainer(async () => "stopped")
   await opened(t)
