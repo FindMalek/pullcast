@@ -325,14 +325,20 @@ export class DokployProvider implements ProviderAdapter {
     }
     // Rows Dokploy fails before the build starts have no log file.
     if (!row.logPath) return
-    let yielded = 0
-    const socket = this.follow(ref, row.logPath, signal)
-    for await (const line of socket.lines) {
-      yielded += 1
-      yield line
+    let sent = 0
+    for (let reconnects = 0; ; reconnects += 1) {
+      // Dokploy's socket replays the file from its first line (`tail -n +1 -f`), so a reconnect skips what was sent.
+      const socket = this.follow(ref, row.logPath, signal, sent)
+      for await (const line of socket.lines) {
+        sent += 1
+        yield line
+      }
+      if (signal.aborted || socket.complete()) return
+      // Only a socket that never delivers (a bad key, a wrong path) falls back to polling.
+      if (!socket.delivered() || reconnects >= MAX_LOG_RECONNECTS) break
+      if (!(await this.wait(this.pollMs, signal))) return
     }
-    if (signal.aborted || socket.complete()) return
-    for await (const line of this.pollLogs(ref, row.deploymentId, yielded, signal)) yield line
+    for await (const line of this.pollLogs(ref, row.deploymentId, sent, signal)) yield line
   }
 
   async list(owner: InstanceTag, signal?: AbortSignal): Promise<AppRef[]> {
@@ -515,8 +521,9 @@ export class DokployProvider implements ProviderAdapter {
   /**
    * Dokploy's socket sends the whole log so far, then tails it and never closes, so the build's end comes from polling.
    * A bad key opens the socket and closes it with no data; `complete` is false then and the log file is read instead.
+   * The first `skip` lines are ones an earlier socket already sent.
    */
-  private follow(ref: DeployRef, logPath: string, signal: AbortSignal) {
+  private follow(ref: DeployRef, logPath: string, signal: AbortSignal, skip = 0) {
     const url = new URL("listen-deployment", this.client.base)
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
     url.searchParams.set("logPath", logPath)
@@ -528,6 +535,13 @@ export class DokployProvider implements ProviderAdapter {
     const decoder = new TextDecoder()
     const buffer = new LineBuffer()
     const pending: string[] = []
+    let toSkip = skip
+    const queue = (lines: string[]) => {
+      for (const line of lines) {
+        if (toSkip > 0) toSkip -= 1
+        else pending.push(line)
+      }
+    }
     let received = false
     let closed = false
     let ended = false
@@ -537,8 +551,10 @@ export class DokployProvider implements ProviderAdapter {
     socket.addEventListener("message", (event: MessageEvent) => {
       received = true
       lastDataAt = Date.now()
-      const chunk = typeof event.data === "string" ? event.data : decoder.decode(event.data as ArrayBuffer)
-      pending.push(...buffer.push(chunk))
+      // A multibyte character may be split across binary frames, so the decoder keeps the partial bytes.
+      const chunk =
+        typeof event.data === "string" ? event.data : decoder.decode(event.data as ArrayBuffer, { stream: true })
+      queue(buffer.push(chunk))
       notify()
     })
     const onClose = () => {
@@ -572,7 +588,8 @@ export class DokployProvider implements ProviderAdapter {
             const quiet = now - lastDataAt >= self.pollMs
             if ((received && quiet) || now - terminalAt >= grace) {
               ended = received
-              pending.push(...buffer.flush())
+              queue(buffer.push(decoder.decode()))
+              queue(buffer.flush())
               while (pending.length) yield pending.shift()!
               return
             }
@@ -593,13 +610,15 @@ export class DokployProvider implements ProviderAdapter {
         if (socket.readyState === socket.CONNECTING || socket.readyState === socket.OPEN) socket.close()
       }
     }
-    return { lines: lines(), complete: () => ended }
+    return { lines: lines(), complete: () => ended, delivered: () => received }
   }
 
   /**
    * `deployment.readLogs` returns the file up to its last `LOG_WINDOW` lines, so lines already sent are skipped by
-   * count. Past that the window no longer starts at the file's first line and can't be placed, so the stream says so
-   * and stops instead of skipping or repeating lines.
+   * count. A full window may not start at the file's first line and can't be placed: the stream says so first, adds
+   * the window only when nothing was sent yet (it is then the log's newest lines), and stops. Lines are split like the
+   * socket's, so a count from one applies to the other: blank lines are kept, only the segment after the last line
+   * break is held while the build runs.
    */
   private async *pollLogs(
     ref: DeployRef,
@@ -613,17 +632,18 @@ export class DokployProvider implements ProviderAdapter {
       const terminal = TERMINAL_STATES.has((await this.inspect(ref, signal)).status.state)
       const text = await this.client.get<string>("deployment.readLogs", { deploymentId, tail: LOG_WINDOW }, signal)
       const lines = (text ?? "").split(/\r?\n/)
-      const full = lines.length - (lines.at(-1) === "" ? 1 : 0) >= LOG_WINDOW
       // Until the build ends the last segment may be a line still being written.
-      if (!terminal) lines.pop()
-      else while (lines.at(-1) === "") lines.pop()
+      const last = lines.pop()
+      const full = lines.length + (last ? 1 : 0) >= LOG_WINDOW
+      if (terminal && last) lines.push(last)
+      if (full) {
+        yield LOG_CUT_NOTICE
+        if (sent === 0) for (const line of lines) if (!signal.aborted) yield line
+        return
+      }
       for (; sent < lines.length; sent += 1) {
         if (signal.aborted) return
         yield lines[sent]!
-      }
-      if (full) {
-        yield LOG_CUT_NOTICE
-        return
       }
       if (terminal || !(await this.wait(this.pollMs, signal))) return
     }
@@ -723,8 +743,9 @@ const LOG_WINDOW = 10_000
 
 const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
 
-const LOG_CUT_NOTICE = `pullcast: the log is past the ${LOG_WINDOW.toLocaleString("en-US")} lines Dokploy serves while polling; the rest is in Dokploy`
-// biome-ignore lint/suspicious/noControlCharactersInRegex: C1 controls, which some terminals act on
+const LOG_CUT_NOTICE = `pullcast: this log has at least ${LOG_WINDOW.toLocaleString("en-US")} lines, as many as Dokploy serves while polling; the full log is in Dokploy`
+/** Socket reconnects after a drop, each replaying the file; past this the log file is polled instead. */
+const MAX_LOG_RECONNECTS = 5
 const C1 = /[\x80-\x9f]/g
 
 /** Dokploy's own `errorMessage` may carry a raw command output, so it gets the same cleaning as the log tail. */

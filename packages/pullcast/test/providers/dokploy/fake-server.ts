@@ -106,6 +106,8 @@ export class FakeDokploy {
   containerState = "running"
   /** Makes `application.delete` drop the row but leave the Swarm service running, as a failed `docker service rm` does. */
   leaveServiceOnDelete = false
+  /** Closes every new log socket without data, as a rejected key does. */
+  refuseSockets = false
   /** Swarm services whose app row is gone. */
   readonly strayServices: string[] = []
   /** Log socket handshakes: the key and serverId each one carried. */
@@ -260,7 +262,12 @@ export class FakeDokploy {
     return this.lastTick
   }
 
-  private appendLog(logPath: string, text: string): void {
+  /** Drops every open log socket, as a proxy restart or a network blip does. */
+  dropSockets(): void {
+    for (const set of this.tails.values()) for (const socket of set) socket.destroy()
+  }
+
+  appendLog(logPath: string, text: string): void {
     this.logs.set(logPath, (this.logs.get(logPath) ?? "") + text)
     for (const socket of this.tails.get(logPath) ?? []) socket.write(frame(1, Buffer.from(text)))
   }
@@ -281,6 +288,7 @@ export class FakeDokploy {
     const row = this.rows.find((r) => r.logPath === logPath)
     const appServer = row ? (this.apps.get(row.applicationId)?.serverId ?? null) : null
     if (
+      this.refuseSockets ||
       url.pathname !== "/listen-deployment" ||
       apiKey !== this.apiKey ||
       !this.logs.has(logPath) ||
