@@ -1,5 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite"
-import type { AppStatus, SkipReason } from "../comment/index.ts"
+import type { AppStatus, CommentField, SkipReason } from "../comment/index.ts"
 import type { AppRef, DeployRef } from "../providers/index.ts"
 import type { AppConfig } from "./types.ts"
 
@@ -67,13 +67,16 @@ export interface AppRow {
   retry_at: number | null
   url: string | null
   flagged: string | null
+  /** Filled in at Ready; a secret field keeps only its label. */
+  fields: CommentField[] | null
   updated_at: number
 }
 
-type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref"> & {
+type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref" | "fields"> & {
   spec: string
   flight: string | null
   app_ref: string | null
+  fields: string | null
 }
 
 const toApp = (raw: RawAppRow): AppRow => ({
@@ -81,6 +84,7 @@ const toApp = (raw: RawAppRow): AppRow => ({
   spec: JSON.parse(raw.spec),
   flight: raw.flight === null ? null : JSON.parse(raw.flight),
   app_ref: raw.app_ref === null ? null : JSON.parse(raw.app_ref),
+  fields: raw.fields === null ? null : JSON.parse(raw.fields),
 })
 
 export type AppPatch = Partial<Omit<AppRow, "repo_id" | "pr_number" | "app" | "gen" | "updated_at">>
@@ -102,7 +106,7 @@ export interface GitHubObjects {
   deployment_id: number | null
 }
 
-const JSON_COLUMNS = new Set(["spec", "flight", "app_ref"])
+const JSON_COLUMNS = new Set(["spec", "flight", "app_ref", "fields"])
 
 export type Store = ReturnType<typeof createStore>
 

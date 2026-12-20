@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { matchesGlob } from "node:path"
-import { type AppStatus, type CommentApp, findStickyComment, MAX_APPS, renderComment } from "../comment/index.ts"
+import {
+  type AppStatus,
+  type CommentApp,
+  type CommentField,
+  findStickyComment,
+  MAX_APPS,
+  renderComment,
+} from "../comment/index.ts"
+import type { TemplateContext } from "../config/template.ts"
 import {
   createDeployment,
   type GitHubClient,
@@ -14,7 +22,7 @@ import {
   upsertCheckRun,
   upsertComment,
 } from "../github/index.ts"
-import { probeHealth } from "../net/safe-fetch.ts"
+import { probeHealth, safeFetch } from "../net/safe-fetch.ts"
 import {
   type AppRef,
   ArchiveTooLargeError,
@@ -33,6 +41,7 @@ import { transaction } from "../server/db.ts"
 import type { Job } from "../server/jobs.ts"
 import type { JobHandler } from "../server/runner.ts"
 import { PayloadError, type PullRequestView, readEvent, readPullRequest } from "./events.ts"
+import { renderFields, runHook } from "./hooks.ts"
 import { appSpec, previewHost, SpecError } from "./spec.ts"
 import { type AppPatch, type AppRow, createStore, type Flight, type OutboxRow, type PrRow } from "./store.ts"
 import type { AppConfig, Connection, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
@@ -113,6 +122,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   const lostAfterMs = options.lostAfterMs ?? 30 * 60_000
   const stuckAfterMs = options.stuckAfterMs ?? 60 * 60_000
   const probe = options.probe ?? probeHealth
+  const hookFetch = options.hookFetch ?? safeFetch
   const store = createStore(db, now)
   const tag = { instance: options.instance }
   /** Earliest next GitHub write per PR after a failure or a rate limit; new reports do not pull it earlier. */
@@ -695,6 +705,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     let result: PreviewStatus
     let detail = status.error
+    let fields: CommentField[] | null = null
     if (!wanted(row)) result = "superseded"
     else if (status.sha && status.sha !== flight.sha) {
       result = "failed"
@@ -703,6 +714,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const health = await checkHealth(connection, row, flight, signal)
       result = health.ok ? "ready" : "unhealthy"
       if (!health.ok) detail = health.detail
+      else {
+        const ready = await afterReady(row, flight, signal)
+        fields = ready.fields
+        if (ready.detail !== undefined) {
+          result = "hook-failed"
+          detail = ready.detail
+        }
+      }
     } else result = status.state as PreviewStatus
 
     // A push or a close may have landed while the probe ran: what the app wants is read again before writing.
@@ -711,20 +730,54 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       if (!fresh || fresh.flight?.id !== flight.id) return undefined
       const superseded = !wanted(fresh)
       const final: PreviewStatus = superseded ? "superseded" : result
-      const url = final === "ready" || final === "unhealthy" ? `https://${fresh.spec.host}` : fresh.url
+      const up = final === "ready" || final === "hook-failed"
+      const url = up || final === "unhealthy" ? `https://${fresh.spec.host}` : fresh.url
       const next =
         superseded && fresh.teardown === 0 && fresh.target_sha
           ? { status: "queued" as AppStatus, sha: fresh.target_sha, resubmitted: 0 }
           : superseded && fresh.teardown === 0 && fresh.skip_reason
             ? { status: "skipped" as AppStatus }
             : { status: final as AppStatus }
-      if (!store.update(fresh, { flight: null, flagged: null, url, ...next }, true)) return undefined
+      const patch = { flight: null, flagged: null, url, fields: up ? fields : null, ...next }
+      if (!store.update(fresh, patch, true)) return undefined
       report(fresh, flight.sha, final, superseded ? undefined : detail, url)
       return final
     })
     if (outcome === undefined) return
     syncSoon(row.repo_id, row.pr_number)
     log.info("build finished", { app: row.app, sha: flight.sha, result: outcome })
+  }
+
+  /** Runs `afterDeploy` and fills the fields; a hook failure is the detail of `Ready, hook failed`. */
+  async function afterReady(
+    row: AppRow,
+    flight: Flight,
+    signal: AbortSignal,
+  ): Promise<{ fields: CommentField[]; detail?: string }> {
+    const ctx: TemplateContext = {
+      url: `https://${row.spec.host}`,
+      pr: row.pr_number,
+      sha: flight.sha,
+      branch: store.pr(row.repo_id, row.pr_number)?.branch ?? "",
+      apps: Object.fromEntries(store.apps(row.repo_id, row.pr_number).map((r) => [r.app, `https://${r.spec.host}`])),
+    }
+    const hook = row.spec.config.hooks?.afterDeploy
+    let detail: string | undefined
+    if (hook) {
+      const { allowedCidrs, resolve, ca } = options.probeOptions ?? {}
+      const ran = await runHook("afterDeploy", hook, ctx, {
+        fetch: hookFetch,
+        secret: (name) => options.secret?.(row.repo_id, name),
+        network: { allowedCidrs, resolve, ca },
+      })
+      signal.throwIfAborted()
+      if (ran.ok) ctx.hooks = { afterDeploy: ran.response }
+      else detail = ran.detail
+    }
+    const fields = renderFields(row.spec.config.fields, ctx, (label, error) =>
+      log.warn("field not filled", { app: row.app, label, error: String(error) }),
+    )
+    return detail === undefined ? { fields } : { fields, detail }
   }
 
   async function checkHealth(
@@ -897,6 +950,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (position) app.queuePosition = position
         if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
         if (row.url) app.url = row.url
+        if (row.fields?.length && (row.status === "ready" || row.status === "hook-failed")) app.fields = row.fields
         return app
       })
       await upsertComment<IssueComment>(client, {

@@ -124,6 +124,9 @@ const MIGRATIONS: readonly string[] = [
     job_id INTEGER NOT NULL
   );
   `,
+  `
+  ALTER TABLE preview_apps ADD COLUMN fields TEXT;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
