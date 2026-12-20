@@ -271,8 +271,9 @@ test("reads multi-line flow lists and refuses YAML it does not understand", asyn
   assert.match(anchored.warnings[0] ?? "", /pnpm-workspace.yaml packages not read/)
 })
 
-test("hostile globs finish quickly", { timeout: 2000 }, async () => {
+test("hostile globs finish quickly", async () => {
   const name = "a".repeat(250)
+  const started = performance.now()
   const result = await discoverApps(
     memoryFs({
       "pnpm-workspace.yaml": `packages:\n  - "${Array(60).fill("**").join("/")}/zzz"\n  - "p/${"*a".repeat(12)}*b"\n`,
@@ -281,6 +282,7 @@ test("hostile globs finish quickly", { timeout: 2000 }, async () => {
     }),
   )
   assert.deepEqual(result.apps, [])
+  assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
 })
 
 test("caps the suggested config and never writes a refused key", async () => {
@@ -307,11 +309,25 @@ test("a hostile pattern set over a deep tree stops at the work budget", { timeou
     .fill(`**/*${"a".repeat(60)}b`)
     .join("/")}`
   const yaml = (n: number) => ["packages:", '  - "p/**"', ...Array(n).fill(`  - "${hostile}"`)].join("\n")
-  const slow = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(20) }))
+  const slow = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(99) }))
   assert.ok(slow.warnings.some((w) => w.startsWith("workspace patterns took too long to match")))
-  const capped = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": yaml(21) }))
-  assert.deepEqual(capped.apps, [])
-  assert.ok(capped.warnings.some((w) => w.startsWith("only 20 negated workspace patterns are read, 1 ignored")))
+})
+
+test("negations are not capped below the pattern cap, which the warning names", async () => {
+  const web = {
+    "apps/web/package.json": pkg({ name: "web", scripts: { dev: "next dev" }, dependencies: { next: "15" } }),
+  }
+  const yaml = (lines: string[]) => ({
+    ...web,
+    "pnpm-workspace.yaml": `packages:\n${lines.map((l) => `  - "${l}"\n`).join("")}`,
+  })
+  const negations = Array.from({ length: 30 }, (_, i) => `!apps/n${i}`)
+  assert.deepEqual(
+    (await discoverApps(memoryFs(yaml(["apps/*", ...negations])))).apps.map((a) => a.dir),
+    ["apps/web"],
+  )
+  const over = await discoverApps(memoryFs(yaml(["apps/*", ...Array.from({ length: 100 }, (_, i) => `p${i}/*`)])))
+  assert.deepEqual(over.warnings, ["workspace patterns are capped at 100, 1 more ignored"])
 })
 
 test("warns on glob syntax it does not support and decodes YAML escapes", async () => {
@@ -325,7 +341,10 @@ test("warns on glob syntax it does not support and decodes YAML escapes", async 
     result.apps.map((a) => a.dir),
     ["apps/web"],
   )
-  assert.match(result.warnings[0] ?? "", /\{x,y\}\/\* uses glob syntax this reader does not support/)
+  assert.match(
+    result.warnings[0] ?? "",
+    /\{x,y\}\/\* uses \( \) \{ \} \[ \], .* not even as literal characters; use \* instead/,
+  )
   const bad = await discoverApps(memoryFs({ "pnpm-workspace.yaml": 'packages:\n  - "\\q"\n' }))
   assert.match(bad.warnings[0] ?? "", /unsupported escape/)
 })
@@ -392,7 +411,99 @@ test("scoped directories match, and an unreadable negation lists nothing rather 
     memoryFs({ ...files, "pnpm-workspace.yaml": "packages:\n  - packages/@acme/*\n  - '!**/{old,legacy}'\n" }),
   )
   assert.deepEqual(refused.apps, [])
-  assert.match(refused.warnings.at(-1) ?? "", /negated workspace pattern could not be read, so no packages are listed/)
+  assert.match(
+    refused.warnings.at(-1) ?? "",
+    /could not be read, so the patterns it may narrow are skipped: packages\/@acme\/\*$/,
+  )
+})
+
+test("an unreadable negation drops only the patterns it can reach, and one outside the repo drops none", async () => {
+  const next = (name: string) => pkg({ name, scripts: { dev: "next dev" }, dependencies: { next: "15" } })
+  const files = {
+    "apps/web/package.json": next("web"),
+    "apps/old/package.json": next("old"),
+    "sites/docs/package.json": next("docs"),
+  }
+  const run = async (negation: string) =>
+    discoverApps(
+      memoryFs({ ...files, "pnpm-workspace.yaml": `packages:\n  - apps/*\n  - sites/*\n  - '${negation}'\n` }),
+    )
+  const braces = await run("!apps/{old,legacy}")
+  assert.deepEqual(
+    braces.apps.map((a) => a.dir),
+    ["sites/docs"],
+  )
+  assert.match(braces.warnings.at(-1) ?? "", /may narrow are skipped: apps\/\*$/)
+  for (const outside of ["!../shared/**", "!/etc/**"]) {
+    const result = await run(outside)
+    assert.deepEqual(
+      result.apps.map((a) => a.dir),
+      ["apps/old", "apps/web", "sites/docs"],
+      outside,
+    )
+    assert.deepEqual(result.warnings, [`workspace pattern ${outside} points outside the repo, ignored`])
+  }
+  const tidy = await run("!apps/../apps/old")
+  assert.deepEqual(
+    tidy.apps.map((a) => a.dir),
+    ["apps/web", "sites/docs"],
+  )
+})
+
+test("symlinks that don't resolve count toward the symlink cap and warn at most 10 times", async () => {
+  const fs = (n: number) =>
+    memoryFs(
+      { "pnpm-workspace.yaml": "packages: [apps/*]\n" },
+      Object.fromEntries(Array.from({ length: n }, (_, i) => [`apps/l${i}`, `missing${i}`])),
+    )
+  const few = await discoverApps(fs(15))
+  assert.equal(few.warnings.length, 11)
+  assert.equal(few.warnings.at(-1), "5 more symlinks do not resolve inside the repo, ignored")
+  const base = fs(5010)
+  let resolved = 0
+  const counting = {
+    ...base,
+    realpath: (path: string) => {
+      if (path !== "apps") resolved += 1
+      return base.realpath(path)
+    },
+  }
+  const many = await discoverApps(counting)
+  assert.ok(many.warnings.includes("stopped after 5000 symlinks"))
+  assert.ok(resolved <= 5000, `${resolved} realpath calls`)
+})
+
+test("a Next app gets a page it really renders as health", async () => {
+  const next = (name: string) => pkg({ name, scripts: { build: "next build" }, dependencies: { next: "15" } })
+  const result = await discoverApps(
+    memoryFs({
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      "apps/dash/package.json": next("dash"),
+      "apps/dash/app/dashboard/settings/page.tsx": "",
+      "apps/dash/app/dashboard/page.tsx": "",
+      "apps/dash/app/_lib/page.tsx": "",
+      "apps/home/package.json": next("home"),
+      "apps/home/src/app/(marketing)/page.tsx": "",
+      "apps/home/src/app/about/page.tsx": "",
+      "apps/blog/package.json": next("blog"),
+      "apps/blog/pages/_app.tsx": "",
+      "apps/blog/pages/404.tsx": "",
+      "apps/blog/pages/[slug].tsx": "",
+      "apps/blog/pages/posts/index.tsx": "",
+      "apps/shop/package.json": next("shop"),
+      "apps/shop/app/[shop]/page.tsx": "",
+    }),
+  )
+  assert.deepEqual(
+    result.apps.map((a) => [a.name, a.health]),
+    [
+      ["blog", "/posts"],
+      ["dash", "/dashboard"],
+      ["home", "/"],
+      ["shop", null],
+    ],
+  )
+  assert.match(result.apps[3]?.healthReason ?? "", /only dynamic pages/)
 })
 
 test("many symlinks to one big directory stay cheap", { timeout: 10_000 }, async (t) => {
@@ -407,4 +518,197 @@ test("many symlinks to one big directory stay cheap", { timeout: 10_000 }, async
   const result = await discoverApps(nodeFs(root))
   assert.deepEqual(result.apps, [])
   assert.ok(performance.now() - started < 3000, `took ${performance.now() - started} ms`)
+})
+
+const nextApp = (name: string) => pkg({ name, scripts: { build: "next build" }, dependencies: { next: "15" } })
+const workspace = (patterns: string[]) => `packages:\n${patterns.map((p) => `  - ${JSON.stringify(p)}\n`).join("")}`
+const dirs = async (files: Record<string, string>, patterns: string[]) =>
+  (await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": workspace(patterns) }))).apps.map((a) => a.dir)
+
+test("a huge unreadable negation can't stall discovery", async () => {
+  const positives = Array.from({ length: 99 }, (_, i) => `*${"a".repeat(62)}b/x${i}`)
+  const big = "a".repeat(1_000_000)
+  for (const patterns of [
+    [...positives, `!${big}/{x}`],
+    [...positives, "apps/*", `!${big}/{x}`],
+  ]) {
+    const started = performance.now()
+    assert.deepEqual(await dirs({ "apps/web/package.json": nextApp("web") }, patterns), [])
+    assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
+  }
+})
+
+test("negations past the pattern cap drop what they could reach, unless they point outside the repo", async () => {
+  const files = { "apps/web/package.json": nextApp("web"), "sites/docs/package.json": nextApp("docs") }
+  const filler = Array.from({ length: 98 }, (_, i) => `none${i}/*`)
+  assert.deepEqual(await dirs(files, ["apps/*", "sites/*", ...filler, "!apps/legacy"]), ["sites/docs"])
+  assert.deepEqual(await dirs(files, ["apps/*", "sites/*", ...filler, "!../x"]), ["apps/web", "sites/docs"])
+})
+
+test("every negation is applied, however many", async () => {
+  const files: Record<string, string> = { "apps/keep/package.json": nextApp("keep") }
+  for (let i = 0; i < 30; i++) files[`apps/a${i}/package.json`] = nextApp(`a${i}`)
+  const negations = Array.from({ length: 30 }, (_, i) => `!apps/a${i}`)
+  assert.deepEqual(await dirs(files, ["apps/*", ...negations]), ["apps/keep"])
+})
+
+test("an unreadable negation reaches through ** and literal patterns", async () => {
+  const files = { "apps/x/y/a/web/package.json": nextApp("web"), "apps/legacy/package.json": nextApp("legacy") }
+  assert.deepEqual(await dirs(files, ["apps/**/web", "!apps/x/y/{a,b}/**"]), [])
+  assert.deepEqual(await dirs(files, ["apps/legacy", "!apps/{legacy,old}"]), [])
+})
+
+test(".. in workspace patterns: refused after a wildcard, and a refused negation with .. reaches everything", async () => {
+  const files = { "apps/legacy/package.json": nextApp("legacy"), "legacy/a/package.json": nextApp("a") }
+  const after = await discoverApps(memoryFs({ ...files, "pnpm-workspace.yaml": workspace(["apps/*/../legacy"]) }))
+  assert.deepEqual(after.apps, [])
+  assert.match(after.warnings[0] ?? "", /uses \.\. after a wildcard/)
+  assert.deepEqual(await dirs(files, ["legacy/*", "!apps/../legacy/{a,b}"]), [])
+})
+
+test("Next health is never a path the config would refuse", async () => {
+  for (const page of [
+    "app/über-uns/page.tsx",
+    "app/my page/page.tsx",
+    "app/a+b/page.tsx",
+    `app/${"x".repeat(300)}/page.tsx`,
+    "pages/(grp)/a.tsx",
+  ]) {
+    const [withValid] = (
+      await discoverApps(memoryFs({ "package.json": nextApp("web"), [page]: "", "app/zz/page.tsx": "" }))
+    ).apps
+    assert.equal(withValid?.health, "/zz", page)
+    const [alone] = (await discoverApps(memoryFs({ "package.json": nextApp("web"), [page]: "" }))).apps
+    assert.equal(alone?.health, null, page)
+    assert.match(alone?.healthReason ?? "", /names a health path can't hold/, page)
+  }
+})
+
+test("Next health follows the router's own folder rules", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  assert.equal(await health({ "app/(.)/photo/page.tsx": "", "app/zzz/page.tsx": "" }), "/zzz")
+  assert.equal(await health({ "app/@modal/a/page.tsx": "", "app/zz/page.tsx": "" }), "/a")
+  assert.equal(await health({ "pages/@foo/index.tsx": "", "pages/zz.tsx": "" }), "/zz")
+  assert.equal(await health({ "src/pages/about.tsx": "" }), "/about")
+  assert.equal(await health({ "pages/api/x.ts": "" }), null)
+  assert.equal(await health({ "app/[[...slug]]/page.tsx": "" }), "/")
+  assert.equal(await health({ "pages/[[...slug]].tsx": "" }), "/")
+  assert.equal(await health({ "app/docs/[[...slug]]/page.tsx": "" }), "/docs")
+  assert.equal(await health({ "pages/README.md": "", "pages/foo.d.ts": "", "pages/zz.tsx": "" }), "/zz")
+  assert.equal(await health({ "app/docs/page.mdx": "" }), "/docs")
+})
+
+test("when checking where unread negations reach runs out of budget, the patterns are dropped", async () => {
+  const positives = Array.from({ length: 98 }, (_, i) => `*${"a".repeat(62)}b/x${i}`)
+  const unread = Array.from({ length: 3800 }, () => `!${"a".repeat(255)}`)
+  const started = performance.now()
+  const result = await discoverApps(
+    memoryFs({
+      "apps/web/package.json": nextApp("web"),
+      "pnpm-workspace.yaml": workspace([...positives, "apps/*", "!x", ...unread, "!apps/web"]),
+    }),
+  )
+  assert.deepEqual(result.apps, [])
+  assert.ok(performance.now() - started < 2000, `took ${performance.now() - started} ms`)
+})
+
+test("an over-cap negation with a wildcard drops the patterns under its literal start", async () => {
+  const files = { "apps/web/package.json": nextApp("web"), "sites/docs/package.json": nextApp("docs") }
+  const filler = Array.from({ length: 98 }, (_, i) => `none${i}/*`)
+  assert.deepEqual(await dirs(files, ["apps/*", "sites/*", ...filler, "!apps/*/legacy"]), ["sites/docs"])
+})
+
+test("an unreadable negation deeper than a pattern reaches doesn't drop it", async () => {
+  assert.deepEqual(await dirs({ "apps/web/package.json": nextApp("web") }, ["apps/*", "!apps/web/sub/{a,b}"]), [
+    "apps/web",
+  ])
+})
+
+test("Next health follows the page extensions the app builds", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  assert.equal(await health({ "pages/index.mdx": "" }), "/")
+  assert.equal(await health({ "pages/a.md": "", "pages/zz.tsx": "" }), "/zz")
+  assert.equal(await health({ "app/page.mjs": "", "app/page.cjs": "", "app/zz/page.tsx": "" }), "/zz")
+  assert.equal(await health({ "pages/a.d.mts": "", "pages/b.d.cts": "", "pages/zz.tsx": "" }), "/zz")
+  const custom = (config: string) => ({
+    "next.config.mjs": config,
+    "pages/about.page.tsx": "",
+    "pages/zz.tsx": "",
+  })
+  assert.equal(await health(custom('export default { pageExtensions: ["page.tsx", "page.ts"] }')), "/about")
+  assert.equal(await health(custom("export default { pageExtensions: exts }")), "/zz")
+  assert.equal(await health({ "pages/about.page.tsx": "" }), "/about.page")
+})
+
+test("Next page extensions ignore comments, and a second pageExtensions makes the list unknown", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  const index = (config: string) => ({ "next.config.mjs": config, "pages/index.tsx": "" })
+  assert.equal(await health(index("// pageExtensions: ['page.tsx']\nexport default {}")), "/")
+  assert.equal(await health(index("/* pageExtensions: ['page.tsx'] */ export default {}")), "/")
+  assert.equal(await health(index('export default { a: "//", pageExtensions: ["page.tsx"] }')), null, "// in a string")
+  const dotted = (config: string) => ({
+    "next.config.mjs": config,
+    "pages/about.page.tsx": "",
+    "pages/zz.tsx": "",
+  })
+  const both = '// pageExtensions: ["page.tsx"]\nexport default { pageExtensions: ["tsx"] }'
+  assert.equal(await health(dotted(both)), "/about.page", "the real list, not the comment above it")
+  const escaped = 'const a = "x\\"//"; export default { pageExtensions: ["page.tsx"] }'
+  assert.equal(await health(dotted(escaped)), "/about", "an escaped quote doesn't end the string")
+  const twice = 'const s = "pageExtensions: [\'page.tsx\']"\nexport default { pageExtensions: ["tsx"] }'
+  assert.equal(await health(dotted(twice)), "/zz", "two mentions: unknown, dotted names skipped")
+})
+
+test("Next page extension pins: longest first, no empty page name, partial lists, the first config only", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  const config = (text: string, pages: string[], name = "next.config.mjs") =>
+    Object.fromEntries([[name, text], ...pages.map((p) => [`pages/${p}`, ""])])
+  assert.equal(
+    await health(config('export default { pageExtensions: ["tsx", "page.tsx"] }', ["about.page.tsx"])),
+    "/about",
+  )
+  assert.equal(await health({ "pages/.tsx": "", "pages/zz.tsx": "" }), "/zz", "a bare extension names no page")
+  assert.equal(
+    await health(config('export default { pageExtensions: ["page.tsx", ...more] }', ["about.page.tsx", "zz.tsx"])),
+    "/zz",
+    "a partly literal list is unknown",
+  )
+  assert.equal(
+    await health({
+      "next.config.js": "module.exports = {}",
+      "next.config.mjs": 'export default { pageExtensions: ["page.tsx"] }',
+      "pages/about.page.tsx": "",
+    }),
+    "/about.page",
+    "only the first next.config is read",
+  )
+})
+
+test("a next.config that can't be read makes the page extensions unknown, not the defaults", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "pullcast-ws-"))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const repo = join(base, "repo")
+  await mkdir(join(repo, "pages"), { recursive: true })
+  await writeFile(join(repo, "package.json"), nextApp("web"))
+  await writeFile(join(repo, "pages/about.page.tsx"), "")
+  await writeFile(join(repo, "pages/zz.tsx"), "")
+  const health = async () => (await discoverApps(nodeFs(repo))).apps[0]?.health
+  assert.equal(await health(), "/about.page")
+  await writeFile(join(repo, "next.config.mjs"), `export default {}\n//${"x".repeat(1024 * 1024)}`)
+  assert.equal(await health(), "/zz", "over 1 MiB")
+  await rm(join(repo, "next.config.mjs"))
+  await writeFile(join(base, "outside.mjs"), "export default {}")
+  await symlink(join(base, "outside.mjs"), join(repo, "next.config.mjs"))
+  assert.equal(await health(), "/zz", "a symlink out of the repo")
+})
+
+test("Next health skips dot folders and only the top pages/api", async () => {
+  const health = async (files: Record<string, string>) =>
+    (await discoverApps(memoryFs({ "package.json": nextApp("web"), ...files }))).apps[0]?.health
+  assert.equal(await health({ "app/.x/page.tsx": "", "app/zz/page.tsx": "" }), "/zz")
+  assert.equal(await health({ "pages/docs/api/index.tsx": "" }), "/docs/api")
 })

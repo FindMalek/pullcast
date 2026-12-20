@@ -7,12 +7,13 @@ description: The first provider, targeting Dokploy v0.31.4.
 
 ## Connection
 
-On the Pullcast admin page, add a connection with:
+On the Pullcast admin page, set:
 
 - the Dokploy URL and an API key
 - an optional `serverId`, to build and run previews on a remote server
 - the wildcard domain for preview hosts, for example `preview.example.com`
-- which installations or repos may use it
+
+Which repos may deploy is the server's allowlist, under **Allowed repos** on the same page.
 
 Each Pullcast instance gets its own Dokploy project. Everything it creates lives there.
 
@@ -27,6 +28,7 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 - **Deploy**: Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
 - **Status**: the newest deployment after submit time. A job waiting in Dokploy's queue leaves no trace, so Pullcast watches Dokploy's health during the wait and gives up after twice the last build time per job ahead (at least 30 minutes), then resubmits the same commit once.
 - **Logs**: streamed from Dokploy's deployment log WebSocket, with a polling fallback.
+- **Unhealthy builds**: Swarm rolls a crashing build back and the old container keeps serving, but Dokploy has already tagged the broken image `<appName>:latest`, so the next reboot or restart would boot it. Pullcast stops the preview with `application.stop` instead, and the comment says it is down until a build passes; the next build scales it back up.
 - **Teardown**: waits for a terminal status, deletes the application, then checks it is gone and none of its containers still run. The container check is best-effort: Dokploy answers an empty list whenever Docker prints anything on stderr, so a leftover service can go unnoticed.
 
 ## Limits
