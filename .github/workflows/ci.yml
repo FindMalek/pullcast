@@ -57,7 +57,7 @@ jobs:
           curl -fsSI "$B$asset" | has '^x-frame-options: deny'
           curl -fsSI "$B$asset" | has '^cache-control:.*immutable'
           test "$(docker exec docs id -u)" != 0
-          curl -fsSI $B/ | has '^strict-transport-security: max-age=86400\s*$'
+          curl -fsSI $B/ | has '^strict-transport-security: max-age=31536000\s*$'
           for path in / /docs/quickstart /api/search; do
             curl -fsSI "$B$path" | has '^cache-control: no-cache'
           done
