@@ -201,6 +201,7 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       // GitHub rejects a JWT whose iat or exp looks wrong against its own clock; retry once on its clock.
       if (!(error instanceof GitHubError) || error.status !== 401 || error.serverDate === undefined) throw error
       skewMs = error.serverDate - now()
+      signal?.throwIfAborted()
       return send("POST", resolve(path), `Bearer ${jwt()}`, {}, signal, true)
     }
   }
@@ -237,6 +238,7 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       } catch (error) {
         if (!(error instanceof GitHubError) || error.status !== 401) throw error
         if (tokens.get(installationId)?.token === token) tokens.delete(installationId)
+        signal?.throwIfAborted()
         return send(method, url, `token ${await installationToken(installationId, signal)}`, body, signal)
       }
     }

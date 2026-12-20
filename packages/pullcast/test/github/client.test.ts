@@ -273,3 +273,28 @@ test("a 304 is an error, not a redirect", async () => {
   assert.ok(error instanceof GitHubError && !(error instanceof GitHubRedirectError))
   assert.equal(error.status, 304)
 })
+
+test("a 401 does not refresh the token once the caller has aborted", async () => {
+  const controller = new AbortController()
+  const { app, apiCalls, calls } = fakeGitHub([
+    () => {
+      controller.abort(new Error("job timed out"))
+      return { status: 401, body: { message: "Bad credentials" } }
+    },
+  ])
+  await assert.rejects(app.installation(7, controller.signal).request("GET", "/x"), /job timed out/)
+  assert.equal(apiCalls().length, 1)
+  assert.equal(calls.filter((c) => c.url.endsWith("/access_tokens")).length, 1)
+})
+
+test("a jwt rejected for clock skew is not re-signed once the caller has aborted", async () => {
+  const controller = new AbortController()
+  const { app, calls } = fakeGitHub([], {
+    token: () => {
+      controller.abort(new Error("job timed out"))
+      return { status: 401, body: { message: "'Issued at' claim" }, headers: { date: new Date(T0).toUTCString() } }
+    },
+  })
+  await assert.rejects(app.installationToken(7, controller.signal), /job timed out/)
+  assert.equal(calls.length, 1)
+})

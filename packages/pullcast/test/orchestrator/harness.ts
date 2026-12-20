@@ -25,7 +25,13 @@ interface CheckRun {
 
 /** GitHub's side for one repo: comments, check runs, deployments and their statuses, kept in memory. */
 function githubState() {
-  const comments: { id: number; issue: number; body: string; performed_via_github_app: { id: number } }[] = []
+  const comments: {
+    id: number
+    issue: number
+    issue_url: string
+    body: string
+    performed_via_github_app: { id: number }
+  }[] = []
   const checkRuns: CheckRun[] = []
   const deployments: { id: number; sha: string; environment: string; performed_via_github_app: { id: number } }[] = []
   const statuses: { deployment: number; state: string; environment_url?: string }[] = []
@@ -40,7 +46,13 @@ function githubState() {
     if (m1) {
       const issue = Number(m1[1])
       if (call.method === "GET") return { body: comments.filter((c) => c.issue === issue) }
-      const c = { id: ++seq, issue, body: String(body.body), performed_via_github_app: { id: APP_ID } }
+      const c = {
+        id: ++seq,
+        issue,
+        issue_url: `${API}/issues/${issue}`,
+        body: String(body.body),
+        performed_via_github_app: { id: APP_ID },
+      }
       comments.push(c)
       return { status: 201, body: c }
     }

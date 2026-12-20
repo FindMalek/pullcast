@@ -14,6 +14,7 @@ import {
   upsertCheckRun,
   upsertComment,
 } from "../github/index.ts"
+import { truncateBytes } from "../github/types.ts"
 import { probeHealth } from "../net/safe-fetch.ts"
 import {
   type AppRef,
@@ -96,12 +97,6 @@ function unsubmitted(row: AppRow): string | null {
 
 const IP_ADDRESS = /\b(?:\d{1,3}\.){3}\d{1,3}\b|\[?\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b\]?/gi
 
-function capBytes(text: string, max: number): string {
-  if (Buffer.byteLength(text) <= max) return text
-  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(max))
-  return text.slice(0, read)
-}
-
 /** Backoff for the `n`th consecutive failure, from `base` up to 30 minutes. */
 const backoff = (base: number, n: number): number => Math.min(base * 2 ** Math.max(0, n - 1), MAX_BACKOFF_MS)
 
@@ -145,7 +140,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const secret = options.secret?.(row.repo_id, value.secret)
       if (secret && secret.length >= 4) text = text.replaceAll(secret, "[secret]")
     }
-    return capBytes(text.replace(IP_ADDRESS, "[address]"), MAX_DETAIL_BYTES)
+    return truncateBytes(text.replace(IP_ADDRESS, "[address]"), MAX_DETAIL_BYTES)
   }
 
   function report(row: AppRow, sha: string, status: PreviewStatus, detail?: string, url?: string | null): void {
