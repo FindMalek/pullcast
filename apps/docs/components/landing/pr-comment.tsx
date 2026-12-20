@@ -10,21 +10,21 @@ const DOT: Record<Status, string> = {
 const LABEL: Record<Status, string> = {
   ready: "Ready",
   building: "Building",
-  queued: "Queued (1st)",
+  queued: "Queued (position 1)",
   failed: "Failed",
 }
 
 const ROWS: { app: string; status: Status; host?: string; updated: string }[] = [
-  { app: "web", status: "ready", host: "web-shop-pr42.preview.example.com", updated: "1 min ago" },
-  { app: "api", status: "ready", host: "api-shop-pr42.preview.example.com", updated: "2 min ago" },
-  { app: "admin", status: "building", updated: "just now" },
-  { app: "docs", status: "queued", updated: "just now" },
+  { app: "web", status: "ready", host: "web-shop-pr42.preview.example.com", updated: "2026-05-04 09:41 UTC" },
+  { app: "api", status: "ready", host: "api-shop-pr42.preview.example.com", updated: "2026-05-04 09:40 UTC" },
+  { app: "admin", status: "building", updated: "2026-05-04 09:42 UTC" },
+  { app: "docs", status: "queued", updated: "2026-05-04 09:42 UTC" },
 ]
 
 const FIELDS: [string, string, boolean][] = [
   ["Admin", "web-shop-pr42.preview.example.com/admin", false],
   ["Login", "demo+pr42@example.com", false],
-  ["Password", "on the log page (M2)", true],
+  ["Password", "•••••••• (shown on the log page, M2)", true],
 ]
 
 const CHECKS: [string, Status][] = [
@@ -62,8 +62,9 @@ export function PrComment() {
 
       <div className="space-y-5 px-4 py-5 text-sm sm:px-6">
         <p>
-          <span className="font-semibold">Preview</span> of <code className="font-mono text-xs">feat/checkout</code> at{" "}
-          <code className="font-mono text-xs">a1b2c3d</code>
+          <span className="font-semibold">Pullcast preview</span>: commit{" "}
+          <code className="font-mono text-xs">a1b2c3d</code> on branch{" "}
+          <code className="font-mono text-xs">feat/checkout</code>
         </p>
 
         <section

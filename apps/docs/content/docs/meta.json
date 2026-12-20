@@ -6,6 +6,7 @@
     "how-it-works",
     "---Configuration---",
     "configuration",
+    "cli",
     "apps",
     "env-and-secrets",
     "hooks",

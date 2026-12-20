@@ -13,12 +13,12 @@ const FOCUS = "outline-offset-[-2px] focus-visible:outline-2 focus-visible:outli
 const FEATURES: { title: string; body: ReactNode; href: string }[] = [
   {
     title: "One preview per app",
-    body: "From M1, each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init writes your workspace apps into the config (M2, on npm in M3); the server never guesses.",
+    body: "From M1, each app in your config gets its own URL, check run and deployment, built in dependsOn order. pullcast init writes your workspace apps into the config (from a local build today, on npm in M3); the server never guesses.",
     href: "/docs/apps",
   },
   {
     title: "Your server, your bill",
-    body: "Dokploy first (M1), Coolify planned (M3). At most one preview build in flight per server, queued by Pullcast, not dumped on your provider.",
+    body: "Dokploy first (M1), Coolify planned (M3). From M1, at most one preview build in flight per server, queued by Pullcast, not dumped on your provider.",
     href: "/docs/providers",
   },
   {
@@ -152,17 +152,18 @@ export default function HomePage() {
 
         <Box index="03" label="quickstart" title="Config, commit, open a PR.">
           <Lead>
-            List your apps in <code className="font-mono text-foreground text-sm">pullcast.config.ts</code>. From M3,{" "}
+            List your apps in <code className="font-mono text-foreground text-sm">pullcast.config.ts</code>.{" "}
             <code className="font-mono text-foreground text-sm">pullcast init</code> writes it for you from your
-            workspace and checks the connection to your server. The PR that adds the config previews itself.
+            workspace and <code className="font-mono text-foreground text-sm">pullcast doctor</code> checks it, from a
+            local build today and on npm from M3. From M1, the PR that adds the config previews itself.
           </Lead>
           <div className="grid border-t md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] md:divide-x">
             <ol className="space-y-4 p-6 text-sm sm:p-8">
               {[
                 "Run the Pullcast server next to Dokploy and create its GitHub App in one click.",
-                "Install the App on your repo.",
-                "Write pullcast.config.ts, or run npx pullcast init once it is on npm (M3).",
-                "Open a pull request with the config.",
+                "Install the App on your repo and add the repo to the allowlist on /admin.",
+                "Write pullcast.config.ts, or generate it with pullcast init (npx from M3).",
+                "Open a pull request with the config (previews from M1).",
               ].map((step, i) => (
                 <li key={step} className="grid grid-cols-[1.75rem_1fr] items-baseline">
                   <span className="font-mono text-muted-foreground text-xs">{String(i + 1).padStart(2, "0")}</span>
