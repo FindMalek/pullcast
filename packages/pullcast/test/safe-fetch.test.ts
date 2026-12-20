@@ -1,16 +1,19 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer, type IncomingMessage, type Server } from "node:http"
 import { createServer as createTlsServer } from "node:https"
 import type { AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { after, before, describe, test } from "node:test"
 import { isForbiddenAddress, probeHealth, type Resolver, SafeFetchError, safeFetch } from "../src/net/safe-fetch.ts"
 
 const HOST = "web-repo-pr1.preview.test"
 const LOOPBACK = ["127.0.0.0/8"]
 const seen: IncomingMessage[] = []
-const TLS_CERT = readFileSync(new URL("./fixtures/tls-cert.pem", import.meta.url))
-const TLS_KEY = readFileSync(new URL("./fixtures/tls-key.pem", import.meta.url))
+let TLS_CERT: Buffer
+let TLS_KEY: Buffer
 let server: Server
 let tlsServer: Server
 let port: number
@@ -18,7 +21,25 @@ let tlsPort: number
 let healthyAfter = 0
 let stallAfterFirst = 0
 
+/** A throwaway self-signed cert for HOST, made per run so no private key is committed. */
+function makeCert(): { cert: Buffer; key: Buffer } {
+  const dir = mkdtempSync(join(tmpdir(), "pullcast-tls-"))
+  try {
+    const args = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    args.push("-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"), "-days", "1")
+    args.push("-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`)
+    const result = spawnSync("openssl", args, { encoding: "utf8" })
+    if (result.status !== 0) throw new Error(`openssl could not make a test cert: ${result.error ?? result.stderr}`)
+    return { cert: readFileSync(join(dir, "cert.pem")), key: readFileSync(join(dir, "key.pem")) }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 before(async () => {
+  const tls = makeCert()
+  TLS_CERT = tls.cert
+  TLS_KEY = tls.key
   server = createServer((req, res) => {
     seen.push(req)
     const path = new URL(req.url ?? "/", "http://x").pathname
@@ -386,11 +407,8 @@ describe("safeFetch", () => {
     const base = { allowedHost: HOST, resolve: local, allowedCidrs: LOOPBACK, ca: TLS_CERT }
     await rejectsWith(safeFetch({ ...base, url: `https://${HOST}:${tlsPort}/ok` }), "host_mismatch")
     await rejectsWith(safeFetch({ ...base, url: `http://${HOST}:443/ok` }), "host_mismatch")
-    await assert.rejects(
-      safeFetch({ ...base, url: `https://${HOST}/ok`, connectTimeoutMs: 500 }),
-      (error: unknown) =>
-        error instanceof SafeFetchError && error.code !== "host_mismatch" && error.code !== "bad_request",
-    )
+    await rejectsWith(safeFetch({ ...base, url: `https://${HOST}/ok`, allowedPort: 80 }), "host_mismatch")
+    await rejectsWith(safeFetch({ ...base, url: `http://${HOST}/ok`, allowedPort: 443 }), "host_mismatch")
   })
 
   test("never replays a request after the connection was established", async () => {
@@ -554,6 +572,39 @@ describe("probeHealth", () => {
       ...clock(),
     })
     assert.deepEqual(result, { state: "unhealthy", error: "new container check failed: docker down" })
+  })
+
+  test("a long new-container error is cut to one short line", async () => {
+    const result = await probeHealth({
+      url: url("/ok"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      isNewContainer: async () => {
+        throw new Error(`docker\r\ndown ${"x".repeat(500)}`)
+      },
+      timeoutMs: 6000,
+      ...clock(),
+    })
+    const error = result.state === "unhealthy" ? (result.error ?? "") : ""
+    assert.match(error, /^new container check failed: docker down x+…$/)
+    assert.ok(error.length <= "new container check failed: ".length + 201, `${error.length} chars`)
+  })
+
+  test("no second probe starts with less than a second left before the deadline", async () => {
+    const result = await probeHealth({
+      url: url("/fail", "floor"),
+      allowedHost: HOST,
+      allowedPort: port,
+      resolve: local,
+      allowedCidrs: LOOPBACK,
+      intervalMs: 600,
+      timeoutMs: 1_500,
+      ...clock(),
+    })
+    assert.deepEqual(result, { state: "unhealthy", status: 503 })
+    assert.equal(hits("floor"), 1)
   })
 
   test("a deadline-clamped timeout keeps the last real status", { timeout: 5_000 }, async () => {

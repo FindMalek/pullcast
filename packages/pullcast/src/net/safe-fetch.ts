@@ -394,7 +394,10 @@ async function checkNew(check: (() => Promise<boolean>) | undefined, ms: number)
     const result = await within(check, ms)
     return result === TIMED_OUT ? "new container check timed out" : result === true
   } catch (caught) {
-    return `new container check failed: ${(caught as Error)?.message ?? String(caught)}`
+    const reason = String((caught as Error)?.message ?? caught)
+      .replace(/\s+/g, " ")
+      .trim()
+    return `new container check failed: ${reason.length > 200 ? `${reason.slice(0, 200)}…` : reason}`
   }
 }
 
