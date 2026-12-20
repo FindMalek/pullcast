@@ -67,10 +67,10 @@ String values can use `{{...}}` templates, filled in per PR:
 | `{{pr}}` | The PR number |
 | `{{sha}}` / `{{shortSha}}` | The commit being deployed, full or 7 characters |
 | `{{branch}}` | The head branch name |
-| `{{apps.<name>.url}}` | The preview URL of an app this app lists in `dependsOn`, for the same PR |
+| `{{apps.<name>.url}}` | The preview URL of any app in the config, for the same PR |
 | `{{hooks.afterDeploy.<key>}}` | A key from the `afterDeploy` hook's JSON response, in fields only (M2) |
 
-Unknown keys fail validation, so a typo is caught when the config is read, not at deploy time. Templates work in env values, field values, hook paths and hook header values. Commands (`healthCheck.command`, railpack `buildCmd` and `startCmd`) are run as written and reject `{{...}}`.
+Unknown keys fail validation, so a typo is caught when the config is read, not at deploy time. Templates work in env values, field values, hook paths and hook header values. Put a space between a `{{...}}` and a brace next to it: `{"a": {{pr}} }`, not `{"a":{{pr}}}`. Commands (`healthCheck.command`, railpack `buildCmd` and `startCmd`) are run as written and reject `{{...}}`.
 
 ## Limits
 

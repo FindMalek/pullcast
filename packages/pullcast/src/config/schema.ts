@@ -103,6 +103,8 @@ export const SCHEMA_LIMITS = {
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$/
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+/** Header names that are object prototype keys, refused so a copy into a plain object can't reach the prototype. */
+const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._@+/-]{1,256}$/
 /** Same-authority paths: one leading `/`, never `//` or `/\\`, which `new URL(path, base)` reads as another host. */
@@ -311,11 +313,10 @@ function appConfig(c: Checker, v: ConfigValue | undefined, name: string, apps: R
     else dependsOn.push(dep)
   })
 
-  const deps = new Set(dependsOn)
-  const hooks = hooksConfig(c, o.hooks, at(path, "hooks"), deps)
+  const hooks = hooksConfig(c, o.hooks, at(path, "hooks"), apps)
   const rules = (scope: TemplateScope): TemplateRules => ({
     scope,
-    apps: deps,
+    apps,
     hooks: new Set(hooks.afterDeploy ? ["afterDeploy"] : []),
   })
 
@@ -454,7 +455,7 @@ function hooksConfig(c: Checker, v: ConfigValue | undefined, path: string, apps:
       if (keys.length > SCHEMA_LIMITS.headers) c.fail(at(p, "headers"), `must have at most ${SCHEMA_LIMITS.headers}`)
       for (const key of keys.slice(0, SCHEMA_LIMITS.headers)) {
         const hp = at(at(p, "headers"), key)
-        if (!HEADER_NAME.test(key) || isRefusedHeader(key)) {
+        if (!HEADER_NAME.test(key) || isRefusedHeader(key) || PROTOTYPE_KEYS.has(key.toLowerCase())) {
           c.fail(hp, "is not a header name a hook may set")
           continue
         }

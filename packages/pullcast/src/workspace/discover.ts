@@ -520,7 +520,7 @@ function unsafe(ch: string): boolean {
 }
 
 /** Repo-controlled text shown to a terminal: no unsafe characters, bounded length. */
-function clean(text: string): string {
+export function clean(text: string): string {
   return Array.from(text.slice(0, 200), (ch) => (unsafe(ch) ? "?" : ch)).join("")
 }
 
