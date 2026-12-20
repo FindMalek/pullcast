@@ -153,6 +153,10 @@ export function createStore(db: DatabaseSync, now: () => number) {
         now(),
       )
     },
+    /** Log links follow the repo's visibility, so every PR of the repo takes the new value at once. */
+    setRepoPrivate(repoId: number, isPrivate: boolean): void {
+      run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
+    },
     /** Forgets the last handled event so the next one for the PR is evaluated again. */
     forget(repoId: number, pr: number): void {
       run("UPDATE pull_requests SET seen = '' WHERE repo_id = ? AND pr_number = ?", repoId, pr)

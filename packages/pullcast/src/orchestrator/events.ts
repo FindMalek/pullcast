@@ -74,7 +74,8 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
   const state = str(pr.state, "pull_request.state")
   if (state !== "open" && state !== "closed") throw new PayloadError("pull_request.state is unknown")
   return {
-    repo,
+    // Visibility comes from the PR object, which is fetched fresh, not from the delivery's repository block.
+    repo: { ...repo, private: baseRepo.private === true },
     number: id(pr.number, "pull_request.number"),
     headSha: str(head.sha, "pull_request.head.sha", SHA),
     baseSha: str(base.sha, "pull_request.base.sha", SHA),
@@ -90,6 +91,7 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
 export type OrchestratorEvent =
   | { kind: "pull_request"; pr: PullRequestView }
   | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string; createdAt: number; sha?: string }
+  | { kind: "visibility"; repo: RepoCoords }
   | { kind: "ignore"; reason: string }
 
 const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
@@ -123,6 +125,12 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
       createdAt: time(comment.created_at, "comment.created_at"),
       ...(named && SHA_PREFIX.test(named) ? { sha: named } : {}),
     }
+  }
+  if (event === "repository") {
+    const action = str(payload.action, "action")
+    if (action !== "publicized" && action !== "privatized") return { kind: "ignore", reason: `action ${action}` }
+    // Only a trigger: deliveries arrive out of order, so the handler asks GitHub for the visibility.
+    return { kind: "visibility", repo: repoCoords(payload) }
   }
   return { kind: "ignore", reason: `event ${event}` }
 }

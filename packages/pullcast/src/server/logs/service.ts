@@ -13,6 +13,8 @@ export const LOG_LIMITS = {
   bytesPerBuild: 5 * 1024 * 1024,
   lineOverheadBytes: 64,
   linesPerBuild: 50_000,
+  /** Stored bytes across all builds; past it the oldest finished builds are pruned first. */
+  bytesTotal: 512 * 1024 * 1024,
   retentionMs: LINK_LIFETIME_MS,
   streams: 100,
   streamsPerIp: 4,
@@ -164,6 +166,8 @@ export function createLogService(options: LogServiceOptions): LogService {
     done: db.prepare("UPDATE build_logs SET done = 1 WHERE id = ?"),
     isPrivate: db.prepare("SELECT private FROM pull_requests WHERE repo_id = ? AND pr_number = ?"),
     expired: db.prepare("SELECT id FROM build_logs WHERE created_at < ?"),
+    oldestFirst: db.prepare("SELECT id, bytes FROM build_logs WHERE done = 1 ORDER BY created_at, id"),
+    totalBytes: db.prepare("SELECT coalesce(sum(bytes), 0) AS bytes FROM build_logs"),
     remove: db.prepare("DELETE FROM build_logs WHERE id = ?"),
   }
 
@@ -191,6 +195,7 @@ export function createLogService(options: LogServiceOptions): LogService {
   function markDone(id: number): void {
     q.done.run(id)
     wake(id)
+    safePrune()
   }
 
   /** Reads the provider's log into the store; on a restart it skips the lines already read. */
@@ -530,26 +535,49 @@ export function createLogService(options: LogServiceOptions): LogService {
     })
   }
 
+  /** Drops logs past the retention, then the oldest finished builds until the store fits `bytesTotal`, and frees the pages. */
   function prune(): number {
-    const ids = q.expired.all(now() - limits.retentionMs) as { id: number }[]
-    for (const { id } of ids) {
+    const ids = (q.expired.all(now() - limits.retentionMs) as { id: number }[]).map((r) => r.id)
+    let total = (q.totalBytes.get() as { bytes: number }).bytes
+    for (const id of ids) total -= row(id)?.bytes ?? 0
+    if (total > limits.bytesTotal) {
+      const expired = new Set(ids)
+      for (const build of q.oldestFirst.all() as { id: number; bytes: number }[]) {
+        if (total <= limits.bytesTotal) break
+        if (expired.has(build.id)) continue
+        ids.push(build.id)
+        total -= build.bytes
+      }
+    }
+    for (const id of ids) {
       collectors.get(id)?.abort(new Error("pruned"))
       q.remove.run(id)
       wake(id)
     }
+    if (ids.length > 0) reclaim()
     return ids.length
   }
 
-  const pruner = setInterval(
-    () => {
-      try {
-        prune()
-      } catch (error) {
-        log.warn("log prune failed", { error })
-      }
-    },
-    60 * 60 * 1000,
-  )
+  /** Returns freed pages to the filesystem; a database made before auto_vacuum was set gets one full VACUUM. */
+  function reclaim(): void {
+    const mode = (db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum
+    if (mode === 2) db.exec("PRAGMA incremental_vacuum")
+    else {
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL")
+      db.exec("VACUUM")
+    }
+  }
+
+  function safePrune(): void {
+    try {
+      prune()
+    } catch (error) {
+      log.warn("log prune failed", { error })
+    }
+  }
+
+  safePrune()
+  const pruner = setInterval(safePrune, 60 * 60 * 1000)
   pruner.unref()
 
   return {
