@@ -74,6 +74,8 @@ export interface SecretStore {
   get(scope: string, name: string): string | undefined
   set(scope: string, name: string, value: string): void
   delete(scope: string, name: string): boolean
+  /** Names stored under a scope; never their values. */
+  names(scope: string): string[]
 }
 
 export function createSecretStore(db: DatabaseSync, key: Buffer, now: () => number = Date.now): SecretStore {
@@ -95,6 +97,7 @@ export function createSecretStore(db: DatabaseSync, key: Buffer, now: () => numb
      ON CONFLICT (scope, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
   )
   const remove = db.prepare("DELETE FROM secrets WHERE scope = ? AND name = ?")
+  const list = db.prepare("SELECT name FROM secrets WHERE scope = ? ORDER BY name")
 
   return {
     get(scope, name) {
@@ -106,6 +109,9 @@ export function createSecretStore(db: DatabaseSync, key: Buffer, now: () => numb
     },
     delete(scope, name) {
       return Number(remove.run(scope, name).changes) > 0
+    },
+    names(scope) {
+      return (list.all(scope) as { name: string }[]).map((r) => r.name)
     },
   }
 }
