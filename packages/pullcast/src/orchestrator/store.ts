@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite"
-import type { AppStatus, SkipReason } from "../comment/index.ts"
+import type { AppStatus, CommentField, SkipReason } from "../comment/index.ts"
 import type { AppRef, DeployRef } from "../providers/index.ts"
+import { transaction } from "../server/db.ts"
 import type { AppConfig } from "./types.ts"
 
 export interface PrRow {
@@ -68,14 +69,19 @@ export interface AppRow {
   /** A row that failed or found the provider busy waits until then before its next step. */
   retry_at: number | null
   url: string | null
+  /** 1 once the provider stopped the app after an unhealthy build, until a build reaches the provider as ready. */
+  stopped: number
   flagged: string | null
+  /** Filled in at Ready; a secret field keeps only its label. */
+  fields: CommentField[] | null
   updated_at: number
 }
 
-type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref"> & {
+type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref" | "fields"> & {
   spec: string
   flight: string | null
   app_ref: string | null
+  fields: string | null
 }
 
 const toApp = (raw: RawAppRow): AppRow => ({
@@ -83,6 +89,7 @@ const toApp = (raw: RawAppRow): AppRow => ({
   spec: JSON.parse(raw.spec),
   flight: raw.flight === null ? null : JSON.parse(raw.flight),
   app_ref: raw.app_ref === null ? null : JSON.parse(raw.app_ref),
+  fields: raw.fields === null ? null : JSON.parse(raw.fields),
 })
 
 export type AppPatch = Partial<Omit<AppRow, "repo_id" | "pr_number" | "app" | "gen" | "updated_at">>
@@ -104,7 +111,7 @@ export interface GitHubObjects {
   deployment_id: number | null
 }
 
-const JSON_COLUMNS = new Set(["spec", "flight", "app_ref"])
+const JSON_COLUMNS = new Set(["spec", "flight", "app_ref", "fields"])
 
 export type Store = ReturnType<typeof createStore>
 
@@ -286,6 +293,16 @@ export function createStore(db: DatabaseSync, now: () => number) {
          WHERE flight IS NOT NULL OR (status = 'queued' AND teardown = 0) OR (teardown = 1 AND status != 'torn-down')`,
       ).map((r) => r.connection)
     },
+    /** Open PRs ordered by (repo, number), starting after the given one. */
+    openPrsAfter(repoId: number, pr: number, limit: number): PrRow[] {
+      return all<PrRow>(
+        `SELECT * FROM pull_requests WHERE open = 1 AND (repo_id, pr_number) > (?, ?)
+         ORDER BY repo_id, pr_number LIMIT ?`,
+        repoId,
+        pr,
+        limit,
+      )
+    },
     outboxPrs(): { repo_id: number; pr_number: number }[] {
       return all("SELECT DISTINCT repo_id, pr_number FROM github_outbox")
     },
@@ -349,6 +366,53 @@ export function createStore(db: DatabaseSync, now: () => number) {
         objects.check_run_id ?? null,
         objects.deployment_id ?? null,
       )
+    },
+    hasOpenPr(repoId: number): boolean {
+      return one("SELECT 1 AS ok FROM pull_requests WHERE repo_id = ? AND open = 1 LIMIT 1", repoId) !== undefined
+    },
+    /**
+     * Stores the Action's results only while `sha` is still the open PR's head and every app is still live, in one
+     * transaction: `stale` once a push moved the head on, `gone` once the PR closed or an app was torn down.
+     */
+    saveActionResults(
+      repoId: number,
+      pr: number,
+      sha: string,
+      results: Record<string, unknown>,
+    ): "saved" | "stale" | "gone" {
+      return transaction(db, () => {
+        const current = one<{ head_sha: string }>(
+          "SELECT head_sha FROM pull_requests WHERE repo_id = ? AND pr_number = ? AND open = 1",
+          repoId,
+          pr,
+        )
+        if (!current) return "gone"
+        if (current.head_sha !== sha) return "stale"
+        for (const app of Object.keys(results)) {
+          const live = one(
+            `SELECT 1 AS ok FROM preview_apps WHERE repo_id = ? AND pr_number = ? AND app = ?
+               AND teardown = 0 AND status != 'torn-down'`,
+            repoId,
+            pr,
+            app,
+          )
+          if (!live) return "gone"
+        }
+        for (const [app, result] of Object.entries(results)) {
+          run(
+            `INSERT INTO action_results (repo_id, pr_number, app, sha, result, received_at) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (repo_id, pr_number, app) DO UPDATE SET
+               sha = excluded.sha, result = excluded.result, received_at = excluded.received_at`,
+            repoId,
+            pr,
+            app,
+            sha,
+            JSON.stringify(result),
+            now(),
+          )
+        }
+        return "saved"
+      })
     },
     timer(key: string): number | undefined {
       return one<{ job_id: number }>("SELECT job_id FROM timers WHERE key = ?", key)?.job_id

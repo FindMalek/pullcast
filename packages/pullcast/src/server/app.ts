@@ -3,8 +3,9 @@ import { Hono } from "hono"
 import { transaction } from "./db.ts"
 import type { JobStore } from "./jobs.ts"
 import type { Logger } from "./log.ts"
+import type { RepoRef } from "./settings.ts"
 import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
-import { asObject, classifyEvent, verifySignature } from "./webhooks.ts"
+import { asObject, classifyEvent, eventRepos, isRemoval, pruneRefused, verifySignature } from "./webhooks.ts"
 
 export const WEBHOOK_PATH = "/webhooks/github"
 const PRIVATE_PATH = /^\/(setup|admin|auth)(\/|$)/
@@ -24,6 +25,11 @@ export interface AppOptions {
   onEnqueue?: () => void
   /** The server's own origin for the cross-site check; defaults to the request's. */
   publicOrigin?: (request: Request) => string
+  /** The repo allowlist; events for repos outside it are dropped before they become jobs. */
+  isRepoAllowed?: (repo: RepoRef) => boolean
+  /** Called for each event dropped by the allowlist, with the repos it named. */
+  /** A dropped event that allowlisting its repos would let through on redelivery. */
+  onRefused?: (event: string, repos: string[], delivery: string) => void
   /** Extra routes (setup, admin), mounted behind the cross-site check and before the 404 handler. */
   routes?: (app: Hono) => void
 }
@@ -55,7 +61,9 @@ export function createApp(options: AppOptions): Hono {
 
   app.use("*", async (c, next) => {
     const method = c.req.method
-    if (method === "GET" || method === "HEAD" || c.req.path === WEBHOOK_PATH) return next()
+    // Webhooks and the Action authenticate with a signature or bearer token, never a cookie, so they have no Origin.
+    const tokenAuth = c.req.path === WEBHOOK_PATH || c.req.path.startsWith("/api/action/")
+    if (method === "GET" || method === "HEAD" || tokenAuth) return next()
     if (!isSameOrigin(c.req.raw, publicOrigin(c.req.raw))) {
       log.warn("cross-site request refused", { method, path: c.req.path })
       return c.json({ error: "cross-site request refused" }, 403)
@@ -95,10 +103,27 @@ export function createApp(options: AppOptions): Hono {
     } catch {}
     if (!payload) return c.json({ error: "invalid json" }, 400)
 
-    const decision = classifyEvent(event, payload)
+    let decision: ReturnType<typeof classifyEvent> | "not_allowed" = classifyEvent(event, payload)
+    let refusedNames: string[] = []
+    const allowed = options.isRepoAllowed
+    if (decision === "enqueue" && allowed && !isRemoval(event, payload)) {
+      const repos = eventRepos(event, payload)
+      const refused = repos.filter((r) => !allowed(r))
+      refusedNames = refused.slice(0, 20).map((r) => `${r.owner}/${r.name}`.slice(0, 200))
+      if (refused.length > 0) log.warn("repos outside the allowlist ignored", { event, repos: refusedNames })
+      if (refused.length === repos.length) decision = "not_allowed"
+      else payload = pruneRefused(event, payload, allowed)
+    }
     const action = typeof payload.action === "string" ? payload.action.slice(0, 64) : null
 
     const outcome = transaction(db, () => {
+      // A refused delivery is not recorded, so redelivering it from GitHub after allowlisting the repo still works.
+      if (decision === "not_allowed") {
+        if (deliveryJob.get(delivery)) return "duplicate" as const
+        const fixable = refusedNames.length > 0 && !(event === "installation" && payload.action === "suspend")
+        if (fixable) options.onRefused?.(event, refusedNames, delivery)
+        return decision
+      }
       if (Number(insertDelivery.run(delivery, event, action, now()).changes) === 0) {
         const row = deliveryJob.get(delivery) as { job_id: number | null } | undefined
         return row?.job_id != null && jobs.requeueFailed(row.job_id) ? ("requeued" as const) : ("duplicate" as const)

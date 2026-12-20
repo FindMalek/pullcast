@@ -76,15 +76,22 @@ test("a # anywhere in the path is refused as a fragment, even an empty one", () 
   for (const path of ["/a?x=1#", "/a#"]) assert.throws(() => renderHookUrl(path, ctx("main")), /fragment/, path)
 })
 
-test("an encoded / or \\ right next to a template is refused", () => {
-  for (const path of [
-    "/a%2f{{branch}}",
-    "/a%2F{{branch}}",
-    "/a%5c{{branch}}",
-    "/a/{{branch}}%2Fb",
-    "/a/{{branch}}%5cb",
-  ])
-    assert.throws(() => renderHookUrl(path, ctx("..")), /encoded \/ or \\/, path)
+test("a dot component behind an encoded / or \\ is refused, from a value or from the path", () => {
+  const cases: [string, string][] = [
+    ["/api/{{branch}}/seed", "a/../b"],
+    ["/api/{{branch}}/seed", "a\\..\\b"],
+    ["/api/{{branch}}", "x/."],
+    ["/a%2f{{branch}}", ".."],
+    ["/a/{{branch}}%5Cb", ".."],
+    ["/a/%2E%2e%2fb/{{branch}}", "main"],
+  ]
+  for (const [path, branch] of cases)
+    assert.throws(() => renderHookUrl(path, ctx(branch)), /dot segment/, `${path} ${branch}`)
+})
+
+test("an encoded / next to a template is fine when no component is a dot", () => {
+  assert.equal(renderHookUrl("/a%2f{{branch}}", ctx("feat/x")).pathname, "/a%2ffeat%2Fx")
+  assert.equal(renderHookUrl("/a/{{branch}}", ctx("%2e%2e")).pathname, "/a/%252e%252e")
 })
 
 test("an encoded / or \\ next to a template in the query is allowed", () => {

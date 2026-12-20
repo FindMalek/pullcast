@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite"
-import type { ProbeHealthOptions, ProbeResult } from "../../src/net/safe-fetch.ts"
+import type { ProbeHealthOptions, ProbeResult, SafeFetchOptions, SafeFetchResponse } from "../../src/net/safe-fetch.ts"
 import {
   type BuildLogs,
   createOrchestrator,
@@ -144,6 +144,7 @@ export function setup(
     routes?: ((call: Call) => { status?: number; body?: unknown; headers?: Record<string, string> } | undefined)[]
     connections?: Record<string, { adapter: ProviderAdapter; domain: string; maxLiveApps?: number }>
     probeImpl?: (probe: ProbeHealthOptions) => Promise<ProbeResult>
+    hookFetch?: (request: SafeFetchOptions) => Promise<SafeFetchResponse>
     probeOptions?: Partial<ProbeHealthOptions>
     pollMs?: number
     stuckAfterMs?: number
@@ -154,6 +155,8 @@ export function setup(
     configs?: (sha: string) => PreviewConfig | null
     private?: boolean
     logs?: (db: DatabaseSync, provider: ProviderAdapter, now: () => number) => BuildLogs
+    reconcileMs?: number
+    reconcileBatch?: number
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -188,10 +191,13 @@ export function setup(
     },
     source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
     ...(options.pollMs ? { pollMs: options.pollMs } : {}),
+    reconcileMs: options.reconcileMs ?? 0,
+    ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),
     ...(options.probeOptions ? { probeOptions: options.probeOptions } : {}),
+    ...(options.hookFetch ? { hookFetch: options.hookFetch } : {}),
     connection: (name) =>
       options.connections
         ? options.connections[name]

@@ -21,6 +21,8 @@ interface App {
   serverId?: string
   settings: Record<string, unknown>
   code?: Uint8Array
+  /** Scaled to 0 by `application.stop`; the next finished build's service update scales it back up. */
+  stopped?: boolean
 }
 
 interface Domain {
@@ -106,10 +108,12 @@ export class FakeDokploy {
   containerState = "running"
   /** Makes `application.delete` drop the row but leave the Swarm service running, as a failed `docker service rm` does. */
   leaveServiceOnDelete = false
+  /** Closes every new log socket without data, as a rejected key does. */
+  refuseSockets = false
   /** Swarm services whose app row is gone. */
   readonly strayServices: string[] = []
   /** Log socket handshakes: the key and serverId each one carried. */
-  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null }> = []
+  readonly sockets: Array<{ apiKey: string | undefined; serverId: string | null; at: number }> = []
   url = ""
   private readonly server: Server
   private readonly tails = new Map<string, Set<Socket>>()
@@ -214,6 +218,8 @@ export class FakeDokploy {
       const row = this.rows.find((r) => r.applicationId === active.data.applicationId && r.status === "running")!
       const failed = new TextDecoder().decode(active.code).includes(FAIL_MARKER)
       row.status = failed ? "error" : "done"
+      const built = this.apps.get(active.data.applicationId)
+      if (built && !failed) built.stopped = false
       // Dokploy writes the failure to the log; errorMessage stays null unless writing the log itself fails.
       this.appendLog(row.logPath, failed ? "\x1b[31merror: build failed\x1b[0m\n" : "Docker Deployed: done\n")
       if (!this.apps.has(active.data.applicationId)) this.orphans.push(active.data.applicationId)
@@ -260,7 +266,12 @@ export class FakeDokploy {
     return this.lastTick
   }
 
-  private appendLog(logPath: string, text: string): void {
+  /** Drops every open log socket, as a proxy restart or a network blip does. */
+  dropSockets(): void {
+    for (const set of this.tails.values()) for (const socket of set) socket.destroy()
+  }
+
+  appendLog(logPath: string, text: string): void {
     this.logs.set(logPath, (this.logs.get(logPath) ?? "") + text)
     for (const socket of this.tails.get(logPath) ?? []) socket.write(frame(1, Buffer.from(text)))
   }
@@ -276,11 +287,12 @@ export class FakeDokploy {
     const logPath = url.searchParams.get("logPath") ?? ""
     const apiKey = req.headers["x-api-key"] as string | undefined
     const serverId = url.searchParams.get("serverId")
-    this.sockets.push({ apiKey, serverId })
+    this.sockets.push({ apiKey, serverId, at: Date.now() })
     // Without the app's serverId Dokploy tails a local file that does not exist, so nothing arrives.
     const row = this.rows.find((r) => r.logPath === logPath)
     const appServer = row ? (this.apps.get(row.applicationId)?.serverId ?? null) : null
     if (
+      this.refuseSockets ||
       url.pathname !== "/listen-deployment" ||
       apiKey !== this.apiKey ||
       !this.logs.has(logPath) ||
@@ -404,6 +416,10 @@ export class FakeDokploy {
             this.queue.splice(i, 1)
         return true
       }
+      case "application.stop":
+        required(body, ["applicationId"])
+        this.app(body.applicationId).stopped = true
+        return {}
       case "application.cleanQueues":
         for (let i = this.queue.length - 1; i >= 0; i--)
           if (this.queue[i]!.data.applicationId === body.applicationId && this.queue[i]!.state === "waiting")
@@ -475,6 +491,7 @@ export class FakeDokploy {
         const found: unknown[] = []
         for (const app of this.apps.values()) {
           if (!app.appName.includes(wanted) || (app.serverId ?? undefined) !== (query.serverId ?? undefined)) continue
+          if (app.stopped) continue
           const done = this.rows.filter((r) => r.applicationId === app.applicationId && r.status === "done").length
           if (done > 0)
             found.push({

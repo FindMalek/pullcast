@@ -434,6 +434,126 @@ test("only a new container that is running and healthy, or has no health check, 
   assert.match(await run([], [{ id: "b", running: true, health: "none" }]), /\| Ready \|/, "no health check")
 })
 
+/** A build whose new container never comes up, on a provider that answers `afterUnhealthy` with `after`. */
+function noContainer(after: (ref: AppRef) => Promise<"older" | "stopped">, probe?: () => Promise<void>) {
+  const fake = new FakeProvider()
+  const provider = override(fake, { snapshotContainers: async () => [], afterUnhealthy: after })
+  const h = setup({
+    provider,
+    probeImpl: async (o) => {
+      await probe?.()
+      return (await o.isNewContainer?.()) ? { state: "ready", status: 200 } : { state: "unhealthy", error: "never" }
+    },
+  })
+  return { fake, h }
+}
+
+async function opened({ fake, h }: { fake: FakeProvider; h: Harness }) {
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+}
+
+test("an adapter that keeps an older build serving leaves the preview up", async () => {
+  const t = noContainer(async () => "older")
+  await opened(t)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+  assert.doesNotMatch(JSON.stringify(t.h.gh.checkRuns), /stopped/)
+})
+
+test("an adapter that fails to stop the preview leaves it up and logs it", async () => {
+  const t = noContainer(async () => {
+    throw new ProviderError("stop refused")
+  })
+  await opened(t)
+  assert.match(row(t.h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+  assert.ok(t.h.lines.some((l) => l.includes("could not stop the unhealthy preview") && l.includes("stop refused")))
+})
+
+test("a stop interrupted by the job's abort ends the job instead of reporting", async () => {
+  const controller = new AbortController()
+  const t = noContainer(async () => {
+    controller.abort()
+    throw new Error("aborted")
+  })
+  t.h.pr("opened", 12, sha(1))
+  await t.h.run()
+  t.fake.drain()
+  await assert.rejects(
+    t.h.orchestrator.handler(job("orchestrator.tick", { connection: "keep" }), controller.signal),
+    /aborted/,
+  )
+  assert.equal(t.h.gh.check("web", sha(1))?.conclusion, undefined)
+})
+
+test("a container check that never answers is no reason to stop the preview", async () => {
+  const fake = new FakeProvider()
+  let stops = 0
+  let snapshots = 0
+  const provider = override(fake, {
+    async snapshotContainers() {
+      if (snapshots++ > 0) throw new ProviderError("docker ps failed")
+      return []
+    },
+    async afterUnhealthy() {
+      stops++
+      return "stopped" as const
+    },
+  })
+  const h = setup({
+    provider,
+    probeImpl: async (o) => {
+      await o.isNewContainer?.().catch(() => false)
+      return { state: "unhealthy", error: "never" }
+    },
+  })
+  await opened({ fake, h })
+  assert.equal(stops, 0)
+  assert.match(row(h), /\| Failed \(unhealthy\) \| \[web-shop-pr12/)
+})
+
+test("the check run of a stopped preview says it was stopped", async () => {
+  const t = noContainer(async () => "stopped")
+  await opened(t)
+  assert.match(
+    JSON.stringify(t.h.gh.check("web", sha(1))),
+    /never; the preview was stopped so a restart can't boot this build/,
+  )
+})
+
+test("a push that lands while the probe runs still gets the failing build stopped", async () => {
+  let stops = 0
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let probing = false
+  const t = noContainer(
+    async () => {
+      stops++
+      return "stopped"
+    },
+    async () => {
+      if (probing) await gate
+    },
+  )
+  t.h.pr("opened", 12, sha(1))
+  await t.h.run()
+  t.fake.drain()
+  probing = true
+  const signal = new AbortController().signal
+  const tick = t.h.orchestrator.handler(job("orchestrator.tick", { connection: "keep" }), signal)
+  await new Promise((resolve) => setImmediate(resolve))
+  t.h.gh.pulls.set(12, pullRequest(12, sha(2)))
+  await t.h.orchestrator.handler(job("github.pull_request", event("synchronize", 12, sha(2))), signal)
+  release()
+  await tick
+  await t.h.run()
+  assert.equal(stops, 1)
+  assert.equal(t.h.gh.check("web", sha(1))?.conclusion, "neutral")
+})
+
 test("a provider build of another commit than submitted fails", async () => {
   const fake = new FakeProvider()
   const provider = override(fake, {
@@ -448,6 +568,46 @@ test("a provider build of another commit than submitted fails", async () => {
   fake.drain()
   await h.run()
   assert.match(row(h), /\| Failed \|/)
+})
+
+test("a provider that returns no deployment id on submit still reaches ready, push after push", async () => {
+  const fake = new FakeProvider({ idOnSubmit: false })
+  const h = setup({ provider: fake })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+  assert.equal(h.gh.check("web", sha(2))?.conclusion, "success")
+  assert.deepEqual(
+    fake.deploys.map((d) => `${d.sha.slice(-1)}:${d.state}`),
+    ["1:ready", "2:ready"],
+  )
+})
+
+test("a queued job the fake loses is waited out, then resubmitted once and built", async () => {
+  const fake = new FakeProvider()
+  const h = setup({ provider: fake, lostAfterMs: 60_000 })
+  h.pr("opened", 12, sha(1))
+  const opened = h.clock.now
+  await h.run(3)
+  assert.equal(fake.deploys.length, 1)
+  fake.lose(fake.deploys[0]!.id)
+  await h.advance(opened + 30_000 - h.clock.now)
+  assert.equal(fake.deploys.length, 1, "resubmitted before the lost wait ran out")
+  await h.advance(120_000)
+  assert.deepEqual(
+    fake.deploys.map((d) => `${d.sha.slice(-1)}:${d.state}`),
+    ["1:lost", "1:queued"],
+  )
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
 })
 
 test("a lost build is resubmitted only once", async () => {
@@ -488,6 +648,26 @@ test("an app created but never persisted is found again at teardown", async () =
 })
 
 // fork approval
+
+test("a deploy command from a non-collaborator, which GitHub answers 404, is ignored like a reader's", async () => {
+  let permissionCalls = 0
+  const h = setup({
+    routes: [
+      (call) =>
+        call.url.endsWith("/collaborators/stranger/permission") && ++permissionCalls
+          ? { status: 404, body: { message: "Not Found" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  command(h, "stranger")
+  await h.run()
+  assert.equal(permissionCalls, 1, "not retried")
+  assert.equal(count(h, "SELECT count(*) AS n FROM jobs WHERE status != 'done'"), 0)
+  assert.match(h.lines.join("\n"), /deploy command from a non-writer ignored/)
+  assert.equal(h.fake.deploys.length, 0)
+})
 
 test("a deploy command approves only the head that existed when it was written", async () => {
   let permissionCalls = 0
@@ -1135,4 +1315,62 @@ test("a config loader that throws leaves the live preview alone", async () => {
   assert.ok(!h.fake.calls.includes("teardown"))
   assert.equal(h.fake.deploys.length, 1)
   assert.match(row(h), /\| Ready \|/)
+})
+
+test("a push whose webhook job failed for good is picked up by the reconcile", async () => {
+  let down = false
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    configs: () => {
+      if (down) throw new Error("github is down")
+      return config
+    },
+  })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1"])
+  down = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(60_000)
+  assert.equal(count(h, "SELECT count(*) AS n FROM jobs WHERE kind = 'github.pull_request' AND status = 'failed'"), 1)
+  assert.deepEqual(shas(h.fake), ["1"])
+  down = false
+  h.fake.drain()
+  await h.advance(11 * 60_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1", "2"])
+})
+
+test("the reconcile reads a bounded batch of open PRs per run and leaves settled ones alone", async () => {
+  const h = setup({ reconcileMs: 10 * 60_000, reconcileBatch: 2 })
+  for (const n of [12, 13, 14]) h.pr("opened", n, sha(n))
+  h.pr("opened", 15, sha(15))
+  h.pr("closed", 15, sha(15))
+  await h.advance(60_000)
+  const reads = () =>
+    h.ghCalls
+      .filter((c) => c.method === "GET" && /\/pulls\/\d+$/.test(c.url))
+      .map((c) => Number(c.url.split("/").pop()))
+  const before = reads().length
+  const deploys = h.fake.deploys.length
+  await h.advance(10 * 60_000)
+  assert.deepEqual(reads().slice(before), [12, 13])
+  await h.advance(10 * 60_000)
+  assert.deepEqual(reads().slice(before), [12, 13, 14, 12])
+  assert.equal(h.fake.deploys.length, deploys)
+})
+
+test("the reconcile never rebuilds a failed build whose PR has not moved", async () => {
+  const fake = new FakeProvider({ outcome: () => "failed" })
+  const h = setup({ provider: fake, reconcileMs: 10 * 60_000 })
+  h.pr("opened", 12, sha(1))
+  await h.advance(60_000)
+  fake.drain()
+  await h.advance(60_000)
+  assert.match(row(h), /\| Failed \|/)
+  await h.advance(30 * 60_000)
+  fake.drain()
+  await h.advance(60_000)
+  assert.equal(fake.deploys.length, 1)
 })

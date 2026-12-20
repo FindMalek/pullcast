@@ -3,16 +3,20 @@ title: Dokploy
 description: The first provider, targeting Dokploy v0.31.4.
 ---
 
-<Callout title="Ships in M1">Not built yet. The Dokploy adapter will be the first one, against Dokploy v0.31.4.</Callout>
+<Callout title="Ships in M1">
+  The adapter is written against Dokploy v0.31.4 and tested against a fake Dokploy server. The orchestrator drives it for
+  each pull request.
+</Callout>
 
 ## Connection
 
-On the Pullcast admin page, add a connection with:
+On the Pullcast admin page, set:
 
-- the Dokploy URL and an API key
+- the Dokploy URL and an API key from an owner or admin account, since `deployment.queueList` needs one; **Test connection** checks them
 - an optional `serverId`, to build and run previews on a remote server
 - the wildcard domain for preview hosts, for example `preview.example.com`
-- which installations or repos may use it
+
+Which repos may deploy is the server's allowlist, under **Allowed repos** on the same page. The server has one Dokploy connection; naming connections comes later.
 
 Each Pullcast instance gets its own Dokploy project. Everything it creates lives there.
 
@@ -25,17 +29,18 @@ Each Pullcast instance gets its own Dokploy project. Everything it creates lives
 
 - **Create**: `application.create`, then build type, environment and build args, memory limit, and a domain.
 - **Deploy**: Pullcast fetches the commit tarball with a short-lived installation token, repacks it as a zip and uploads it with `application.dropDeployment`. Dokploy never gets git credentials and builds exactly that commit.
-- **Status**: the newest deployment after submit time. A job waiting in Dokploy's queue leaves no trace, so Pullcast watches Dokploy's health during the wait and gives up after twice the last build time per job ahead (at least 30 minutes), then resubmits the same commit once.
-- **Logs**: streamed from Dokploy's deployment log WebSocket, with a polling fallback.
-- **Teardown**: waits for a terminal status, deletes the application, then checks it is gone and none of its containers still run. The container check is best-effort: Dokploy answers an empty list whenever Docker prints anything on stderr, so a leftover service can go unnoticed.
+- **Status**: Pullcast reads Dokploy's job queue (`deployment.queueList`) and the app's deployment rows. Before the upload it notes the ids of the app's rows; afterwards the oldest row with a new id gives the status, so no clocks are compared. Until that row exists, a job still in the queue reads as queued, with how many jobs are ahead of it on the same server, or as building once it starts. A job in neither is reported `lost` at once, which is what a Dokploy restart leaves. The orchestrator resubmits a lost build of the commit the PR still wants once; a build with no trace, or still pending, after 30 minutes (the default) counts as lost too.
+- **Logs**: streamed from Dokploy's deployment log WebSocket. A dropped socket reconnects (waiting `pollMs`, then twice as long after each drop that brought nothing new, up to five times), and Dokploy replays the log from its first line, so nothing is lost or repeated. That relies on the log only growing, which holds because Dokploy never rotates or rewrites a running build's log. A socket that never delivers (a wrong key) falls back to polling, which Dokploy caps at the last 10,000 lines: past that the log page says so and points to Dokploy.
+- **Unhealthy builds**: Swarm rolls a crashing build back and the old container keeps serving, but Dokploy has already tagged the broken image `<appName>:latest`, so the next reboot or restart would boot it. When the new container crashed or never came up, Pullcast stops the preview with `application.stop`, and the comment says it is down until a build passes, even if the next push fails to build; the next build that finishes scales it back up. A container that is up but fails the probe through Traefik (routing, TLS, a certificate still being issued) keeps serving. Stopping is best effort: Dokploy answers ok even when the stop fails, and the container list is empty whenever Docker prints anything on stderr, so a container that did come up can read as missing.
+- **Teardown**: drops the app's waiting jobs, waits for a running build to finish, deletes the application, then checks it is gone and none of its containers still run. The container check is best-effort: Dokploy answers an empty list whenever Docker prints anything on stderr, so a leftover service can go unnoticed.
 
 ## Limits
 
-- **No cancel.** Dokploy's cancel is cloud-only and `killBuild` kills every build on the host, so a running build always finishes.
+- **No cancel once a build runs.** A waiting job can be dropped (`application.cleanQueues`), but Dokploy's cancel is cloud-only and `killBuild` kills every build on the host, so a running build always finishes.
 - **One queue per server.** Dokploy builds one job at a time per server (with `buildsConcurrency: 1`), shared with production. Pullcast submits one build per server at a time and keeps its own queue, which is where "newest commit wins" happens.
-- **Symlinks.** Dokploy rejects symlink entries in the zip. Links inside the repo are dereferenced; links pointing outside are dropped and listed in the comment.
+- **Symlinks.** Dokploy rejects symlink entries in the zip. From M1, links inside the repo are dereferenced; links pointing outside are dropped and listed in the comment.
 - **Size.** Zips over 200 MB fail with a clear message, because Dokploy buffers the whole upload.
-- **Builds.** Dockerfile, static and railpack builds, using the railpack version bundled with Dokploy. Nixpacks builds come later.
+- **Builds.** Dockerfile, static and railpack builds, with railpack pinned to `DEFAULT_RAILPACK_VERSION` (0.15.4). Dokploy downloads railpack at build time, so railpack builds need outbound internet. Nixpacks builds come later.
 - **Long logs.** When the log WebSocket isn't available, logs are polled with `deployment.readLogs`, which serves only the last 10,000 lines. Past that the stream ends with a note; the full log stays in Dokploy.
 - **Duplicate hosts.** Dokploy doesn't check for them and Traefik would split traffic, so Pullcast refuses a host already in use.
 

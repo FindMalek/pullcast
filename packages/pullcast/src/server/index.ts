@@ -7,6 +7,8 @@ import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
 import type { GitHubClient } from "../github/client.ts"
 import type { ProviderAdapter } from "../providers/index.ts"
+import { createGitHubApp, type GitHubApp } from "../github/index.ts"
+import { mountAction } from "./action.ts"
 import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
@@ -15,7 +17,8 @@ import { createLogger, type Logger } from "./log.ts"
 import { createLogService, type LogService } from "./logs/service.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
-import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
+import { checkRepo, readSettings, recordRefused } from "./settings.ts"
+import { ensureSetupToken, instanceId, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
 export { createApp } from "./app.ts"
@@ -25,6 +28,15 @@ export { createLogger, type Logger } from "./log.ts"
 export { createLogService, LOG_LIMITS, type LogService } from "./logs/service.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
+export {
+  type Allowlist,
+  isRepoAllowed,
+  type RepoRef,
+  readSettings,
+  repoScope,
+  repoSecret,
+  type Settings,
+} from "./settings.ts"
 
 export interface ServeOptions {
   dataDir: string
@@ -160,6 +172,17 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
     }
     if (!envPublicUrl) log.warn("PULLCAST_PUBLIC_URL is not set; setup and sign-in need it")
 
+    let github: { key: string; app: GitHubApp } | undefined
+    const githubApp = (): GitHubApp | undefined => {
+      const config = readAppConfig(secrets)
+      if (!config) return undefined
+      const key = `${config.id}:${config.privateKey}`
+      if (github?.key !== key) {
+        github = { key, app: createGitHubApp({ appId: config.id, privateKey: config.privateKey, fetch: doFetch }) }
+      }
+      return github.app
+    }
+
     let setupToken: string | undefined
     if (isConfigured(secrets)) removeSetupToken(options.dataDir)
     else setupToken = ensureSetupToken(options.dataDir)
@@ -171,6 +194,8 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
       mount: (hono) => logs?.mount(hono),
+      isRepoAllowed: (repo) => checkRepo(db, readSettings(secrets).allow, repo),
+      onRefused: (_event, repos, delivery) => recordRefused(db, repos, delivery),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {
@@ -184,6 +209,11 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
             setupToken = undefined
           },
           fetch: doFetch,
+        })
+        mountAction(routes, {
+          db,
+          audience: () => `pullcast:${instanceId(secrets)}`,
+          github: (installationId) => githubApp()?.installation(installationId),
         })
         mountAdmin(routes, {
           db,

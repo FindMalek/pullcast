@@ -53,6 +53,7 @@ export class JwksCache {
   #loadedAt = Number.NEGATIVE_INFINITY
   #nextRefreshAt = Number.NEGATIVE_INFINITY
   #missRefetchAt = Number.NEGATIVE_INFINITY
+  #lastRefreshFailed = false
   #inflight: Promise<void> | null = null
 
   constructor(options: JwksCacheOptions = {}) {
@@ -75,11 +76,17 @@ export class JwksCache {
       throw new ActionContractError("keys_unavailable", "could not load GitHub's signing keys")
     }
     const cached = this.#keys.get(kid)
-    if (cached || refreshed) return cached ?? null
-    if (this.#now() - this.#missRefetchAt < this.#minRefetchIntervalMs) return null
-    this.#missRefetchAt = this.#now()
-    await this.#refresh()
-    return this.#keys.get(kid) ?? null
+    if (cached) return cached
+    if (!refreshed && this.#now() - this.#missRefetchAt >= this.#minRefetchIntervalMs) {
+      this.#missRefetchAt = this.#now()
+      await this.#refresh()
+    }
+    const key = this.#keys.get(kid)
+    // While GitHub is unreachable an unknown kid may be a rotated key: worth a retry, not a final 401.
+    if (!key && this.#lastRefreshFailed) {
+      throw new ActionContractError("keys_unavailable", "could not load GitHub's signing keys")
+    }
+    return key ?? null
   }
 
   async #refresh(): Promise<void> {
@@ -88,7 +95,9 @@ export class JwksCache {
     })
     try {
       await this.#inflight
+      this.#lastRefreshFailed = false
     } catch {
+      this.#lastRefreshFailed = true
       this.#nextRefreshAt = Math.max(this.#nextRefreshAt, this.#now() + this.#minRefetchIntervalMs)
     }
   }

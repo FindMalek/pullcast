@@ -21,6 +21,8 @@ export type SafeFetchOptions = {
   timeoutMs?: number
   maxBodyBytes?: number
   ca?: string | Buffer
+  /** Cancels the request; it rejects with `aborted`. */
+  signal?: AbortSignal
 }
 
 export type SafeFetchResponse = {
@@ -31,7 +33,14 @@ export type SafeFetchResponse = {
 }
 
 export type SafeFetchErrorCode =
-  "bad_request" | "host_mismatch" | "forbidden_address" | "dns_failed" | "timeout" | "body_too_large" | "network"
+  | "bad_request"
+  | "host_mismatch"
+  | "forbidden_address"
+  | "dns_failed"
+  | "timeout"
+  | "body_too_large"
+  | "network"
+  | "aborted"
 
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode
@@ -156,16 +165,28 @@ function validateHeaders(headers: Record<string, string>, protocol: string): voi
 }
 
 const TIMED_OUT = Symbol("timed out")
+const ABORTED = Symbol("aborted")
 
-async function within<T>(work: () => Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+/** Races `work` against a timer and, when given, a signal; settles with `TIMED_OUT` or `ABORTED` when one wins. */
+async function within<T>(
+  work: () => Promise<T>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<T | typeof TIMED_OUT | typeof ABORTED> {
   let timer: NodeJS.Timeout | undefined
+  let onAbort: (() => void) | undefined
   const timeout = new Promise<typeof TIMED_OUT>((done) => {
     timer = setTimeout(done, Math.max(ms, 0), TIMED_OUT)
   })
+  const aborted = new Promise<typeof ABORTED>((done) => {
+    onAbort = () => done(ABORTED)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
   try {
-    return await Promise.race([Promise.resolve().then(work), timeout])
+    return await Promise.race([Promise.resolve().then(work), timeout, aborted])
   } finally {
     clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
   }
 }
 
@@ -217,16 +238,19 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
   const allowedCidrs = options.allowedCidrs ?? []
   buildAllowList(allowedCidrs)
 
+  const aborted = () => new SafeFetchError("aborted", "request aborted")
+  if (options.signal?.aborted) throw aborted()
   const timeoutMs = options.timeoutMs ?? 30_000
   const deadline = Date.now() + timeoutMs
   const timedOut = () => new SafeFetchError("timeout", `request timed out after ${timeoutMs} ms`)
-  let resolved: ResolvedAddress[] | typeof TIMED_OUT
+  let resolved: ResolvedAddress[] | typeof TIMED_OUT | typeof ABORTED
   try {
-    resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs)
+    resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs, options.signal)
   } catch (error) {
     throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}`, undefined, error)
   }
   if (resolved === TIMED_OUT) throw timedOut()
+  if (resolved === ABORTED || options.signal?.aborted) throw aborted()
   if (!Array.isArray(resolved) || resolved.length === 0) {
     throw new SafeFetchError("dns_failed", `no addresses for ${bareHost}`)
   }
@@ -254,6 +278,7 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
         totalTimeoutMs: timeoutMs,
         maxBodyBytes: options.maxBodyBytes ?? 1024 * 1024,
         ca: options.ca,
+        signal: options.signal,
       })
     } catch (error) {
       if (!(error instanceof SafeFetchError) || !connectFailures.has(error)) throw error
@@ -275,6 +300,7 @@ type SendInput = {
   totalTimeoutMs: number
   maxBodyBytes: number
   ca: string | Buffer | undefined
+  signal: AbortSignal | undefined
 }
 
 function networkError(error: NodeJS.ErrnoException): SafeFetchError {
@@ -309,15 +335,18 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
 
     let settled = false
     let connected = false
+    const onAbort = () => fail(new SafeFetchError("aborted", "request aborted"))
     const fail = (error: SafeFetchError, beforeConnect = false) => {
       if (settled) return
       if (beforeConnect && !connected) connectFailures.add(error)
       settled = true
       clearTimeout(totalTimer)
       clearTimeout(connectTimer)
+      input.signal?.removeEventListener("abort", onAbort)
       req.destroy()
       reject(error)
     }
+    input.signal?.addEventListener("abort", onAbort, { once: true })
     const totalTimer = setTimeout(
       () => fail(new SafeFetchError("timeout", `request timed out after ${input.totalTimeoutMs} ms`)),
       input.timeoutMs,
@@ -355,6 +384,7 @@ function send(input: SendInput): Promise<SafeFetchResponse> {
         settled = true
         clearTimeout(totalTimer)
         clearTimeout(connectTimer)
+        input.signal?.removeEventListener("abort", onAbort)
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
@@ -394,7 +424,10 @@ async function checkNew(check: (() => Promise<boolean>) | undefined, ms: number)
     const result = await within(check, ms)
     return result === TIMED_OUT ? "new container check timed out" : result === true
   } catch (caught) {
-    return `new container check failed: ${(caught as Error)?.message ?? String(caught)}`
+    const reason = String((caught as Error)?.message ?? caught)
+      .replace(/\s+/g, " ")
+      .trim()
+    return `new container check failed: ${reason.length > 200 ? `${reason.slice(0, 200)}…` : reason}`
   }
 }
 
