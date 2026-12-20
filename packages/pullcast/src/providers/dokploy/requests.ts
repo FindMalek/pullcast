@@ -95,18 +95,18 @@ export function environmentBody(applicationId: string, spec: Pick<AppSpec, "env"
 }
 
 /**
- * On by default for apps that set `health`. It runs `sh` in the preview image and needs one of wget, curl or node, which
- * shell-less, distroless and `python:*-slim` images lack: there every container stays unhealthy and Swarm rolls it back.
- * Turn it off with `healthCheck: { enabled: false }` in `DokployOptions`.
+ * The check derived from `health` is off by default: it runs `sh` in the preview image and needs one of wget, curl or
+ * node, which shell-less, distroless and `python:*-slim` images lack, so every container would stay unhealthy and Swarm
+ * would roll it back. An app's own `healthCheck` command is always sent.
  */
 export interface SwarmHealthCheck {
-  /** Off leaves the image's own HEALTHCHECK, if any. */
+  /** Derive a check from `health`; off leaves the image's own HEALTHCHECK, if any. */
   enabled: boolean
   /** At least the orchestrator's Ready window, or Swarm kills a slow-booting app before Pullcast gives up on it. */
   startPeriodMs: number
 }
 
-export const DEFAULT_HEALTH_CHECK: SwarmHealthCheck = { enabled: true, startPeriodMs: 120_000 }
+export const DEFAULT_HEALTH_CHECK: SwarmHealthCheck = { enabled: false, startPeriodMs: 120_000 }
 
 /**
  * With a check, Swarm's start-first update keeps the old container until the new one is healthy and rolls back one that
@@ -118,12 +118,12 @@ export function healthCheckSwarm(
   check: SwarmHealthCheck,
   command?: string | false,
 ) {
-  if (command === false || !check.enabled) return null
+  if (command === false) return null
   if (command !== undefined) {
     if (/[\r\n]/.test(command)) throw new ProviderError("health check command must be one line")
     return { Test: ["CMD-SHELL", command], ...swarmTimings(check) }
   }
-  if (!health) return null
+  if (!health || !check.enabled) return null
   const path = health.startsWith("/") ? health : `/${health}`
   if (!SHELL_SAFE_PATH.test(path))
     throw new ProviderError(`health path ${JSON.stringify(health)} may only use letters, digits and ._~/-`)
