@@ -9,6 +9,7 @@ import { createApp } from "./app.ts"
 import { openDatabase } from "./db.ts"
 import { createJobStore, type JobStore } from "./jobs.ts"
 import { createLogger, type Logger } from "./log.ts"
+import { createPreviewService, type PreviewServiceOptions } from "./previews.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
 import { ensureSetupToken, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
@@ -30,6 +31,8 @@ export interface ServeOptions {
   handler?: JobHandler
   /** Builds the handler once the database and job store exist, e.g. the orchestrator. */
   createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger }) => JobHandler
+  /** Options for the default handler, the preview orchestrator, when neither of the above is given. */
+  previews?: Pick<PreviewServiceOptions, "dokploy" | "orchestrator">
   fetch?: typeof fetch
   /** How long close() lets in-flight requests finish before dropping their connections. */
   closeTimeoutMs?: number
@@ -80,8 +83,11 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       throw error
     }
     const jobs = createJobStore(db)
-    const handler = options.handler ?? options.createHandler?.({ db, jobs, log })
-    runner = handler ? createRunner({ jobs, handler, log }) : undefined
+    const handler =
+      options.handler ??
+      options.createHandler?.({ db, jobs, log }) ??
+      createPreviewService({ db, jobs, log, secrets, env, fetch: doFetch, ...options.previews }).handler
+    runner = createRunner({ jobs, handler, log })
 
     const admins = parseAdmins(env.PULLCAST_ADMINS)
     if (admins.logins.size > 0) {
@@ -144,8 +150,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       log.warn(`setup required: open ${envPublicUrl ?? ""}/setup?token=${setupToken} to create the GitHub App`)
     }
 
-    if (runner) runner.start()
-    else log.warn("no job handler installed; webhook jobs stay queued")
+    runner.start()
     const started = runner
 
     return {

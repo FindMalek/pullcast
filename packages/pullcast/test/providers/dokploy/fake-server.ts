@@ -88,6 +88,8 @@ export class FakeDokploy {
   readonly apiKey = "fake-key"
   readonly projectId = "proj-pullcast"
   readonly environmentId = "env-pullcast"
+  /** The name of Pullcast's project; `project.create` renames it, as if it were created then. */
+  projectName = this.projectId
   readonly calls: Call[] = []
   readonly apps = new Map<string, App>()
   readonly domains: Domain[] = []
@@ -349,6 +351,10 @@ export class FakeDokploy {
     switch (procedure) {
       case "project.all":
         return [this.project(this.projectId, this.environmentId), this.project("proj-prod", "env-prod", true)]
+      case "project.create":
+        required(body, ["name"])
+        this.projectName = String(body.name)
+        return { project: { projectId: this.projectId }, environment: { environmentId: this.environmentId } }
       case "project.one":
         if (query.projectId !== this.projectId) throw new Fail(404, "Project not found")
         return this.project(this.projectId, this.environmentId)
@@ -500,7 +506,7 @@ export class FakeDokploy {
   private project(projectId: string, environmentId: string, withCompose = false) {
     return {
       projectId,
-      name: projectId,
+      name: projectId === this.projectId ? this.projectName : projectId,
       environments: [
         {
           environmentId,

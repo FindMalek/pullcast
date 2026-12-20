@@ -24,7 +24,7 @@ interface CheckRun {
 }
 
 /** GitHub's side for one repo: comments, check runs, deployments and their statuses, kept in memory. */
-function githubState() {
+export function githubState() {
   const comments: { id: number; issue: number; body: string; performed_via_github_app: { id: number } }[] = []
   const checkRuns: CheckRun[] = []
   const deployments: { id: number; sha: string; environment: string; performed_via_github_app: { id: number } }[] = []

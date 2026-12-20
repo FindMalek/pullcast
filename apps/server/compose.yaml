@@ -11,6 +11,7 @@ services:
       PULLCAST_SECRET_KEY: ${PULLCAST_SECRET_KEY:?set it}
       PULLCAST_PUBLIC_URL: ${PULLCAST_PUBLIC_URL:?set it}
       PULLCAST_ADMINS: ${PULLCAST_ADMINS:-}
+      PULLCAST_PREVIEW_DOMAIN: ${PULLCAST_PREVIEW_DOMAIN:-}
     read_only: true
     tmpfs:
       - /tmp
