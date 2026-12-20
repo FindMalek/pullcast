@@ -106,7 +106,14 @@ export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full
 export function pullRequest(
   number: number,
   head: string,
-  opts: { fork?: boolean; draft?: boolean; bot?: boolean; state?: "open" | "closed"; updatedAt?: number } = {},
+  opts: {
+    fork?: boolean
+    draft?: boolean
+    bot?: boolean
+    state?: "open" | "closed"
+    updatedAt?: number
+    base?: string
+  } = {},
 ) {
   return {
     number,
@@ -119,7 +126,7 @@ export function pullRequest(
       ref: "feature/x",
       repo: opts.fork ? { id: 900, full_name: "evil/shop" } : { id: repository.id, full_name: "acme/shop" },
     },
-    base: { sha: sha(0xba5e), ref: "main", repo: { id: repository.id, full_name: "acme/shop" } },
+    base: { sha: sha(0xba5e), ref: opts.base ?? "main", repo: { id: repository.id, full_name: "acme/shop" } },
   }
 }
 

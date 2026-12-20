@@ -45,6 +45,8 @@ export interface PullRequestView {
   number: number
   headSha: string
   baseSha: string
+  /** The branch the PR merges into; it lives in the base repo, so a git-building provider can clone it. */
+  baseBranch: string
   branch: string
   fork: boolean
   draft: boolean
@@ -77,6 +79,7 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
     number: id(pr.number, "pull_request.number"),
     headSha: str(head.sha, "pull_request.head.sha", SHA),
     baseSha: str(base.sha, "pull_request.base.sha", SHA),
+    baseBranch: str(base.ref, "pull_request.base.ref"),
     branch: str(head.ref, "pull_request.head.ref"),
     fork: headRepo === null || id(headRepo.id, "pull_request.head.repo.id") !== repo.id,
     draft: pr.draft === true,
