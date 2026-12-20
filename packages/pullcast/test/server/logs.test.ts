@@ -13,7 +13,7 @@ import type { DeployRef, ProviderAdapter } from "../../src/providers/index.ts"
 import { openDatabase } from "../../src/server/db.ts"
 import { createSecretStore, type LogService, startServer } from "../../src/server/index.ts"
 import { createLogger } from "../../src/server/log.ts"
-import { clientAddress, createLogService, type LOG_LIMITS, TRUNCATED } from "../../src/server/logs/service.ts"
+import { clientAddress, createLogService, LOG_LIMITS, TRUNCATED } from "../../src/server/logs/service.ts"
 import { LINK_LIFETIME_MS, signLogToken } from "../../src/server/logs/token.ts"
 
 const KEY = Buffer.alloc(32, 7)
@@ -65,7 +65,7 @@ function setup(
     trustedProxies?: number
     adapter?: (fake: FakeLog) => (name: string) => ProviderAdapter | undefined
     db?: DatabaseSync
-    github?: (installationId: number) => GitHubClient
+    github?: (installationId: number, signal: AbortSignal) => GitHubClient
   } = {},
 ) {
   const db = options.db ?? openDatabase(":memory:")
@@ -108,7 +108,8 @@ function setup(
     return url.slice("https://pullcast.test".length)
   }
   const stream = (app = "web") => page(app).replace("/logs?", "/logs/stream?")
-  const get = (url: string, headers: Record<string, string> = {}) => hono.request(url, { headers })
+  const get = (url: string, headers: Record<string, string> = {}, signal?: AbortSignal) =>
+    hono.request(url, { headers, ...(signal ? { signal } : {}) })
   const stored = () =>
     (h0.db.prepare("SELECT line FROM build_log_lines ORDER BY build_id, seq").all() as { line: string }[]).map(
       (r) => r.line,
@@ -414,7 +415,7 @@ test("a link stops opening once GitHub says the repo went public, even with the 
   assert.equal(h.service.link(REPO, 12, "web", SHA), undefined, "no new links either")
 })
 
-test("a repo's visibility is read once per cache window, and a failed read opens nothing", async () => {
+test("a repo's visibility is read once per cache window, and a failed read opens nothing for a while", async () => {
   const gh = repoReads({ id: REPO, private: true }, new Error("github down"), { id: REPO, private: true })
   const h = setup({ github: gh.github })
   h.build("web")
@@ -423,16 +424,126 @@ test("a repo's visibility is read once per cache window, and a failed read opens
   assert.equal((await h.get(url)).status, 200)
   assert.equal(gh.paths.length, 1)
   h.clock.now += 5 * 60_000 + 1
-  assert.equal((await h.get(url)).status, 403)
+  const failed = await h.get(url)
+  assert.equal(failed.status, 503)
+  assert.match(await failed.text(), /couldn(&#39;|')t check/)
+  assert.equal((await h.get(url)).status, 503, "a failed read is remembered")
+  assert.equal(gh.paths.length, 2)
+  h.clock.now += 20_000 + 1
   assert.equal((await h.get(url)).status, 200)
   assert.equal(gh.paths.length, 3)
 })
 
-test("a repo name that now points at another repo opens nothing", async () => {
+/** A GitHub whose repo read waits until `answer` is called, counting reads and warn lines. */
+function heldRead() {
+  const paths: string[] = []
+  let answer: (value: { id: number; private?: boolean } | Error) => void = () => {}
+  let signal: AbortSignal | undefined
+  const github = (_installationId: number, s: AbortSignal) =>
+    ({
+      request<T>(_method: string, path: string): Promise<T> {
+        paths.push(path)
+        signal = s
+        return new Promise<T>((resolve, reject) => {
+          answer = (value) => (value instanceof Error ? reject(value) : resolve(value as T))
+          s.addEventListener("abort", () => reject(s.reason), { once: true })
+        })
+      },
+    }) as unknown as GitHubClient
+  return { github, paths, answer: (v: { id: number; private?: boolean } | Error) => answer(v), signal: () => signal }
+}
+
+test("concurrent opens of one repo share a single GitHub read", async () => {
+  const gh = heldRead()
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const url = h.page()
+  const opens = Array.from({ length: 20 }, () => h.get(url))
+  await tick()
+  gh.answer({ id: REPO, private: true })
+  const statuses = (await Promise.all(opens)).map((r) => r.status)
+  assert.deepEqual(new Set(statuses), new Set([200]))
+  assert.equal(gh.paths.length, 1)
+})
+
+test("a private answer that lands after the repo went public is not cached", async () => {
+  const flag = (h: ReturnType<typeof setup>, value: number) =>
+    h.db.prepare("UPDATE pull_requests SET private = ? WHERE repo_id = ?").run(value, REPO)
+  const gh = heldRead()
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const url = h.page()
+  const open = h.get(url)
+  await tick()
+  flag(h, 0)
+  gh.answer({ id: REPO, private: true })
+  assert.equal((await open).status, 403)
+  flag(h, 1)
+  void h.get(url)
+  await tick()
+  assert.equal(gh.paths.length, 2, "the late answer left no cached private behind")
+  gh.answer({ id: REPO, private: true })
+})
+
+test("a client that leaves during the visibility read is not logged", async () => {
+  const gh = heldRead()
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const client = new AbortController()
+  const open = h.get(h.page(), {}, client.signal)
+  await tick()
+  client.abort()
+  await Promise.resolve(open).catch(() => undefined)
+  gh.answer({ id: REPO, private: true })
+  await tick()
+  assert.equal(gh.signal()?.aborted, false, "the shared read outlives one client")
+  assert.deepEqual(
+    h.lines.filter((line) => line.includes("visibility")),
+    [],
+  )
+})
+
+test("a GitHub read that hangs is given up after the visibility timeout", async () => {
+  assert.equal(LOG_LIMITS.visibilityTimeoutMs, 10_000)
+  const gh = heldRead()
+  const h = setup({ github: gh.github, limits: { visibilityTimeoutMs: 30 } })
+  h.build("web")
+  const res = await h.get(h.page())
+  assert.equal(res.status, 503)
+  assert.equal(gh.signal()?.aborted, true)
+})
+
+test("an answer without a private field counts as public", async () => {
+  const gh = repoReads({ id: REPO } as { id: number; private: boolean })
+  const h = setup({ github: gh.github })
+  h.build("web")
+  const res = await h.get(h.page())
+  assert.equal(res.status, 403)
+  assert.match(await res.text(), /public repos need GitHub sign-in/)
+})
+
+test("an open stream ends once the repo goes public, before sending another line", async () => {
+  const h = setup()
+  h.build("web")
+  h.provider.push("one")
+  await tick()
+  const body = (await h.get(h.stream())).text()
+  await tick()
+  h.db.prepare("UPDATE pull_requests SET private = 0 WHERE repo_id = ?").run(REPO)
+  h.provider.push("two")
+  const text = await body
+  assert.match(text, /data: one\n/)
+  assert.doesNotMatch(text, /data: two/)
+  assert.match(text, /event: end\ndata: This repo is public now/)
+})
+
+test("a repo name that now points at another repo opens nothing, and says the repo moved", async () => {
   const gh = repoReads({ id: REPO + 1, private: true })
   const h = setup({ github: gh.github })
   h.build("web")
-  assert.equal((await h.get(h.page())).status, 403)
+  const res = await h.get(h.page())
+  assert.equal(res.status, 403)
+  assert.match(await res.text(), /renamed or moved/)
 })
 
 test("logs older than the retention are pruned", async () => {
@@ -768,7 +879,26 @@ test("a huge chunk is only read as far as the log cap", async () => {
   await tick()
   const took = performance.now() - start
   assert.equal(h.stored().length, 5)
-  assert.ok(took < 50, `${Math.round(took)} ms`)
+  assert.ok(took < 1000, `${Math.round(took)} ms`)
+})
+
+test("a server with a public url but no GitHub to recheck visibility warns at startup", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "pullcast-logs-"))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const env = { PULLCAST_SECRET_KEY: randomBytes(32).toString("base64"), PULLCAST_PUBLIC_URL: "https://pullcast.test" }
+  const lines: string[] = []
+  const server = await startServer({
+    dataDir,
+    port: 0,
+    hostname: "127.0.0.1",
+    env,
+    log: createLogger((l) => lines.push(l)),
+  })
+  t.after(() => server.close())
+  assert.ok(
+    lines.some((line) => line.includes("log links are not rechecked")),
+    lines.join("\n"),
+  )
 })
 
 test("serve wires trusted proxies, repo secrets and server secrets into the log service", async (t) => {

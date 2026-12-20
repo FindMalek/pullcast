@@ -168,13 +168,15 @@ test("installation events enqueue and ping answers without a job", async () => {
   assert.equal(jobCount(), 2)
 })
 
-test("repository events enqueue only for a visibility change", async () => {
+test("repository events enqueue only for a visibility change, a rename or a transfer", async () => {
   const { app, jobCount } = setup()
   const repo = (action: string) => ({ action, repository: { id: 77, private: false }, installation: { id: 9 } })
   assert.equal((await deliver(app, "repository", repo("publicized"), { "x-github-delivery": "r-1" })).status, 202)
   assert.equal((await deliver(app, "repository", repo("privatized"), { "x-github-delivery": "r-2" })).status, 202)
+  assert.equal((await deliver(app, "repository", repo("renamed"), { "x-github-delivery": "r-4" })).status, 202)
+  assert.equal((await deliver(app, "repository", repo("transferred"), { "x-github-delivery": "r-5" })).status, 202)
   assert.equal((await deliver(app, "repository", repo("edited"), { "x-github-delivery": "r-3" })).status, 204)
-  assert.equal(jobCount(), 2)
+  assert.equal(jobCount(), 4)
 })
 
 test("signed but malformed requests are rejected", async () => {

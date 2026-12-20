@@ -159,6 +159,11 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       )
     }
     if (!envPublicUrl) log.warn("PULLCAST_PUBLIC_URL is not set; setup and sign-in need it")
+    else if (!options.github) {
+      log.warn(
+        "log links are not rechecked against GitHub: a repo that goes public while its publicized event is missed keeps its links open",
+      )
+    }
 
     let setupToken: string | undefined
     if (isConfigured(secrets)) removeSetupToken(options.dataDir)
