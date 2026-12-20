@@ -9,7 +9,7 @@ export function verifySignature(secret: string, body: Uint8Array, header: string
   return timingSafeEqual(expected, Buffer.from(header))
 }
 
-const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review"])
+const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review", "converted_to_draft"])
 const DEPLOY_COMMAND = /^\/pullcast deploy(\s|$)/
 
 type Payload = Record<string, unknown>

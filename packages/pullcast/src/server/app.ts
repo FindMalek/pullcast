@@ -59,7 +59,9 @@ export function createApp(options: AppOptions): Hono {
 
   app.use("*", async (c, next) => {
     const method = c.req.method
-    if (method === "GET" || method === "HEAD" || c.req.path === WEBHOOK_PATH) return next()
+    // Webhooks and the Action authenticate with a signature or bearer token, never a cookie, so they have no Origin.
+    const tokenAuth = c.req.path === WEBHOOK_PATH || c.req.path.startsWith("/api/action/")
+    if (method === "GET" || method === "HEAD" || tokenAuth) return next()
     if (!isSameOrigin(c.req.raw, publicOrigin(c.req.raw))) {
       log.warn("cross-site request refused", { method, path: c.req.path })
       return c.json({ error: "cross-site request refused" }, 403)

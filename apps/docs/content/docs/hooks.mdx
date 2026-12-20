@@ -35,7 +35,7 @@ web: {
 
 The path starts with a single `/` (never `//` or `/\`) and uses letters, digits, `._~%/-` and templates such as `{{pr}}`, with an optional `?query` that may also use `=&+,`. A filled template is percent-encoded as one segment or query value, so a branch like `feat/a#b` can't add path segments, parameters or a fragment: `/` becomes `%2F` and `%` becomes `%25`, and `{{url}}` and `{{apps.<name>.url}}` are encoded whole, like any other value. The filled path fails the hook when any part of it is `.` or `..`, counting an encoded `/` or `\` (`%2F`, `%5C`) as a separator the way some servers do, so a branch like `a/../b` fails while `feat/x` is fine. A path is refused when a `%` or a `%` plus one hex digit sits right before a template. Header values can be strings, templates or `{ secret: "NAME" }`. Header names are case-insensitive, so each may appear once. Framing, hop-by-hop, proxy and cookie headers are refused: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Forwarded`, `Cookie`, `Proxy-*` and `X-Forwarded-*`, as are `__proto__`, `constructor` and `prototype`.
 
-The `afterDeploy` response, if it is JSON, becomes `{{hooks.afterDeploy.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`.
+The `afterDeploy` response, if it is JSON, becomes `{{hooks.afterDeploy.*}}` for [fields](/docs/fields). In the example above the seed endpoint answers `{ "email": "...", "password": "..." }`. A response value that repeats a secret header value as is is shown as `[secret]`, and each field value is cut to 200 characters. That only guards a plain echo: a value that is encoded, split or hashed is not caught, so the endpoint should never send request headers back.
 
 ## Rules
 
@@ -47,4 +47,10 @@ Hooks are built so a config can't turn the server into a proxy into your network
 - secret headers go only to the preview host
 - the response is capped at 16 KB and 30 seconds
 
-A hook failure doesn't fail the preview. The app shows `Ready, hook failed` with the reason.
+A hook failure doesn't fail the preview. The app shows `Ready, hook failed` with the reason, and fields that read the hook are left out. A redelivered webhook or `/pullcast deploy` builds it again.
+
+## Delivery
+
+`afterDeploy` is delivered at least once per deploy, not exactly once. A server restart or a job retry mid-hook, a redelivered webhook or a rebuild after a failed hook can send the same request again for the same commit. Make the endpoint idempotent: seed with an upsert, or reuse the demo user when it exists.
+
+On an approved fork PR the hook runs with the base config, so its secret headers go to a preview built from the fork's code. When the hook has secret headers, the check says so in its fork warning.

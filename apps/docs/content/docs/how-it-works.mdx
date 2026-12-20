@@ -36,7 +36,7 @@ A new push replaces any build still waiting in the queue (`Superseded`). A build
 | `Queued` | Waiting for the provider server, with its position. |
 | `Building` | The provider accepted the job. The log link streams it once the live log page ships (M2). |
 | `Ready` | Built, and the health probe passed on the new container. |
-| `Failed` | Build failed, or `Failed (unhealthy)` when the probe never passed. There is no automatic rollback. |
+| `Failed` | Build failed, or `Failed (unhealthy)` when the probe never passed. There is no automatic rollback. When the new container crashed or never came up and the provider can't keep the last healthy build serving across a restart (Dokploy), it stops the preview and the status reads `Failed (unhealthy), preview stopped`, or `Failed, preview stopped` after a push that fails to build, until a build passes. |
 | `Superseded` | A newer commit replaced this one before it started. |
 | `Skipped` | Fork, draft, bot, only ignored paths changed, or a dependency failed. |
 | `Torn down` | The PR closed and everything was deleted. |
