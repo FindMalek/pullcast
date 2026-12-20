@@ -1,4 +1,5 @@
 export * from "./authenticate.ts"
+export * from "./client.ts"
 export * from "./oidc.ts"
 export * from "./types.ts"
 export * from "./validate.ts"

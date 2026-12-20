@@ -160,6 +160,22 @@ describe("safeFetch", () => {
     )
   })
 
+  test("stops when the caller's signal aborts", async () => {
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 50)
+    await rejectsWith(
+      safeFetch({
+        url: url("/slow"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: local,
+        allowedCidrs: LOOPBACK,
+        signal: controller.signal,
+      }),
+      "aborted",
+    )
+  })
+
   test("aborts when the body exceeds the cap", async () => {
     await rejectsWith(
       safeFetch({
@@ -336,6 +352,23 @@ describe("safeFetch", () => {
     await rejectsWith(
       safeFetch({ url: url("/ok"), allowedHost: HOST, allowedPort: port, resolve: hang, timeoutMs: 100 }),
       "timeout",
+    )
+  })
+
+  test("an abort during dns rejects right away", { timeout: 2_000 }, async () => {
+    const hang: Resolver = () => new Promise(() => {})
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 50)
+    await rejectsWith(
+      safeFetch({
+        url: url("/ok"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: hang,
+        timeoutMs: 10_000,
+        signal: controller.signal,
+      }),
+      "aborted",
     )
   })
 
