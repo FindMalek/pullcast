@@ -108,3 +108,39 @@ function fill(key: string, ctx: TemplateContext): string {
   }
   throw new Error(`{{${key}}} is not a known template`)
 }
+
+/**
+ * What is wrong with a hook's `request` path outside its templates, or undefined. A `%` or `%X` right before a template
+ * would join the filled value into a percent escape, and a lone `{` or `}` would be escaped by the URL parser.
+ */
+export function hookPathProblem(path: string): string | undefined {
+  if (/%[0-9A-Fa-f]?\{\{/.test(path)) return "has a % right before a {{...}} template"
+  if (/[{}]/.test(path.replace(PLACEHOLDER, SENTINEL))) return "has a { or } outside a {{...}} template"
+  return undefined
+}
+
+/**
+ * Builds a hook's URL from its `request` path on this app's preview host (`ctx.url`, which must be `https://<host>`).
+ * Each filled value is encoded as one URI component, so a branch like `a/%2e%2e/b#x` stays inside its segment and
+ * can't add segments, a query or a fragment. Throws when the URL would leave the preview host, carry a fragment, or
+ * have its path rewritten by the parser (a `.` or `..` segment).
+ */
+export function renderHookUrl(path: string, ctx: TemplateContext): URL {
+  const base = new URL(ctx.url)
+  if (base.protocol !== "https:" || base.pathname !== "/" || base.username || base.password || base.search || base.hash)
+    throw new Error("a preview URL for hooks must be https://<host> with no path or credentials")
+  const problem = hookPathProblem(path)
+  if (problem) throw new Error(`a hook path ${problem}`)
+  let rendered: string
+  try {
+    rendered = path.replace(PLACEHOLDER, (_match, raw: string) => encodeURIComponent(fill(raw.trim(), ctx)))
+  } catch (error) {
+    if (error instanceof URIError) throw new Error("a filled hook path value is not valid Unicode", { cause: error })
+    throw error
+  }
+  const url = new URL(rendered, base)
+  if (url.origin !== base.origin) throw new Error("a hook request must stay on the preview host")
+  if (url.hash) throw new Error("a hook path can't carry a fragment")
+  if (url.pathname !== rendered.split("?")[0]) throw new Error("a hook path has a dot segment")
+  return url
+}
