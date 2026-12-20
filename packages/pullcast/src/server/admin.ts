@@ -198,17 +198,23 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
       log.warn("oauth code exchange failed", { status: token.status })
       return page("Sign-in failed", `<p>GitHub refused the sign-in. <a href="/auth/login">Try again</a>.</p>`, 502)
     }
-    const user = await getJson(options.fetch, `${GITHUB_API}/user`, {
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${accessToken}`,
-        "user-agent": "pullcast",
-        "x-github-api-version": "2022-11-28",
-      },
-    })
-    await revokeUserToken(config, accessToken)
-    const body = user.body as { id?: unknown; login?: unknown } | undefined
-    if (user.status !== 200 || typeof body?.id !== "number" || typeof body.login !== "string") {
+    let user: { status: number; body: unknown } | undefined
+    try {
+      user = await getJson(options.fetch, `${GITHUB_API}/user`, {
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${accessToken}`,
+          "user-agent": "pullcast",
+          "x-github-api-version": "2022-11-28",
+        },
+      })
+    } catch (error) {
+      log.warn("reading the signed-in user failed", { error })
+    } finally {
+      await revokeUserToken(config, accessToken)
+    }
+    const body = user?.body as { id?: unknown; login?: unknown } | undefined
+    if (user?.status !== 200 || typeof body?.id !== "number" || typeof body.login !== "string") {
       return page("Sign-in failed", `<p>GitHub did not return the user. <a href="/auth/login">Try again</a>.</p>`, 502)
     }
     const who = { id: body.id, login: body.login }
