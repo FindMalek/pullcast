@@ -8,6 +8,7 @@ import {
   type ActionResultsRequest,
   createActionClient,
   githubIdToken,
+  LIMITS,
 } from "../../src/action-contract/index.ts"
 
 const SHA = "a".repeat(40)
@@ -46,12 +47,16 @@ function fakeServer(options: { statuses?: ActionAppStatus[]; head?: string } = {
     }
     return error(404, "preview_not_found")
   }
+  const clock = { now: 0 }
   const client = createActionClient({
     serverUrl: "https://pullcast.test/",
     instanceId: "abc123",
     idToken,
     fetch,
-    sleep: async () => {},
+    now: () => clock.now,
+    sleep: async (ms) => {
+      clock.now += ms
+    },
   })
   return { client, requests }
 }
@@ -94,7 +99,7 @@ test("preview polling waits until no app is queued or building, with a fresh tok
 
 test("preview polling gives up after its deadline", async () => {
   const { client } = fakeServer({ statuses: ["building"] })
-  await assert.rejects(client.waitForPreview(TARGET, { attempts: 3 }), /still building after 3 checks/)
+  await assert.rejects(client.waitForPreview(TARGET, { timeoutMs: 30_000 }), /still building after 30000 ms/)
 })
 
 test("results are posted and accepted", async () => {
@@ -129,4 +134,180 @@ test("results that break the contract are refused before they are sent", async (
   const bad = { ...RESULTS, apps: { web: { fields: [{ label: "x", value: "y", extra: 1 }], plugins: [] } } }
   await assert.rejects(client.postResults(bad as unknown as ActionResultsRequest), ActionContractError)
   assert.equal(requests.length, 0)
+})
+
+/** A client over a scripted server: each preview or results request takes the next answer. */
+function scripted(
+  answers: (Response | Error | ((init?: RequestInit) => Promise<Response>))[],
+  serverUrl = "https://pullcast.test",
+) {
+  const clock = { now: 0 }
+  const slept: number[] = []
+  let calls = 0
+  const client = createActionClient({
+    serverUrl,
+    instanceId: "abc123",
+    idToken: async () => `token-${calls}`,
+    fetch: async (_input, init) => {
+      const next = answers[Math.min(calls++, answers.length - 1)]!
+      if (next instanceof Error) throw next
+      return next instanceof Response ? next.clone() : next(init)
+    },
+    now: () => clock.now,
+    sleep: async (ms) => {
+      slept.push(ms)
+      clock.now += ms
+    },
+  })
+  return { client, slept, calls: () => calls }
+}
+const ready = () =>
+  Response.json({ pr: 7, sha: SHA, apps: { web: { status: "ready", url: "https://web.preview.test" } } })
+const stale = () => Response.json({ error: "stale_sha", message: "newer head" }, { status: 409 })
+
+const runnerEnv = {
+  ACTIONS_ID_TOKEN_REQUEST_URL: "https://runner.test/token?api-version=2.0",
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN: "runner-secret",
+}
+
+test("the minted token is masked in the job log", async () => {
+  const lines: string[] = []
+  const mint = githubIdToken(runnerEnv, async () => Response.json({ value: "id-token" }), {
+    log: (line) => lines.push(line),
+  })
+  await mint("pullcast:abc123")
+  assert.deepEqual(lines, ["::add-mask::id-token"])
+})
+
+test("minting retries a runner 5xx or network error, then gives up", async () => {
+  let n = 0
+  const slept: number[] = []
+  const mint = githubIdToken(
+    runnerEnv,
+    async () => {
+      n++
+      if (n === 1) throw new TypeError("fetch failed")
+      if (n === 2) return new Response("", { status: 503 })
+      return Response.json({ value: "id-token" })
+    },
+    { log: () => {}, sleep: async (ms) => void slept.push(ms) },
+  )
+  assert.equal(await mint("pullcast:abc123"), "id-token")
+  assert.equal(n, 3)
+  assert.equal(slept.length, 2)
+  const never = githubIdToken(runnerEnv, async () => new Response("", { status: 500 }), {
+    log: () => {},
+    sleep: async () => {},
+  })
+  await assert.rejects(never("pullcast:abc123"), /500/)
+  const refused = githubIdToken(runnerEnv, async () => new Response("", { status: 403 }), {
+    log: () => {},
+    sleep: async () => assert.fail("a 4xx is not retried"),
+  })
+  await assert.rejects(refused("pullcast:abc123"), /403/)
+})
+
+const hang = (init?: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true })
+  })
+
+test("a runner that never answers times out", async () => {
+  const mint = githubIdToken(runnerEnv, async (_input, init) => hang(init), {
+    log: () => {},
+    sleep: async () => {},
+    timeoutMs: 20,
+  })
+  await assert.rejects(mint("pullcast:abc123"), { name: "TimeoutError" })
+})
+
+test("every request to the server carries a timeout", async () => {
+  const client = createActionClient({
+    serverUrl: "https://pullcast.test",
+    instanceId: "abc123",
+    idToken: async () => "token",
+    fetch: async (_input, init) => hang(init),
+    requestTimeoutMs: 20,
+  })
+  await assert.rejects(client.preview(TARGET), { name: "TimeoutError" })
+  await assert.rejects(client.postResults(RESULTS), { name: "TimeoutError" })
+})
+
+test("preview polling rides out a 5xx or a dropped connection", async () => {
+  const { client, slept } = scripted([
+    new Response("bad gateway", { status: 502 }),
+    new TypeError("fetch failed"),
+    Response.json({ error: "keys_unavailable", message: "jwks down" }, { status: 503 }),
+    ready(),
+  ])
+  assert.deepEqual(await client.waitForPreview(TARGET), await ready().json())
+  assert.equal(slept.length, 3)
+  assert.ok(slept[1]! > slept[0]!, "backs off")
+})
+
+test("preview polling stops retrying errors at its deadline", async () => {
+  const { client } = scripted([new Response("down", { status: 500 })])
+  await assert.rejects(client.waitForPreview(TARGET, { timeoutMs: 60_000 }), /500/)
+})
+
+test("a preview with no apps yet is still settling", async () => {
+  const { client, calls } = scripted([Response.json({ pr: 7, sha: SHA, apps: {} }), ready()])
+  assert.deepEqual(await client.waitForPreview(TARGET), await ready().json())
+  assert.equal(calls(), 2)
+})
+
+test("a first 409 is retried briefly, since the runner can be ahead of the webhook", async () => {
+  const early = scripted([stale(), stale(), ready()])
+  assert.deepEqual(await early.client.waitForPreview(TARGET), await ready().json())
+  const pushed = scripted([stale()])
+  assert.deepEqual(await pushed.client.waitForPreview(TARGET), { stale: true })
+  assert.ok(pushed.calls() > 1 && pushed.calls() <= 5)
+  const later = scripted([
+    Response.json({ pr: 7, sha: SHA, apps: { web: { status: "building", url: null } } }),
+    stale(),
+  ])
+  assert.deepEqual(await later.client.waitForPreview(TARGET), { stale: true })
+  assert.equal(later.calls(), 2, "a 409 after a good answer is final")
+})
+
+test("the server must be https unless it is on this machine", () => {
+  const make = (serverUrl: string) => () =>
+    createActionClient({ serverUrl, instanceId: "abc123", idToken: async () => "t" })
+  assert.throws(make("http://pullcast.example.com"), /https/)
+  assert.throws(make("ftp://pullcast.example.com"), /https/)
+  for (const ok of [
+    "https://pullcast.example.com",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://[::1]:3000",
+  ])
+    assert.doesNotThrow(make(ok), ok)
+})
+
+test("an error code that is only an Object prototype key is not a contract code", async () => {
+  const { client } = scripted([Response.json({ error: "constructor", message: "odd" }, { status: 400 })])
+  await assert.rejects(client.postResults(RESULTS), (error) => !(error instanceof ActionContractError))
+})
+
+test("a body over the request cap is refused before it is sent", async () => {
+  const png = Buffer.alloc(LIMITS.imageBytes)
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png)
+  const image = { contentType: "image/png" as const, base64: png.toString("base64") }
+  const item = (i: number) => ({ label: "l".repeat(100), text: "t".repeat(200), path: `/${"p".repeat(198)}${i}` })
+  const apps: ActionResultsRequest["apps"] = {}
+  for (let a = 0; a < 30; a++)
+    apps[`app${a}`] = {
+      fields: [],
+      plugins: Array.from({ length: 10 }, (_, p) => ({
+        plugin: `p${p}`,
+        items: Array.from({ length: 10 }, (_, i) => (a === 0 && p === 0 && i < 4 ? { ...item(i), image } : item(i))),
+      })),
+    }
+  const { client, calls } = scripted([Response.json({ accepted: true, apps: [] })])
+  await assert.rejects(client.postResults({ ...RESULTS, apps }), (error) => {
+    assert.ok(error instanceof ActionContractError)
+    assert.equal(error.code, "payload_too_large")
+    return true
+  })
+  assert.equal(calls(), 0)
 })

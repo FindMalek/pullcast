@@ -18,7 +18,7 @@ const token = await core.getIDToken(`pullcast:${instanceId}`)
 
 ## Client
 
-`createActionClient` (same module) is the Action's side: it mints a fresh token per request, polls the preview until no app is `queued` or `building`, checks the results body against the validator before sending it, and turns `409 stale_sha` into `{ stale: true }` so the run drops its results instead of failing. `githubIdToken()` mints tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, as `core.getIDToken` does. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
+`createActionClient` (same module) is the Action's side. It needs an https `serverUrl` (plain http only on loopback), mints a fresh token per request and gives every request a timeout. It polls the preview until it lists apps and none is `queued` or `building`, retrying network errors and 5xx answers with backoff until the deadline. A first `409 stale_sha` gets a few more looks, since the runner can see a push before the server's webhook does; after that, or once the preview has answered, it becomes `{ stale: true }` so the run drops its results instead of failing. Results are checked against the validator and the 12 MiB body cap before sending. `githubIdToken()` requests tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` like `core.getIDToken`, retries network errors and 5xx, and masks each token with `::add-mask::`. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
 
 ## Preview discovery
 
