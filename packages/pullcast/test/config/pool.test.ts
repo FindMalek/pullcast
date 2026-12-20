@@ -56,6 +56,8 @@ test("a timeout that is not a delay setTimeout can keep is refused before queuei
 test("an already aborted signal rejects without taking a worker or a queue place", async () => {
   const running = [evaluateConfig(slow, { timeoutMs: 500 }), evaluateConfig(slow, { timeoutMs: 500 })]
   const queued = Array.from({ length: 31 }, () => evaluateConfig(valid))
+  // the two running configs spawn their workers a tick later, so wait before counting
+  await new Promise((resolve) => setTimeout(resolve, 50))
   const RealWorker = workerThreads.Worker
   let spawned = 0
   workerThreads.Worker = function countingWorker(...args: ConstructorParameters<typeof RealWorker>) {
