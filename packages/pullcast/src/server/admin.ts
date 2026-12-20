@@ -43,6 +43,10 @@ const OAUTH_COOKIE = "pullcast_oauth"
 const PKCE_COOKIE = "pullcast_pkce"
 const SESSION_MS = 12 * 60 * 60 * 1000
 const PROVIDER = "provider:dokploy"
+/** Where the hash of the `pullcast doctor --server` token lives; the token itself is shown once and never stored. */
+const DOCTOR_TOKEN = { scope: "settings", name: "doctor_token_sha256" }
+/** `/api/doctor` answers at most this many calls a minute, wrong tokens included; each one may call Dokploy and GitHub. */
+const DOCTOR_PER_MINUTE = 20
 const TEST_TIMEOUT_MS = 10_000
 const MAX_INSTALLATION_PAGES = 20
 const NOTICES: Record<string, string> = {
@@ -400,17 +404,8 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     return redirect("/admin?saved=provider")
   })
 
-  app.post("/admin/provider/test", async (c) => {
-    const config = readAppConfig(secrets)
-    if (!config) return notSetUp()
-    const checked = await mutation(c)
-    if (checked instanceof Response) return checked
-    const { url, apiKey } = readProvider(secrets)
-    if (!url || !apiKey) return dashboard(config, checked.session, `<p class="err">Save a URL and API key first.</p>`)
-    const cleartext = url.startsWith("http:")
-      ? `<p class="err">The URL is plain http, so the API key crosses the network unencrypted. Use https unless Dokploy is on this host or a private network.</p>`
-      : ""
-    let notice: string
+  /** One request to Dokploy with the saved key, bounded by the test timeout; the answer never echoes the key. */
+  async function checkProvider(url: string, apiKey: string): Promise<{ ok: boolean; detail: string }> {
     try {
       const target = new URL(url)
       const res = await providerFetch({
@@ -425,10 +420,12 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
       try {
         projects = JSON.parse(res.body.toString("utf8"))
       } catch {}
-      notice =
-        res.status === 200 && Array.isArray(projects)
-          ? `<p class="ok">Connected: Dokploy answered with ${projects.length} project(s).</p>`
-          : `<p class="err">Dokploy answered HTTP ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}.</p>`
+      return res.status === 200 && Array.isArray(projects)
+        ? { ok: true, detail: `Connected: Dokploy answered with ${projects.length} project(s).` }
+        : {
+            ok: false,
+            detail: `Dokploy answered HTTP ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}.`,
+          }
     } catch (error) {
       const code = (error as { code?: string }).code
       log.warn("dokploy connection test failed", { code, error })
@@ -438,8 +435,22 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
           : code === "timeout"
             ? "timed out"
             : "could not be reached"
-      notice = `<p class="err">Dokploy ${reason}.</p>`
+      return { ok: false, detail: `Dokploy ${reason}.` }
     }
+  }
+
+  app.post("/admin/provider/test", async (c) => {
+    const config = readAppConfig(secrets)
+    if (!config) return notSetUp()
+    const checked = await mutation(c)
+    if (checked instanceof Response) return checked
+    const { url, apiKey } = readProvider(secrets)
+    if (!url || !apiKey) return dashboard(config, checked.session, `<p class="err">Save a URL and API key first.</p>`)
+    const cleartext = url.startsWith("http:")
+      ? `<p class="err">The URL is plain http, so the API key crosses the network unencrypted. Use https unless Dokploy is on this host or a private network.</p>`
+      : ""
+    const result = await checkProvider(url, apiKey)
+    const notice = `<p class="${result.ok ? "ok" : "err"}">${escapeHtml(result.detail)}</p>`
     return dashboard(config, checked.session, cleartext + notice)
   })
 
@@ -552,7 +563,10 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
 <label>Name <input name="name" required pattern="[A-Za-z_][A-Za-z0-9_]{0,127}" placeholder="DATABASE_URL"></label>
 <label>Value <input name="value" type="password" required autocomplete="off"></label>
 <button type="submit">Set secret</button>
-</form>`
+</form>
+<h2>CLI token</h2>
+<p class="note">For <code>pullcast doctor --server</code>: set it as <code>PULLCAST_TOKEN</code>. It can read the checks on <code>/api/doctor</code> and nothing else. ${secrets.get(DOCTOR_TOKEN.scope, DOCTOR_TOKEN.name) ? "A token is set; a new one replaces it." : "No token yet."}</p>
+<form method="post" action="/admin/doctor-token">${csrf}<button type="submit">New token</button></form>`
   }
 
   app.post("/admin/previews", async (c) => {
@@ -579,6 +593,96 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     saveSettings(secrets, { domain, serverId })
     log.info("preview settings saved", { login: checked.session.login, domain, serverId })
     return redirect("/admin?saved=previews")
+  })
+
+  app.post("/admin/doctor-token", async (c) => {
+    const config = readAppConfig(secrets)
+    if (!config) return notSetUp()
+    const checked = await mutation(c)
+    if (checked instanceof Response) return checked
+    const token = `pcd_${randomToken()}`
+    secrets.set(DOCTOR_TOKEN.scope, DOCTOR_TOKEN.name, hashId(token))
+    log.info("doctor token replaced", { login: checked.session.login })
+    return dashboard(
+      config,
+      checked.session,
+      `<p class="ok">New CLI token: <code>${token}</code>. Copy it now, it is not shown again.</p>`,
+    )
+  })
+
+  const doctorCalls: number[] = []
+  app.get("/api/doctor", async (c) => {
+    const at = now()
+    while (doctorCalls.length > 0 && doctorCalls[0]! <= at - 60_000) doctorCalls.shift()
+    if (doctorCalls.length >= DOCTOR_PER_MINUTE) {
+      return c.json({ error: "too many requests, try again in a minute" }, 429, { "retry-after": "60" })
+    }
+    doctorCalls.push(at)
+    const given = /^Bearer (\S{1,200})$/.exec(c.req.header("authorization") ?? "")?.[1]
+    const stored = secrets.get(DOCTOR_TOKEN.scope, DOCTOR_TOKEN.name)
+    if (!given || !safeEqual(hashId(given), stored)) return c.json({ error: "unauthorized" }, 401)
+
+    const checks: { name: string; status: "pass" | "warn" | "fail"; detail: string }[] = []
+    const config = readAppConfig(secrets)
+    if (!config) {
+      checks.push({ name: "app", status: "fail", detail: "no GitHub App yet, open /setup" })
+      return c.json({ checks })
+    }
+    checks.push({ name: "app", status: "pass", detail: `GitHub App ${config.slug}` })
+    try {
+      const { items } = await listInstallations(config)
+      checks.push(
+        items.length > 0
+          ? { name: "installations", status: "pass", detail: `installed on ${items.length} account(s)` }
+          : { name: "installations", status: "warn", detail: "not installed anywhere yet" },
+      )
+    } catch (error) {
+      log.warn("doctor: listing installations failed", { error })
+      checks.push({ name: "installations", status: "warn", detail: "GitHub didn't answer, try again" })
+    }
+    const provider = readProvider(secrets)
+    if (!provider.url || !provider.apiKey) {
+      checks.push({ name: "dokploy", status: "fail", detail: "no Dokploy URL and API key saved on /admin" })
+    } else {
+      const result = await checkProvider(provider.url, provider.apiKey)
+      checks.push({ name: "dokploy", status: result.ok ? "pass" : "fail", detail: result.detail })
+    }
+    const settings = readSettings(secrets)
+    checks.push(
+      settings.domain
+        ? { name: "domain", status: "pass", detail: settings.domain }
+        : { name: "domain", status: "fail", detail: "no preview domain saved on /admin" },
+    )
+    const entries = settings.allow.accounts.length + settings.allow.repos.length
+    checks.push(
+      entries > 0
+        ? { name: "allowlist", status: "pass", detail: `${entries} entr${entries === 1 ? "y" : "ies"}` }
+        : { name: "allowlist", status: "warn", detail: "empty, so no repo builds previews" },
+    )
+    const wanted = c.req.query("repo")
+    if (wanted !== undefined) {
+      const [owner, repo, ...rest] = wanted.split("/")
+      if (!owner || !repo || rest.length > 0 || !isRepoName(owner, repo)) {
+        checks.push({ name: "repo", status: "fail", detail: "give the repo as owner/repo" })
+      } else {
+        try {
+          await resolveRepo(config, owner, repo)
+          checks.push(
+            isRepoAllowed(settings.allow, owner, repo)
+              ? {
+                  name: "repo",
+                  status: "pass",
+                  detail: `${owner}/${repo}: the App is installed and the repo is allowed`,
+                }
+              : { name: "repo", status: "fail", detail: `${owner}/${repo} is not in the allowed repos` },
+          )
+        } catch (error) {
+          log.warn("doctor: repo lookup failed", { repo: wanted.slice(0, 200), error })
+          checks.push({ name: "repo", status: "fail", detail: `the App is not installed on ${owner}/${repo}` })
+        }
+      }
+    }
+    return c.json({ checks })
   })
 
   app.post("/admin/allowlist", async (c) => {

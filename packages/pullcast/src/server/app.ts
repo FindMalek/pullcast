@@ -7,7 +7,7 @@ import { isSameOrigin, readCapped, requestOrigin } from "./web.ts"
 import { asObject, classifyEvent, eventRepos, isRemoval, pruneRefused, verifySignature } from "./webhooks.ts"
 
 export const WEBHOOK_PATH = "/webhooks/github"
-const PRIVATE_PATH = /^\/(setup|admin|auth)(\/|$)/
+const PRIVATE_PATH = /^\/(setup|admin|auth|api)(\/|$)/
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024
 const DELIVERY_ID = /^[A-Za-z0-9-]{1,100}$/
 const EVENT_NAME = /^[a-z_]{1,64}$/

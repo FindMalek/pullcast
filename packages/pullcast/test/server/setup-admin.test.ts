@@ -691,3 +691,91 @@ test("admin says how many events the allowlist dropped, until the list changes",
   await env.post("/admin/allowlist", { csrf, allow: "evil" }, sameOrigin)
   assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/)
 })
+
+async function fakeDokploy(t: { after(fn: () => unknown): void }) {
+  const dokploy = createServer((req, res) => {
+    const ok = req.url === "/api/project.all" && req.headers["x-api-key"] === "dokploy-key-value"
+    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" })
+    res.end(ok ? "[{}]" : "{}")
+  })
+  await new Promise<void>((resolve) => dokploy.listen(0, "127.0.0.1", resolve))
+  t.after(() => dokploy.close())
+  return `http://127.0.0.1:${(dokploy.address() as AddressInfo).port}`
+}
+
+test("the doctor endpoint answers only the owner's token, reports each check, and shows no secret", async (t) => {
+  const env = await boot(t, {}, [githubRepo])
+  const { csrf, sameOrigin } = await adminSession(env)
+  const dokployUrl = await fakeDokploy(t)
+  await env.post("/admin/provider", { csrf, url: dokployUrl, apiKey: "dokploy-key-value" }, sameOrigin)
+  await env.post("/admin/previews", { csrf, domain: "preview.example.com", serverId: "" }, sameOrigin)
+  await env.post("/admin/allowlist", { csrf, allow: "acme/shop" }, sameOrigin)
+  const doctor = (token?: string, query = "") =>
+    fetch(`${env.base}/api/doctor${query}`, token ? { headers: { authorization: `Bearer ${token}` } } : {})
+
+  assert.equal((await doctor()).status, 401)
+  assert.equal((await doctor("pcd_guess")).status, 401, "no token made yet")
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  assert.ok(token, "the new token is shown once")
+  assert.equal((await doctor(`${token}x`)).status, 401)
+
+  const res = await doctor(token, "?repo=acme/shop")
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("cache-control"), "no-store")
+  const text = await res.text()
+  const checks = (JSON.parse(text) as { checks: { name: string; status: string }[] }).checks
+  assert.deepEqual(
+    checks.map((c) => [c.name, c.status]),
+    [
+      ["app", "pass"],
+      ["installations", "pass"],
+      ["dokploy", "pass"],
+      ["domain", "pass"],
+      ["allowlist", "pass"],
+      ["repo", "pass"],
+    ],
+  )
+  for (const secret of [
+    "dokploy-key-value",
+    CONVERSION.client_secret,
+    CONVERSION.webhook_secret,
+    "PRIVATE KEY",
+    token,
+  ]) {
+    assert.ok(!text.includes(secret), "no secret in the answer")
+  }
+  assert.ok(!(await (await env.get("/admin", sameOrigin.cookie)).text()).includes(token), "shown only once")
+
+  const notAllowed = (await (await doctor(token, "?repo=acme/tagged")).json()) as {
+    checks: { name: string; status: string; detail: string }[]
+  }
+  assert.match(notAllowed.checks.at(-1)?.detail ?? "", /not in the allowed repos/)
+  assert.equal(notAllowed.checks.at(-1)?.status, "fail")
+
+  await env.post("/admin/doctor-token", { csrf }, sameOrigin)
+  assert.equal((await doctor(token)).status, 401, "a new token replaces the old one")
+})
+
+test("the doctor endpoint reports what is missing and is rate limited", async (t) => {
+  const env = await boot(t)
+  const { csrf, sameOrigin } = await adminSession(env)
+  const made = await (await env.post("/admin/doctor-token", { csrf }, sameOrigin)).text()
+  const token = /<code>(pcd_[A-Za-z0-9_-]{20,})<\/code>/.exec(made)?.[1] ?? ""
+  const res = await fetch(`${env.base}/api/doctor`, { headers: { authorization: `Bearer ${token}` } })
+  const checks = ((await res.json()) as { checks: { name: string; status: string }[] }).checks
+  assert.deepEqual(
+    checks.filter((c) => c.status !== "pass").map((c) => [c.name, c.status]),
+    [
+      ["dokploy", "fail"],
+      ["domain", "fail"],
+      ["allowlist", "warn"],
+    ],
+  )
+  let limited = 0
+  for (let i = 0; i < 40; i++) {
+    const r = await fetch(`${env.base}/api/doctor`, { headers: { authorization: "Bearer pcd_wrong" } })
+    if (r.status === 429) limited += 1
+  }
+  assert.ok(limited > 0, "repeated calls are refused for a while")
+})

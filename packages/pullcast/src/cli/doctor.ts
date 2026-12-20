@@ -6,11 +6,19 @@ import { clean, nodeFs, type WorkspaceFs } from "../workspace/index.ts"
 import { parseArgs } from "./args.ts"
 import { CONFIG_FILE, rootProblem } from "./root.ts"
 
-export const DOCTOR_USAGE = `usage: pullcast doctor
+export const DOCTOR_USAGE = `usage: pullcast doctor [--server <url> [--repo <owner/repo>]]
 
 Checks ${CONFIG_FILE} at the repo root without running it: that it parses, names a provider, matches
 the config schema, and that every app has a build source in the repo and a port. Exits 1 when something
-is wrong.`
+is wrong.
+
+  --server <url>   also ask your Pullcast server: its GitHub App, Dokploy connection, preview domain and
+                   allowlist. Needs PULLCAST_TOKEN, the CLI token from the server's /admin page.
+  --repo <o/r>     with --server, also check the App is installed on that repo and the repo is allowed.`
+
+const SERVER_TIMEOUT_MS = 20_000
+const MAX_SERVER_BYTES = 256 * 1024
+const MAX_SERVER_CHECKS = 50
 
 type Status = "pass" | "warn" | "fail"
 const MAX_NAME_WIDTH = 60
@@ -22,11 +30,12 @@ interface Check {
 }
 
 export async function doctor(argv: string[], cwd: string): Promise<number> {
-  const args = parseArgs(argv, ["--help", "-h"])
+  const args = parseArgs(argv, ["--help", "-h"], ["--server", "--repo"])
   if (args.flags.has("--help") || args.flags.has("-h")) {
     console.log(DOCTOR_USAGE)
     return 0
   }
+  if (args.values.has("--repo") && !args.values.has("--server")) args.errors.push("--repo needs --server")
   if (args.errors.length > 0) {
     console.error(`${args.errors.join("\n")}\n\n${DOCTOR_USAGE}`)
     return 1
@@ -38,7 +47,11 @@ export async function doctor(argv: string[], cwd: string): Promise<number> {
     return 1
   }
 
-  const checks = (await runChecks(cwd)).map((c) => ({ ...c, name: clean(c.name), detail: clean(c.detail) }))
+  const server = args.values.get("--server")
+  const found = await runChecks(cwd)
+  if (server !== undefined)
+    found.push(...(await serverChecks(server, args.values.get("--repo"), process.env.PULLCAST_TOKEN)))
+  const checks = found.map((c) => ({ ...c, name: clean(c.name), detail: clean(c.detail) }))
   const width = Math.min(Math.max(...checks.map((c) => c.name.length), "check".length), MAX_NAME_WIDTH)
   console.log(`${"check".padEnd(width)}  result  detail`)
   for (const check of checks) console.log(`${check.name.padEnd(width)}  ${check.status.padEnd(6)}  ${check.detail}`)
@@ -176,4 +189,80 @@ function record(value: ConfigValue | undefined): Record<string, ConfigValue> | u
   if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined
   if (value instanceof FunctionMarker || value instanceof PluginCall) return undefined
   return value
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"])
+
+/** The server's own checks from `/api/doctor`; connecting over https also proves its DNS and certificate. */
+async function serverChecks(raw: string, repo: string | undefined, token: string | undefined): Promise<Check[]> {
+  const fail = (detail: string): Check[] => [{ name: "server", status: "fail", detail }]
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return fail("--server must be a URL like https://pullcast.example.com")
+  }
+  if (url.username || url.password) return fail("--server must not carry a user or password")
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.has(url.hostname))) {
+    return fail("use https: the token must not cross the network in the clear")
+  }
+  if (!token) return fail("set PULLCAST_TOKEN to the CLI token from the server's /admin page")
+  if (repo !== undefined && !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) {
+    return fail("--repo must be owner/repo")
+  }
+  const endpoint = new URL("/api/doctor", url)
+  if (repo !== undefined) endpoint.searchParams.set("repo", repo)
+  let res: Response
+  try {
+    res = await fetch(endpoint, {
+      headers: { accept: "application/json", authorization: `Bearer ${token}` },
+      // a redirect would carry the token to wherever it points
+      redirect: "manual",
+      signal: AbortSignal.timeout(SERVER_TIMEOUT_MS),
+    })
+  } catch (error) {
+    if ((error as Error).name === "TimeoutError")
+      return fail(`${url.host} did not answer in ${SERVER_TIMEOUT_MS / 1000} s`)
+    const cause = (error as { cause?: { code?: unknown } }).cause?.code
+    return fail(`could not reach ${url.host}${typeof cause === "string" ? ` (${cause})` : ""}`)
+  }
+  if (res.status === 401) return fail("the server refused the token, make a new one on /admin")
+  if (res.status === 429) return fail("the server is rate limiting doctor calls, try again in a minute")
+  if (res.status >= 300 && res.status < 400) return fail("the server redirected, give its final https URL")
+  if (res.status !== 200) return fail(`the server answered HTTP ${res.status}`)
+  const text = await readCapped(res)
+  let body: unknown
+  try {
+    body = text === undefined ? undefined : JSON.parse(text)
+  } catch {}
+  const list = (body as { checks?: unknown } | undefined)?.checks
+  if (!Array.isArray(list)) return fail("the server's answer is not a doctor report; is this a Pullcast server?")
+  const checks: Check[] = [
+    { name: "server", status: "pass", detail: `${url.host} answered over ${url.protocol.slice(0, -1)}` },
+  ]
+  for (const item of list.slice(0, MAX_SERVER_CHECKS)) {
+    const { name, status, detail } = (item ?? {}) as Record<string, unknown>
+    if (typeof name !== "string" || typeof detail !== "string") continue
+    const known = status === "pass" || status === "warn" || status === "fail" ? status : "fail"
+    checks.push({ name: `server.${name.slice(0, 40)}`, status: known, detail: detail.slice(0, 300) })
+  }
+  return checks
+}
+
+async function readCapped(res: Response): Promise<string | undefined> {
+  const reader = res.body?.getReader()
+  if (!reader) return ""
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > MAX_SERVER_BYTES) {
+      await reader.cancel()
+      return undefined
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks).toString("utf8")
 }
