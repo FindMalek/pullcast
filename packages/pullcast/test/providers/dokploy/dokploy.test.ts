@@ -1136,7 +1136,7 @@ test("drops that each bring new lines never use up the reconnects", { timeout: 1
   assert.equal(fake.sockets.length, 9)
 })
 
-test("sockets that drop with nothing new reconnect five times, pollMs apart, then poll", {
+test("sockets that drop with nothing new reconnect five times with doubling waits, then poll", {
   timeout: 10_000,
 }, async () => {
   const { fake, row, lines, done } = await followRunning({ pollMs: 30 })
@@ -1149,8 +1149,11 @@ test("sockets that drop with nothing new reconnect five times, pollMs apart, the
   await done
   assert.deepEqual(lines, fileLines(fake.logs.get(row.logPath)!))
   assert.equal(fake.sockets.length, 6)
-  for (let i = 1; i < fake.sockets.length; i++)
-    assert.ok(fake.sockets[i]!.at - fake.sockets[i - 1]!.at >= 25, `reconnect ${i} came too soon`)
+  // pollMs, then twice that each time: 30, 60, 120, 240, 480 ms, less a little timer slack.
+  for (let i = 1; i < fake.sockets.length; i++) {
+    const gap = fake.sockets[i]!.at - fake.sockets[i - 1]!.at
+    assert.ok(gap >= 30 * 2 ** (i - 1) - 5, `reconnect ${i} came after ${gap} ms`)
+  }
 })
 
 test("a last line without a line break is kept when the build ends", async () => {

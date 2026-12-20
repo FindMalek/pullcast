@@ -340,8 +340,9 @@ export class DokployProvider implements ProviderAdapter {
       // Only a socket that never delivers (a bad key, a wrong path) falls back to polling.
       if (sent > before) reconnects = 0
       if (!socket.delivered() || reconnects >= MAX_LOG_RECONNECTS) break
+      // Back off while drops bring nothing new: pollMs, then twice the last wait, at most 16 pollMs with 5 reconnects.
+      if (!(await this.wait(this.pollMs * 2 ** reconnects, signal))) return
       reconnects += 1
-      if (!(await this.wait(this.pollMs, signal))) return
     }
     for await (const line of this.pollLogs(ref, row.deploymentId, sent, signal)) yield line
   }
@@ -761,7 +762,7 @@ const LOG_WINDOW = 10_000
 const stripTerminal = (text: string): string => text.replace(ANSI, "").replace(/\r\n?/g, "\n").replace(CONTROL, "")
 
 const LOG_CUT_NOTICE = `pullcast: this log has at least ${LOG_WINDOW.toLocaleString("en-US")} lines, as many as Dokploy serves while polling; the full log is in Dokploy`
-/** Socket reconnects in a row with no new line, each replaying the file; past this the log file is polled instead. */
+/** Socket reconnects in a row with no new line, each replaying the file and waiting twice as long as the last; past this the log file is polled instead. */
 const MAX_LOG_RECONNECTS = 5
 const C1 = /[\x80-\x9f]/g
 
