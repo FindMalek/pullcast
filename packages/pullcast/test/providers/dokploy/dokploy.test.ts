@@ -927,3 +927,22 @@ test("streamLogs says so and stops when a polled log passes the 10,000 lines rea
   assert.equal(lines[9_999], "line 9999")
   assert.match(lines.at(-1)!, /past the 10,000 lines Dokploy serves/)
 })
+
+test("an unhealthy build stops the preview, so a restart can't boot the broken latest image, until a good build", async () => {
+  const { fake, adapter } = await setup()
+  const app = await adapter.ensureApp(spec())
+  await adapter.deploy(app, { sha: sha("a"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+  await adapter.deploy(app, { sha: sha("b"), archive: zip("crashes on boot") })
+  fake.drain()
+  assert.equal(await adapter.afterUnhealthy(app), "stopped")
+  assert.deepEqual(
+    fake.called("application.stop").map((c) => c.body),
+    [{ applicationId: app.id }],
+  )
+  assert.deepEqual(await adapter.snapshotContainers(app), [])
+  await adapter.deploy(app, { sha: sha("c"), archive: zip("ok") })
+  fake.drain()
+  assert.equal((await adapter.snapshotContainers(app)).length, 1)
+})
