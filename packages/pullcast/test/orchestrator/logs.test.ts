@@ -5,7 +5,7 @@ import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
 import { createLogger } from "../../src/server/log.ts"
 import { createLogService } from "../../src/server/logs/service.ts"
-import { config, repository, setup, sha } from "./harness.ts"
+import { config, pullRequest, repository, setup, sha } from "./harness.ts"
 
 const realLogs = (db: Parameters<typeof createLogService>[0]["db"], provider: unknown, now: () => number) =>
   createLogService({
@@ -109,32 +109,94 @@ test("a build whose id only shows up in its status is handed to the log service 
   assert.deepEqual(started, [undefined, fake.deploys[0]?.id])
 })
 
+const privateFlags = (h: ReturnType<typeof setup>) =>
+  (
+    h.db.prepare("SELECT private FROM pull_requests WHERE repo_id = 77 ORDER BY pr_number").all() as {
+      private: number
+    }[]
+  ).map((r) => r.private)
+
+const visibility = (h: ReturnType<typeof setup>, action: "publicized" | "privatized") =>
+  h.deliver("repository", {
+    action,
+    repository: { ...repository, private: action === "privatized" },
+    installation: { id: 5 },
+  })
+
 test("a repo going public takes the log links of all its PRs away at once, and going private brings them back", async () => {
   const h = setup({ private: true, logs: realLogs })
   h.pr("opened", 12, sha(1))
   h.pr("opened", 13, sha(2))
   await h.run()
-  const privateFlags = () =>
-    (
-      h.db.prepare("SELECT private FROM pull_requests WHERE repo_id = 77 ORDER BY pr_number").all() as {
-        private: number
-      }[]
-    ).map((r) => r.private)
-  assert.deepEqual(privateFlags(), [1, 1])
-  const visibility = (action: string, isPrivate?: boolean) =>
-    h.deliver("repository", {
-      action,
-      repository: { ...repository, ...(isPrivate === undefined ? {} : { private: isPrivate }) },
-      installation: { id: 5 },
-    })
-  visibility("publicized", false)
+  assert.deepEqual(privateFlags(h), [1, 1])
+  h.db
+    .prepare(
+      "INSERT INTO pull_requests SELECT 78, pr_number, owner, 'other', installation_id, head_sha, branch, open, fork, approved_sha, seen, updated_at, private FROM pull_requests WHERE pr_number = 12",
+    )
+    .run()
+  const otherRepo = () => h.db.prepare("SELECT private FROM pull_requests WHERE repo_id = 78").get()
+  h.gh.repo.private = false
+  visibility(h, "publicized")
   await h.run()
-  assert.deepEqual(privateFlags(), [0, 0])
-  visibility("privatized", true)
+  assert.deepEqual(privateFlags(h), [0, 0])
+  assert.deepEqual({ ...otherRepo() }, { private: 1 }, "another repo's PRs keep their flag")
+  h.gh.repo.private = true
+  visibility(h, "privatized")
   await h.run()
-  assert.deepEqual(privateFlags(), [1, 1])
-  visibility("publicized", false)
-  visibility("privatized")
+  assert.deepEqual(privateFlags(h), [1, 1])
+})
+
+for (const [truth, late] of [
+  [false, "privatized"],
+  [true, "publicized"],
+] as const) {
+  test(`visibility events out of order settle on what GitHub says now (${truth ? "private" : "public"})`, async () => {
+    const h = setup({ private: true, logs: realLogs })
+    h.pr("opened", 12, sha(1))
+    await h.run()
+    h.gh.repo.private = truth
+    visibility(h, late === "privatized" ? "publicized" : "privatized")
+    visibility(h, late)
+    await h.run()
+    assert.deepEqual(privateFlags(h), [truth ? 1 : 0])
+  })
+}
+
+test("a late pull_request delivery that still says private doesn't reopen links on a repo gone public", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1))
   await h.run()
-  assert.deepEqual(privateFlags(), [0, 0], "a privatized event that doesn't say private opens nothing")
+  h.gh.repo.private = false
+  visibility(h, "publicized")
+  await h.run()
+  const pr = pullRequest(12, sha(2))
+  h.gh.pulls.set(12, pr)
+  h.deliver("pull_request", {
+    action: "synchronize",
+    number: 12,
+    pull_request: pr,
+    repository: { ...repository, private: true },
+    installation: { id: 5 },
+  })
+  await h.run()
+  assert.deepEqual(privateFlags(h), [0])
+})
+
+test("a /pullcast deploy delivery that still says private doesn't reopen links on a repo gone public", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.repo.private = false
+  visibility(h, "publicized")
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: { body: "/pullcast deploy", user: { login: "maintainer" } },
+    repository: { ...repository, private: true },
+    installation: { id: 5 },
+  })
+  await h.run()
+  assert.deepEqual(privateFlags(h), [0])
 })

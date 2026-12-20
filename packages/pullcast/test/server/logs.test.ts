@@ -73,7 +73,7 @@ function setup(
   const lines: string[] = []
   for (const pr of [12, 13]) {
     db.prepare(
-      `INSERT INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
+      `INSERT OR IGNORE INTO pull_requests (repo_id, pr_number, owner, repo, installation_id, head_sha, branch, open, fork,
          private, seen, updated_at) VALUES (?, ?, 'acme', 'shop', 5, ?, 'x', 1, 0, ?, '', 0)`,
     ).run(REPO, pr, SHA, options.private === false ? 0 : 1)
   }
@@ -394,23 +394,66 @@ test("logs older than the retention are pruned", async () => {
   assert.equal((h.db.prepare("SELECT count(*) AS n FROM build_log_lines").get() as { n: number }).n, 0)
 })
 
-test("past the total cap the oldest builds are pruned first", async () => {
-  const line = "x".repeat(100)
-  const perBuild = 10 * (line.length + 64)
-  const h = setup({ limits: { bytesTotal: 2 * perBuild } })
-  h.provider.push(Array.from({ length: 10 }, () => line).join("\n"))
+const CAP_LINE = "x".repeat(100)
+const PER_BUILD = 10 * (CAP_LINE.length + 64)
+
+/** Three builds of 10 stored lines each, created a millisecond apart: web, then api, then docs. */
+async function threeBuilds(h: ReturnType<typeof setup>) {
+  h.provider.push(Array.from({ length: 10 }, () => CAP_LINE).join("\n"))
+  const keys = []
   for (const [i, app] of ["web", "api", "docs"].entries()) {
     h.clock.now = T0 + i
-    h.build(app)
+    keys.push(h.build(app))
   }
   await tick(5)
+  return keys
+}
+const apps = (h: ReturnType<typeof setup>) =>
+  (h.db.prepare("SELECT app FROM build_logs ORDER BY created_at").all() as { app: string }[]).map((r) => r.app)
+const markDone = (h: ReturnType<typeof setup>, ...names: string[]) => {
+  for (const app of names) h.db.prepare("UPDATE build_logs SET done = 1 WHERE app = ?").run(app)
+}
+
+test("past the total cap the oldest finished builds are pruned first, never one still running", async () => {
+  const h = setup({ limits: { bytesTotal: 2 * PER_BUILD } })
+  await threeBuilds(h)
+  markDone(h, "api", "docs")
   assert.equal(h.service.prune(), 1)
-  const left = h.db.prepare("SELECT app FROM build_logs ORDER BY created_at").all() as { app: string }[]
-  assert.deepEqual(
-    left.map((r) => r.app),
-    ["api", "docs"],
-  )
+  assert.deepEqual(apps(h), ["web", "docs"])
   assert.equal(h.service.prune(), 0)
+})
+
+test("a build finishing over the total cap prunes at once", async () => {
+  const h = setup({ limits: { bytesTotal: 2 * PER_BUILD } })
+  for (const key of await threeBuilds(h)) h.service.finished(key)
+  for (let i = 0; i < 100 && apps(h).length > 2; i++) await delay(1)
+  assert.deepEqual(apps(h), ["api", "docs"])
+})
+
+test("a store over the total cap is pruned when the service starts", async () => {
+  const first = setup()
+  await threeBuilds(first)
+  markDone(first, "web", "api", "docs")
+  first.service.close()
+  setup({ db: first.db, limits: { bytesTotal: PER_BUILD } })
+  assert.deepEqual(apps(first), ["docs"])
+})
+
+test("expired builds count toward the cap before any fresh one is dropped", async () => {
+  const h = setup({ limits: { bytesTotal: PER_BUILD } })
+  await threeBuilds(h)
+  markDone(h, "web", "api", "docs")
+  h.db.prepare("UPDATE build_logs SET created_at = ? WHERE app = 'web'").run(T0 - LINK_LIFETIME_MS - 1)
+  assert.equal(h.service.prune(), 2)
+  assert.deepEqual(apps(h), ["docs"])
+})
+
+test("a new database file uses incremental auto_vacuum", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pullcast-vacuum-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const db = openDatabase(join(dir, "pullcast.db"))
+  t.after(() => db.close())
+  assert.equal((db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum, 2)
 })
 
 test("pruning gives the freed pages back", async () => {

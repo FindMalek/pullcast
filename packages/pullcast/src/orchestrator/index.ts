@@ -754,12 +754,17 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     if (event.kind === "ignore") return
     if (event.kind === "deploy_command") return onDeployCommand(event.repo, event.number, event.login, signal)
-    if (event.kind === "visibility") {
-      store.setRepoPrivate(event.repoId, event.private)
-      return
-    }
+    if (event.kind === "visibility") return onVisibility(event.repo, signal)
     // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
     return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)
+  }
+
+  async function onVisibility(repo: RepoCoords, signal: AbortSignal): Promise<void> {
+    const client = options.github(repo.installationId, signal)
+    const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+    const current = await client.request<{ id?: unknown; private?: unknown }>("GET", path)
+    // The name now points at another repo (renamed or transferred): fail closed, which only takes log links away.
+    store.setRepoPrivate(repo.id, current.id === repo.id && current.private === true)
   }
 
   async function currentPullRequest(repo: RepoCoords, number: number, signal: AbortSignal): Promise<PullRequestView> {

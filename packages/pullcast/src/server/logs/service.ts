@@ -13,7 +13,7 @@ export const LOG_LIMITS = {
   bytesPerBuild: 5 * 1024 * 1024,
   lineOverheadBytes: 64,
   linesPerBuild: 50_000,
-  /** Stored bytes across all builds; past it the oldest builds are pruned first. */
+  /** Stored bytes across all builds; past it the oldest finished builds are pruned first. */
   bytesTotal: 512 * 1024 * 1024,
   retentionMs: LINK_LIFETIME_MS,
   streams: 100,
@@ -166,7 +166,7 @@ export function createLogService(options: LogServiceOptions): LogService {
     done: db.prepare("UPDATE build_logs SET done = 1 WHERE id = ?"),
     isPrivate: db.prepare("SELECT private FROM pull_requests WHERE repo_id = ? AND pr_number = ?"),
     expired: db.prepare("SELECT id FROM build_logs WHERE created_at < ?"),
-    oldestFirst: db.prepare("SELECT id, bytes FROM build_logs ORDER BY created_at, id"),
+    oldestFirst: db.prepare("SELECT id, bytes FROM build_logs WHERE done = 1 ORDER BY created_at, id"),
     totalBytes: db.prepare("SELECT coalesce(sum(bytes), 0) AS bytes FROM build_logs"),
     remove: db.prepare("DELETE FROM build_logs WHERE id = ?"),
   }
@@ -195,6 +195,7 @@ export function createLogService(options: LogServiceOptions): LogService {
   function markDone(id: number): void {
     q.done.run(id)
     wake(id)
+    safePrune()
   }
 
   /** Reads the provider's log into the store; on a restart it skips the lines already read. */
@@ -534,7 +535,7 @@ export function createLogService(options: LogServiceOptions): LogService {
     })
   }
 
-  /** Drops logs past the retention, then the oldest builds until the store fits `bytesTotal`, and frees the pages. */
+  /** Drops logs past the retention, then the oldest finished builds until the store fits `bytesTotal`, and frees the pages. */
   function prune(): number {
     const ids = (q.expired.all(now() - limits.retentionMs) as { id: number }[]).map((r) => r.id)
     let total = (q.totalBytes.get() as { bytes: number }).bytes
@@ -567,16 +568,16 @@ export function createLogService(options: LogServiceOptions): LogService {
     }
   }
 
-  const pruner = setInterval(
-    () => {
-      try {
-        prune()
-      } catch (error) {
-        log.warn("log prune failed", { error })
-      }
-    },
-    60 * 60 * 1000,
-  )
+  function safePrune(): void {
+    try {
+      prune()
+    } catch (error) {
+      log.warn("log prune failed", { error })
+    }
+  }
+
+  safePrune()
+  const pruner = setInterval(safePrune, 60 * 60 * 1000)
   pruner.unref()
 
   return {
