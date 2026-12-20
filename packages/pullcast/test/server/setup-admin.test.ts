@@ -683,28 +683,54 @@ test("repo names, delete ids and GitHub's repo name are all checked before use",
 })
 
 test("admin says how many events the allowlist dropped, until the list changes", async (t) => {
-  const env = await boot(t)
+  const env = await boot(t, {}, [
+    (url, init) => {
+      if (url.pathname === "/repos/evil/shop/installation") return json({ id: 8 })
+      if (url.pathname === "/app/installations/8/access_tokens" && init?.method === "POST") {
+        return json({ token: "ghs_evil", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201)
+      }
+      if (url.pathname === "/repos/evil/shop") return json({ id: 9, full_name: "evil/shop", owner: { id: 2002 } })
+      return undefined
+    },
+  ])
   const { csrf, session, sameOrigin } = await adminSession(env)
   const body = JSON.stringify({
     action: "opened",
     number: 3,
     repository: { id: 9, name: "shop", owner: { login: "evil" } },
   })
-  const res = await fetch(`${env.base}/webhooks/github`, {
-    method: "POST",
-    body,
-    headers: {
-      "x-github-event": "pull_request",
-      "x-github-delivery": "drop-1",
-      "x-hub-signature-256": `sha256=${createHmac("sha256", CONVERSION.webhook_secret).update(body).digest("hex")}`,
-    },
-  })
-  assert.equal(res.status, 204)
+  const drop = () =>
+    fetch(`${env.base}/webhooks/github`, {
+      method: "POST",
+      body,
+      headers: {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "drop-1",
+        "x-hub-signature-256": `sha256=${createHmac("sha256", CONVERSION.webhook_secret).update(body).digest("hex")}`,
+      },
+    })
+  assert.equal((await drop()).status, 204)
+  assert.equal((await drop()).status, 204, "a redelivery of the same event")
   const html = await (await env.get("/admin", session)).text()
   assert.match(html, /1 event dropped \(repo not allowed\), latest from <code>evil\/shop<\/code>/)
   assert.match(html, /redeliver/)
-  await env.post("/admin/allowlist", { csrf, allow: "evil" }, sameOrigin)
+  await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)
+  assert.match(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/, "a save that misses it")
+  await env.post("/admin/allowlist", { csrf, allow: "acme\nevil/shop" }, sameOrigin)
   assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/)
+})
+
+test("deleting one of a repo's two secrets keeps the other", async (t) => {
+  const env = await boot(t, {}, [githubRepo])
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)
+  for (const name of ["DB_URL", "API_KEY"]) {
+    await env.post("/admin/secrets", { csrf, repo: "acme/shop", name, value: "v-123456" }, sameOrigin)
+  }
+  await env.post("/admin/secrets/delete", { csrf, repoId: "77", name: "DB_URL" }, sameOrigin)
+  const html = await (await env.get("/admin", session)).text()
+  assert.match(html, /<td>acme\/shop<\/td><td><code>API_KEY<\/code><\/td><td>set<\/td>/)
+  assert.doesNotMatch(html, /DB_URL/)
 })
 
 const signedPush = (env: Awaited<ReturnType<typeof boot>>, delivery: string, repository: unknown) => {

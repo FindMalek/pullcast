@@ -147,7 +147,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
       isRepoAllowed: (repo) => checkRepo(db, readSettings(secrets).allow, repo),
-      onRefused: (_event, repos) => recordRefused(db, repos),
+      onRefused: (_event, repos, delivery) => recordRefused(db, repos, delivery),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {
