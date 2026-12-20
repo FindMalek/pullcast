@@ -66,8 +66,8 @@ const REFUSED_TRIES = 3
 const WRITE_TRIES = 10
 const MAX_DETAIL_BYTES = 60_000
 const WRITE_PERMISSIONS = new Set(["admin", "maintain", "write"])
-const FORK_WARNING =
-  "approved fork commit: it builds with the base config's env and secrets, and gets its hook secret headers"
+const FORK_WARNING = "approved fork commit: it builds with the base config's env and secrets"
+const FORK_HOOK_WARNING = `${FORK_WARNING}, and gets its hook secret headers`
 /** Redelivering the webhook of a commit whose build ended in one of these builds it again. */
 const RERUN = new Set<AppStatus>(["failed", "unhealthy", "lost", "canceled", "hook-failed"])
 /** The deployment's public description: fixed text, never provider output. */
@@ -583,11 +583,16 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     // Saved even when this job already timed out: the ref is what lets the retry follow the build.
     transaction(db, () => {
       if (store.updateFlight(row, flight.id, { flight: { ...flight, deploy: deployed }, status: "building" })) {
-        report(row, sha, "building", pr.fork ? FORK_WARNING : undefined, row.url)
+        report(row, sha, "building", pr.fork ? forkWarning(row) : undefined, row.url)
       }
     })
     syncSoon(row.repo_id, row.pr_number)
     log.info("build submitted", { app: ref.name, sha, deployId: deployed.id })
+  }
+
+  function forkWarning(row: AppRow): string {
+    const headers = Object.values(row.spec.config.hooks?.afterDeploy?.headers ?? {})
+    return headers.some((value) => value.kind === "secret") ? FORK_HOOK_WARNING : FORK_WARNING
   }
 
   function isPermanent(error: unknown): boolean {

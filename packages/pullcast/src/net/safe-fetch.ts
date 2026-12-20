@@ -165,16 +165,28 @@ function validateHeaders(headers: Record<string, string>, protocol: string): voi
 }
 
 const TIMED_OUT = Symbol("timed out")
+const ABORTED = Symbol("aborted")
 
-async function within<T>(work: () => Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+/** Races `work` against a timer and, when given, a signal; settles with `TIMED_OUT` or `ABORTED` when one wins. */
+async function within<T>(
+  work: () => Promise<T>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<T | typeof TIMED_OUT | typeof ABORTED> {
   let timer: NodeJS.Timeout | undefined
+  let onAbort: (() => void) | undefined
   const timeout = new Promise<typeof TIMED_OUT>((done) => {
     timer = setTimeout(done, Math.max(ms, 0), TIMED_OUT)
   })
+  const aborted = new Promise<typeof ABORTED>((done) => {
+    onAbort = () => done(ABORTED)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
   try {
-    return await Promise.race([Promise.resolve().then(work), timeout])
+    return await Promise.race([Promise.resolve().then(work), timeout, aborted])
   } finally {
     clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
   }
 }
 
@@ -231,14 +243,14 @@ async function fetchPinned(options: SafeFetchOptions): Promise<SafeFetchResponse
   const timeoutMs = options.timeoutMs ?? 30_000
   const deadline = Date.now() + timeoutMs
   const timedOut = () => new SafeFetchError("timeout", `request timed out after ${timeoutMs} ms`)
-  let resolved: ResolvedAddress[] | typeof TIMED_OUT
+  let resolved: ResolvedAddress[] | typeof TIMED_OUT | typeof ABORTED
   try {
-    resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs)
+    resolved = await within(() => (options.resolve ?? defaultResolver)(bareHost), timeoutMs, options.signal)
   } catch (error) {
     throw new SafeFetchError("dns_failed", `could not resolve ${bareHost}`, undefined, error)
   }
   if (resolved === TIMED_OUT) throw timedOut()
-  if (options.signal?.aborted) throw aborted()
+  if (resolved === ABORTED || options.signal?.aborted) throw aborted()
   if (!Array.isArray(resolved) || resolved.length === 0) {
     throw new SafeFetchError("dns_failed", `no addresses for ${bareHost}`)
   }

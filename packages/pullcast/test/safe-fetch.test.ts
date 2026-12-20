@@ -355,6 +355,23 @@ describe("safeFetch", () => {
     )
   })
 
+  test("an abort during dns rejects right away", { timeout: 2_000 }, async () => {
+    const hang: Resolver = () => new Promise(() => {})
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 50)
+    await rejectsWith(
+      safeFetch({
+        url: url("/ok"),
+        allowedHost: HOST,
+        allowedPort: port,
+        resolve: hang,
+        timeoutMs: 10_000,
+        signal: controller.signal,
+      }),
+      "aborted",
+    )
+  })
+
   test("refuses siit and every 64:ff9b:1::/48 address, even public or allowed", () => {
     const all = ["0.0.0.0/0", "::/0"]
     assert.equal(isForbiddenAddress("::ffff:0:7f00:1"), true)

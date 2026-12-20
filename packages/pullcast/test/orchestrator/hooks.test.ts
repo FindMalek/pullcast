@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { escapeText } from "../../src/comment/escape.ts"
 import type { Resolver, SafeFetchOptions, SafeFetchResponse } from "../../src/net/safe-fetch.ts"
+import { runHook } from "../../src/orchestrator/hooks.ts"
 import type { PreviewConfig } from "../../src/orchestrator/index.ts"
 import { config, pullRequest, repository, setup, sha } from "./harness.ts"
 
@@ -221,4 +222,53 @@ test("a hook whose secret header is not set fails without a request", async () =
   assert.equal(called, false)
   assert.match(h.comment(), /Ready, hook failed/)
   assert.match(JSON.stringify(h.gh.check("web", sha(1))), /SEED_KEY is not set/)
+})
+
+test("redaction covers nested and numeric echoes, longest secret first, and skips secrets under 4 characters", async () => {
+  const secrets: Record<string, string> = { A: "abcd", B: "abcdefgh", N: "12345", Q: 'q"uote', S: "xyz" }
+  const ran = await runHook(
+    "afterDeploy",
+    {
+      method: "POST",
+      path: "/seed",
+      headers: Object.fromEntries(Object.keys(secrets).map((name) => [`x-${name}`, { kind: "secret" as const, name }])),
+    },
+    { url: "https://web.preview.test", pr: 1, sha: sha(1), branch: "main", apps: {} },
+    {
+      secret: (name) => secrets[name],
+      fetch: async () =>
+        answer(200, { nested: { deep: ["abcdefgh", 'q"uote'] }, num: 12345, long: "abcdefgh", short: "xyz" }),
+    },
+  )
+  assert.ok(ran.ok)
+  assert.deepEqual(ran.response, {
+    nested: '{"deep":["[secret]","[secret]"]}',
+    num: "[secret]",
+    long: "[secret]",
+    short: "xyz",
+  })
+})
+
+test("a fork build without hook secret headers gets the plain fork warning", async () => {
+  const h = setup()
+  h.pr("opened", 12, sha(1), { fork: true })
+  await h.run()
+  h.gh.permissions.set("maintainer", "write")
+  h.gh.pulls.set(12, pullRequest(12, sha(1), { fork: true }))
+  h.clock.now += 1000
+  h.deliver("issue_comment", {
+    action: "created",
+    issue: { number: 12, pull_request: {} },
+    comment: {
+      body: "/pullcast deploy",
+      user: { login: "maintainer" },
+      created_at: new Date(h.clock.now).toISOString(),
+    },
+    repository,
+    installation: { id: 5 },
+  })
+  await h.run()
+  const check = JSON.stringify(h.gh.check("web", sha(1)))
+  assert.match(check, /approved fork commit/)
+  assert.doesNotMatch(check, /hook secret headers/)
 })
