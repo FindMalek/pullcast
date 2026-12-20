@@ -91,7 +91,15 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
 
 export type OrchestratorEvent =
   | { kind: "pull_request"; pr: PullRequestView }
-  | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string; createdAt: number; sha?: string }
+  | {
+      kind: "deploy_command"
+      repo: RepoCoords
+      number: number
+      login: string
+      createdAt: number
+      sha?: string
+      malformed?: true
+    }
   | { kind: "ignore"; reason: string }
 
 const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
@@ -116,14 +124,15 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
     const body = str(comment.body, "comment.body", undefined, 65536)
     const command = /^\/pullcast deploy(?:\s+(\S+))?(?:\s|$)/.exec(body.trim())
     if (!command) return { kind: "ignore", reason: "not a deploy command" }
-    const named = command[1]?.toLowerCase()
+    const named = command[1]
     return {
       kind: "deploy_command",
       repo: repoCoords(payload),
       number: id(issue.number, "issue.number"),
       login: str(obj(comment.user, "comment.user").login, "comment.user.login", LOGIN),
       createdAt: time(comment.created_at, "comment.created_at"),
-      ...(named && SHA_PREFIX.test(named) ? { sha: named } : {}),
+      // Anything after the command must be the sha the writer reviewed; a typo is answered, never read as no sha.
+      ...(named === undefined ? {} : SHA_PREFIX.test(named) ? { sha: named } : { malformed: true as const }),
     }
   }
   return { kind: "ignore", reason: `event ${event}` }

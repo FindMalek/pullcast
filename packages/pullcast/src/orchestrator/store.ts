@@ -283,6 +283,17 @@ export function createStore(db: DatabaseSync, now: () => number) {
       ).map((r) => r.connection)
     },
     /** Open PRs ordered by (repo, number), starting after the given one. */
+    meta(key: string): string | undefined {
+      const value = one<{ value: unknown }>("SELECT value FROM meta WHERE key = ?", key)?.value
+      return typeof value === "string" ? value : undefined
+    },
+    setMeta(key: string, value: string): void {
+      run(
+        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        key,
+        value,
+      )
+    },
     openPrsAfter(repoId: number, pr: number, limit: number): PrRow[] {
       return all<PrRow>(
         `SELECT * FROM pull_requests WHERE open = 1 AND (repo_id, pr_number) > (?, ?)

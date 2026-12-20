@@ -44,7 +44,7 @@ import { PayloadError, type PullRequestView, readEvent, readPullRequest } from "
 import { renderFields, runHook } from "./hooks.ts"
 import { appSpec, previewHost, SpecError } from "./spec.ts"
 import { type AppPatch, type AppRow, createStore, type Flight, type OutboxRow, type PrRow } from "./store.ts"
-import type { AppConfig, Connection, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
+import type { AppConfig, Connection, DiscoveredRepo, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
 
 export { PayloadError, type PullRequestView, readEvent } from "./events.ts"
 export { previewHost, SpecError } from "./spec.ts"
@@ -54,6 +54,14 @@ export const TICK_JOB = "orchestrator.tick"
 export const SYNC_JOB = "orchestrator.sync"
 export const RECHECK_JOB = "orchestrator.recheck"
 export const RECONCILE_JOB = "orchestrator.reconcile"
+const RECONCILE_CURSOR = "reconcile_cursor"
+const RECONCILE_READ_MS = 30_000
+const RETIRE_AFTER_MISSES = 3
+/** Pages of 100 read per listing, for an installation's repos and for a repo's open PRs. */
+const DISCOVER_PAGES = 3
+const DISCOVER_CURSOR = "discover_cursor"
+const DISCOVER_WINDOW_MS = 24 * 60 * 60 * 1000
+const BOOT_RECONCILE_MS = 60_000
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const MAX_FAILURES = 5
@@ -125,8 +133,10 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   const stuckAfterMs = options.stuckAfterMs ?? 60 * 60_000
   const reconcileMs = options.reconcileMs ?? 10 * 60_000
   const reconcileBatch = options.reconcileBatch ?? 20
-  /** The last PR the reconcile read; the next run starts after it. */
-  let reconciled: [number, number] = [0, 0]
+  /** Consecutive 404s per PR in the reconcile; a PR GitHub keeps denying is retired. */
+  const missing = new Map<string, number>()
+  /** Per installation, when GitHub's rate limit lets the reconcile read its PRs again. */
+  const limited = new Map<number, number>()
   const probe = options.probe ?? probeHealth
   const hookFetch = options.hookFetch ?? safeFetch
   const store = createStore(db, now)
@@ -385,10 +395,18 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     login: string,
     createdAt: number,
     named: string | undefined,
+    malformed: boolean,
     signal: AbortSignal,
   ): Promise<void> {
     const client = options.github(repo.installationId, signal)
     const base = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+    const reply = async (body: string) => {
+      try {
+        await client.request("POST", `${base}/issues/${number}/comments`, { body })
+      } catch (error) {
+        log.warn("deploy command reply not posted", { repo: repo.id, pr: number, error })
+      }
+    }
     let permission: string | undefined
     try {
       ;({ permission } = await client.request<{ permission?: string }>(
@@ -403,6 +421,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       log.info("deploy command from a non-writer ignored", { repo: repo.id, pr: number, login })
       return
     }
+    if (malformed) {
+      log.info("deploy command ignored: not a commit sha", { repo: repo.id, pr: number, login })
+      await reply("`/pullcast deploy` takes the commit you reviewed as 7 to 40 lowercase hex characters. comment again")
+      return
+    }
     const pr = await currentPullRequest(repo, number, signal)
     const known = store.pr(repo.id, number)
     // The command approves the head the writer saw: one this server knew before the comment was written. A push
@@ -414,11 +437,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const body = moved
         ? `head moved to \`${head}\` after your comment, comment again to deploy it`
         : `\`${named}\` isn't the head of this pull request, it's \`${head}\` now. comment again to deploy it`
-      try {
-        await client.request("POST", `${base}/issues/${number}/comments`, { body })
-      } catch (error) {
-        log.warn("deploy command reply not posted", { repo: repo.id, pr: number, error })
-      }
+      await reply(body)
       return
     }
     if (pr.open) await onPullRequest(pr, signal, pr.headSha)
@@ -929,7 +948,11 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
    * job that failed for good, or a `GET /pulls` that was stale right after a push.
    */
   async function reconcile(signal: AbortSignal): Promise<void> {
+    // The successor exists before any GitHub call: a run that hangs past its job timeout never ends the chain.
+    reconcileLater()
     try {
+      // Kept across restarts, so PRs late in the order are still reached when the server restarts often.
+      const reconciled = JSON.parse(store.meta(RECONCILE_CURSOR) ?? "[0,0]") as [number, number]
       let batch = store.openPrsAfter(...reconciled, reconcileBatch)
       if (batch.length < reconcileBatch) {
         const seen = new Set(batch.map((pr) => `${pr.repo_id}:${pr.pr_number}`))
@@ -937,15 +960,37 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         batch = [...batch, ...wrapped.filter((pr) => !seen.has(`${pr.repo_id}:${pr.pr_number}`))]
       }
       for (const stored of batch) {
-        reconciled = [stored.repo_id, stored.pr_number]
+        store.setMeta(RECONCILE_CURSOR, JSON.stringify([stored.repo_id, stored.pr_number]))
+        if ((limited.get(stored.installation_id) ?? 0) > now()) continue
+        const key = `${stored.repo_id}:${stored.pr_number}`
         try {
-          const current = await currentPullRequest(coords(stored), stored.pr_number, signal)
+          const read = AbortSignal.any([signal, AbortSignal.timeout(RECONCILE_READ_MS)])
+          const current = await currentPullRequest(coords(stored), stored.pr_number, read)
+          missing.delete(key)
+          // A lagging replica answers with an older PR than the event that set the head; acting on it rolls back.
+          if (current.updatedAt < stored.head_at) continue
           const approved = stored.approved_sha === current.headSha ? current.headSha : null
           if (stored.seen !== "" && stored.seen === seenOf(current, approved)) continue
           log.info("reconcile found a change", { repo: stored.repo_id, pr: stored.pr_number, sha: current.headSha })
           await onPullRequest(current, signal)
         } catch (error) {
-          if (signal.aborted || error instanceof GitHubRateLimitError) throw error
+          if (signal.aborted) throw error
+          if (error instanceof GitHubRateLimitError) {
+            // Only this installation waits; the others have their own limits.
+            limited.set(stored.installation_id, error.retryAt)
+            log.warn("reconcile rate limited", { installation: stored.installation_id, retryAt: error.retryAt })
+            continue
+          }
+          if (error instanceof GitHubNotFoundError) {
+            const misses = (missing.get(key) ?? 0) + 1
+            missing.set(key, misses)
+            if (misses >= RETIRE_AFTER_MISSES) {
+              missing.delete(key)
+              log.warn("pull request gone from github; retiring it", { repo: stored.repo_id, pr: stored.pr_number })
+              await onPullRequest(retired(stored), signal)
+            }
+            continue
+          }
           log.warn("reconcile failed for a pull request", {
             repo: stored.repo_id,
             pr: stored.pr_number,
@@ -953,16 +998,148 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
           })
         }
       }
+      await discover(signal)
     } catch (error) {
       if (signal.aborted) throw error
       log.warn("reconcile stopped early", { error: String(error) })
-    } finally {
-      reconcileLater()
     }
   }
 
-  function reconcileLater(): void {
-    if (reconcileMs > 0) schedule("reconcile", RECONCILE_JOB, {}, now() + reconcileMs)
+  /**
+   * Recovers lost deliveries: enqueues the normal `opened` flow for each recently updated open PR of an allowed repo
+   * that is not stored as open. At most `discoverRepos` repos are listed per run, carrying on from the last one.
+   */
+  async function discover(signal: AbortSignal): Promise<void> {
+    if (!options.discover) return
+    const { installations, allowed } = options.discover
+    const since = now() - (options.discoverWindowMs ?? DISCOVER_WINDOW_MS)
+    const parked = (installationId: number) => (limited.get(installationId) ?? 0) > now()
+    const park = (installationId: number, error: GitHubRateLimitError) => {
+      limited.set(installationId, error.retryAt)
+      log.warn("reconcile rate limited", { installation: installationId, retryAt: error.retryAt })
+    }
+
+    const targets: { installationId: number; raw: Record<string, unknown>; repo: DiscoveredRepo }[] = []
+    for (const installationId of await installations(signal)) {
+      if (parked(installationId)) continue
+      try {
+        const repos = await listPages<Record<string, unknown>>(
+          installationId,
+          "/installation/repositories",
+          (body) => (body as { repositories?: Record<string, unknown>[] }).repositories ?? [],
+          signal,
+        )
+        for (const raw of repos) {
+          const repo = discovered(raw)
+          if (repo && allowed(repo)) targets.push({ installationId, raw, repo })
+        }
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (error instanceof GitHubRateLimitError) park(installationId, error)
+        else log.warn("reconcile could not list repos", { installation: installationId, error: String(error) })
+      }
+    }
+
+    // In repo id order from where the last run stopped, so every repo is reached however many there are.
+    targets.sort((a, b) => a.repo.id - b.repo.id)
+    const cursor = Number(store.meta(DISCOVER_CURSOR) ?? 0)
+    const next = targets.findIndex((t) => t.repo.id > cursor)
+    const ordered = next < 0 ? targets : [...targets.slice(next), ...targets.slice(0, next)]
+    for (const { installationId, raw, repo } of ordered.slice(0, options.discoverRepos ?? 20)) {
+      store.setMeta(DISCOVER_CURSOR, String(repo.id))
+      if (parked(installationId)) continue
+      const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls?state=open&sort=updated&direction=desc`
+      let pulls: Record<string, unknown>[]
+      try {
+        // Newest first: a page ending before the window has nothing older worth reading.
+        pulls = await listPages<Record<string, unknown>>(
+          installationId,
+          path,
+          (body) => body as [],
+          signal,
+          (page) => {
+            const last = page.at(-1)
+            return last !== undefined && !(Date.parse(String(last.updated_at)) >= since)
+          },
+        )
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (error instanceof GitHubRateLimitError) park(installationId, error)
+        // One repo GitHub refuses (gone since the listing, no access) does not hide the others.
+        else log.warn("reconcile could not list pull requests", { repo: repo.id, error: String(error) })
+        continue
+      }
+      for (const pull of pulls) {
+        const number = Number(pull.number)
+        if (!(Date.parse(String(pull.updated_at)) >= since)) continue
+        // A PR stored as closed but open on GitHub lost its `reopened`.
+        if (store.pr(repo.id, number)?.open === 1) continue
+        log.info("reconcile found a pull request it missed", { repo: repo.id, pr: number })
+        const payload = {
+          action: "opened",
+          number,
+          pull_request: pull,
+          repository: raw,
+          installation: { id: installationId },
+        }
+        const delivery = `reconcile:${repo.id}:${number}`
+        schedule(delivery, "github.pull_request", { delivery, event: "pull_request", payload }, now())
+      }
+    }
+  }
+
+  function discovered(raw: Record<string, unknown>): DiscoveredRepo | undefined {
+    const owner = raw.owner as { id?: unknown; login?: unknown } | undefined
+    const repo = { id: raw.id, ownerId: owner?.id, owner: owner?.login, name: raw.name }
+    const ids = [repo.id, repo.ownerId].every((v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+    return ids && typeof repo.owner === "string" && typeof repo.name === "string" ? (repo as DiscoveredRepo) : undefined
+  }
+
+  /**
+   * Reads up to DISCOVER_PAGES pages of 100, or until `enough` says so. A listing that may go on is logged only when
+   * one more item exists past the last page.
+   */
+  async function listPages<T>(
+    installationId: number,
+    path: string,
+    items: (body: unknown) => T[],
+    signal: AbortSignal,
+    enough: (page: T[]) => boolean = () => false,
+  ): Promise<T[]> {
+    const sep = path.includes("?") ? "&" : "?"
+    const get = (query: string) =>
+      options
+        .github(installationId, AbortSignal.any([signal, AbortSignal.timeout(RECONCILE_READ_MS)]))
+        .request("GET", `${path}${sep}${query}`)
+    const all: T[] = []
+    for (let page = 1; page <= DISCOVER_PAGES; page++) {
+      const batch = items(await get(`per_page=100&page=${page}`))
+      all.push(...batch)
+      if (batch.length < 100 || enough(batch)) return all
+    }
+    if (items(await get(`per_page=1&page=${DISCOVER_PAGES * 100 + 1}`)).length > 0)
+      log.warn("listing cut short", { installation: installationId, path, items: all.length })
+    return all
+  }
+
+  /** A PR GitHub no longer shows (deleted repo, revoked access) is handled as closed, so its previews go. */
+  function retired(stored: PrRow): PullRequestView {
+    return {
+      repo: coords(stored),
+      number: stored.pr_number,
+      headSha: stored.head_sha,
+      baseSha: stored.head_sha,
+      branch: stored.branch,
+      fork: stored.fork === 1,
+      draft: false,
+      bot: false,
+      open: false,
+      updatedAt: stored.head_at,
+    }
+  }
+
+  function reconcileLater(delay = reconcileMs): void {
+    if (reconcileMs > 0) schedule("reconcile", RECONCILE_JOB, {}, now() + delay)
   }
 
   async function recheck(repoId: number, number: number, signal: AbortSignal): Promise<void> {
@@ -1136,7 +1313,15 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     if (event.kind === "ignore") return
     if (event.kind === "deploy_command") {
-      return onDeployCommand(event.repo, event.number, event.login, event.createdAt, event.sha, signal)
+      return onDeployCommand(
+        event.repo,
+        event.number,
+        event.login,
+        event.createdAt,
+        event.sha,
+        event.malformed === true,
+        signal,
+      )
     }
     // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
     return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)
@@ -1151,7 +1336,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   function resume(): void {
     for (const connection of store.pendingConnections()) tickSoon(connection)
     for (const { repo_id, pr_number } of store.outboxPrs()) syncSoon(repo_id, pr_number)
-    reconcileLater()
+    // Soon after boot rather than a full interval: webhooks lost while the server was down are found first.
+    reconcileLater(Math.min(reconcileMs, BOOT_RECONCILE_MS))
   }
   resume()
 
