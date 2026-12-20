@@ -336,6 +336,16 @@ test("an app's own health check command replaces the derived one, and false send
   )
 })
 
+test("an app's own health check command is sent even with the derived check off", () => {
+  const off = { enabled: false, startPeriodMs: 120_000 }
+  const body = updateBody("a", { memoryMb: 1, port: 3000, health: "/h", healthCheck: "pgrep node" }, off)
+  assert.deepEqual(body.healthCheckSwarm?.Test, ["CMD-SHELL", "pgrep node"])
+})
+
+test("by default an app with only `health` gets no Swarm health check", () => {
+  assert.equal(updateBody("a", { memoryMb: 1, port: 3000, health: "/h" }).healthCheckSwarm, null)
+})
+
 test("explicit railpack commands win over the package-derived ones", () => {
   const body = environmentBody("a", {
     build: { kind: "railpack", package: "web", startCmd: "node server.js" },
