@@ -71,3 +71,41 @@ test("a branch that is not valid Unicode gets the hook's own error", () => {
     (error: Error) => !(error instanceof URIError) && /not valid Unicode/.test(error.message),
   )
 })
+
+test("a # anywhere in the path is refused as a fragment, even an empty one", () => {
+  for (const path of ["/a?x=1#", "/a#"]) assert.throws(() => renderHookUrl(path, ctx("main")), /fragment/, path)
+})
+
+test("an encoded / or \\ right next to a template is refused", () => {
+  for (const path of [
+    "/a%2f{{branch}}",
+    "/a%2F{{branch}}",
+    "/a%5c{{branch}}",
+    "/a/{{branch}}%2Fb",
+    "/a/{{branch}}%5cb",
+  ])
+    assert.throws(() => renderHookUrl(path, ctx("..")), /encoded \/ or \\/, path)
+})
+
+test("an encoded / or \\ next to a template in the query is allowed", () => {
+  for (const path of ["/redirect?to=%2F{{branch}}", "/redirect?to={{branch}}%2Fsub", "/seed?path=%5C{{branch}}"])
+    assert.doesNotThrow(() => renderHookUrl(path, ctx("main")), path)
+})
+
+test("a % with either case of one hex digit right before a template is refused", () => {
+  for (const path of ["/a/%A{{branch}}", "/a/%e{{branch}}"])
+    assert.throws(() => renderHookUrl(path, ctx("1")), /% right before/, path)
+})
+
+test("an unknown template key keeps its own error", () => {
+  assert.throws(() => renderHookUrl("/a/{{nope}}", ctx("main")), /\{\{nope\}\} is not a known template/)
+})
+
+test("a path naming its own scheme or port is refused", () => {
+  for (const path of [
+    "https://evil.test/seed",
+    "http://web-shop-pr12.preview.test/seed",
+    "//web-shop-pr12.preview.test:8443/seed",
+  ])
+    assert.throws(() => renderHookUrl(path, ctx("main")), /preview host/, path)
+})
