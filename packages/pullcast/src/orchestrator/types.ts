@@ -5,6 +5,13 @@ import type { ProviderAdapter } from "../providers/index.ts"
 import type { JobStore } from "../server/jobs.ts"
 import type { Logger } from "../server/log.ts"
 
+export interface DiscoveredRepo {
+  id: number
+  ownerId: number
+  owner: string
+  name: string
+}
+
 export interface RepoCoords {
   id: number
   owner: string
@@ -77,13 +84,20 @@ export interface OrchestratorOptions {
   reconcileMs?: number
   reconcileBatch?: number
   /**
-   * Lets the reconcile find open PRs it has never seen, such as one whose `opened` delivery was lost: each run lists
-   * the open PRs of every allowed repo of these installations. Without it only stored PRs are reconciled.
+   * Lets the reconcile recover open PRs whose delivery was lost (a first `opened`, a `reopened`): each run lists the
+   * open PRs of allowed repos of these installations. It does not backfill: only PRs updated within
+   * `discoverWindowMs` are picked up, older ones get a preview on their next push. Without it only stored open PRs
+   * are reconciled.
    */
   discover?: {
     installations: (signal: AbortSignal) => Promise<number[]>
-    allowed: (owner: string, name: string) => boolean
+    /** Matched by ids, which a rename or transfer keeps, never by name alone. */
+    allowed: (repo: DiscoveredRepo) => boolean
   }
+  /** How recent a PR's last update must be for discovery to pick it up; default 24 hours. */
+  discoverWindowMs?: number
+  /** Repos whose open PRs one reconcile run lists; a cursor carries on from there on the next run. Default 20. */
+  discoverRepos?: number
   commentDebounceMs?: number
   /** A submitted build with no provider trace for this long is `lost`; spec minimum 30 min. */
   lostAfterMs?: number

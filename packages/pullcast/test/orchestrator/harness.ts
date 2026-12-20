@@ -1,5 +1,10 @@
 import type { ProbeHealthOptions, ProbeResult } from "../../src/net/safe-fetch.ts"
-import { createOrchestrator, type PreviewConfig, type RepoCoords } from "../../src/orchestrator/index.ts"
+import {
+  createOrchestrator,
+  type OrchestratorOptions,
+  type PreviewConfig,
+  type RepoCoords,
+} from "../../src/orchestrator/index.ts"
 import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { ProviderAdapter } from "../../src/providers/index.ts"
 import { createJobStore, createLogger, createRunner, openDatabase } from "../../src/server/index.ts"
@@ -101,7 +106,7 @@ function githubState() {
   return { comments, checkRuns, deployments, statuses, permissions, pulls, route, check }
 }
 
-export const repository = { id: 77, name: "shop", owner: { login: "acme" }, full_name: "acme/shop" }
+export const repository = { id: 77, name: "shop", owner: { id: 7, login: "acme" }, full_name: "acme/shop" }
 
 export function pullRequest(
   number: number,
@@ -143,7 +148,8 @@ export function setup(
     configs?: (sha: string) => PreviewConfig | null
     reconcileMs?: number
     reconcileBatch?: number
-    discover?: { installations: () => Promise<number[]>; allowed: (owner: string, name: string) => boolean }
+    discover?: OrchestratorOptions["discover"]
+    discoverRepos?: number
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -178,6 +184,7 @@ export function setup(
     reconcileMs: options.reconcileMs ?? 0,
     ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
     ...(options.discover ? { discover: options.discover } : {}),
+    ...(options.discoverRepos ? { discoverRepos: options.discoverRepos } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),

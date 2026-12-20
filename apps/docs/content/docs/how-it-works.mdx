@@ -73,5 +73,8 @@ When the PR closes (M1): unsubmitted jobs are dropped, running builds finish, th
 
 <Callout title="Coming in M2">
   Reconcile on startup and hourly: open PRs are compared against the database and the provider, missed webhooks are
-  recovered, and apps for closed or 14-day-idle PRs are deleted with their images pruned.
+  recovered, and apps for closed or 14-day-idle PRs are deleted with their images pruned. A PR whose `opened` or
+  `reopened` delivery never arrived is found by listing the open PRs of allowed repos, but only if it changed in the
+  last 24 hours: discovery recovers lost deliveries, it does not backfill. An older open PR gets its preview on its
+  next push.
 </Callout>

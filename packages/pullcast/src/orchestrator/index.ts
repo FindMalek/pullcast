@@ -35,7 +35,7 @@ import type { JobHandler } from "../server/runner.ts"
 import { PayloadError, type PullRequestView, readEvent, readPullRequest } from "./events.ts"
 import { appSpec, previewHost, SpecError } from "./spec.ts"
 import { type AppPatch, type AppRow, createStore, type Flight, type OutboxRow, type PrRow } from "./store.ts"
-import type { AppConfig, Connection, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
+import type { AppConfig, Connection, DiscoveredRepo, OrchestratorOptions, PreviewConfig, RepoCoords } from "./types.ts"
 
 export { PayloadError, type PullRequestView, readEvent } from "./events.ts"
 export { previewHost, SpecError } from "./spec.ts"
@@ -50,6 +50,8 @@ const RECONCILE_READ_MS = 30_000
 const RETIRE_AFTER_MISSES = 3
 /** Pages of 100 read per listing, for an installation's repos and for a repo's open PRs. */
 const DISCOVER_PAGES = 3
+const DISCOVER_CURSOR = "discover_cursor"
+const DISCOVER_WINDOW_MS = 24 * 60 * 60 * 1000
 const BOOT_RECONCILE_MS = 60_000
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
@@ -911,12 +913,23 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
   }
 
-  /** Enqueues the normal `opened` flow for each open PR of an allowed repo that is not stored yet. */
+  /**
+   * Recovers lost deliveries: enqueues the normal `opened` flow for each recently updated open PR of an allowed repo
+   * that is not stored as open. At most `discoverRepos` repos are listed per run, carrying on from the last one.
+   */
   async function discover(signal: AbortSignal): Promise<void> {
     if (!options.discover) return
     const { installations, allowed } = options.discover
+    const since = now() - (options.discoverWindowMs ?? DISCOVER_WINDOW_MS)
+    const parked = (installationId: number) => (limited.get(installationId) ?? 0) > now()
+    const park = (installationId: number, error: GitHubRateLimitError) => {
+      limited.set(installationId, error.retryAt)
+      log.warn("reconcile rate limited", { installation: installationId, retryAt: error.retryAt })
+    }
+
+    const targets: { installationId: number; raw: Record<string, unknown>; repo: DiscoveredRepo }[] = []
     for (const installationId of await installations(signal)) {
-      if ((limited.get(installationId) ?? 0) > now()) continue
+      if (parked(installationId)) continue
       try {
         const repos = await listPages<Record<string, unknown>>(
           installationId,
@@ -925,67 +938,95 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
           signal,
         )
         for (const raw of repos) {
-          const repo = {
-            id: Number(raw.id),
-            owner: String((raw.owner as { login?: unknown } | undefined)?.login),
-            name: String(raw.name),
-          }
-          if (!allowed(repo.owner, repo.name)) continue
-          const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls?state=open`
-          let pulls: Record<string, unknown>[]
-          try {
-            pulls = await listPages<Record<string, unknown>>(installationId, path, (body) => body as [], signal)
-          } catch (error) {
-            // One repo GitHub refuses (gone since the listing, no access) does not hide the installation's others.
-            if (signal.aborted || error instanceof GitHubRateLimitError) throw error
-            log.warn("reconcile could not list pull requests", { repo: repo.id, error: String(error) })
-            continue
-          }
-          for (const pull of pulls) {
-            const number = Number(pull.number)
-            if (store.pr(repo.id, number)) continue
-            log.info("reconcile found a new pull request", { repo: repo.id, pr: number })
-            const payload = {
-              action: "opened",
-              number,
-              pull_request: pull,
-              repository: raw,
-              installation: { id: installationId },
-            }
-            const delivery = `reconcile:${repo.id}:${number}`
-            schedule(delivery, "github.pull_request", { delivery, event: "pull_request", payload }, now())
-          }
+          const repo = discovered(raw)
+          if (repo && allowed(repo)) targets.push({ installationId, raw, repo })
         }
       } catch (error) {
         if (signal.aborted) throw error
-        if (error instanceof GitHubRateLimitError) {
-          limited.set(installationId, error.retryAt)
-          log.warn("reconcile rate limited", { installation: installationId, retryAt: error.retryAt })
-          continue
+        if (error instanceof GitHubRateLimitError) park(installationId, error)
+        else log.warn("reconcile could not list repos", { installation: installationId, error: String(error) })
+      }
+    }
+
+    // In repo id order from where the last run stopped, so every repo is reached however many there are.
+    targets.sort((a, b) => a.repo.id - b.repo.id)
+    const cursor = Number(store.meta(DISCOVER_CURSOR) ?? 0)
+    const next = targets.findIndex((t) => t.repo.id > cursor)
+    const ordered = next < 0 ? targets : [...targets.slice(next), ...targets.slice(0, next)]
+    for (const { installationId, raw, repo } of ordered.slice(0, options.discoverRepos ?? 20)) {
+      store.setMeta(DISCOVER_CURSOR, String(repo.id))
+      if (parked(installationId)) continue
+      const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls?state=open&sort=updated&direction=desc`
+      let pulls: Record<string, unknown>[]
+      try {
+        // Newest first: a page ending before the window has nothing older worth reading.
+        pulls = await listPages<Record<string, unknown>>(
+          installationId,
+          path,
+          (body) => body as [],
+          signal,
+          (page) => {
+            const last = page.at(-1)
+            return last !== undefined && !(Date.parse(String(last.updated_at)) >= since)
+          },
+        )
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (error instanceof GitHubRateLimitError) park(installationId, error)
+        // One repo GitHub refuses (gone since the listing, no access) does not hide the others.
+        else log.warn("reconcile could not list pull requests", { repo: repo.id, error: String(error) })
+        continue
+      }
+      for (const pull of pulls) {
+        const number = Number(pull.number)
+        if (!(Date.parse(String(pull.updated_at)) >= since)) continue
+        // A PR stored as closed but open on GitHub lost its `reopened`.
+        if (store.pr(repo.id, number)?.open === 1) continue
+        log.info("reconcile found a pull request it missed", { repo: repo.id, pr: number })
+        const payload = {
+          action: "opened",
+          number,
+          pull_request: pull,
+          repository: raw,
+          installation: { id: installationId },
         }
-        log.warn("reconcile could not list repos", { installation: installationId, error: String(error) })
+        const delivery = `reconcile:${repo.id}:${number}`
+        schedule(delivery, "github.pull_request", { delivery, event: "pull_request", payload }, now())
       }
     }
   }
 
-  /** Reads up to DISCOVER_PAGES pages; a listing cut short is logged, and the next run reads it again. */
+  function discovered(raw: Record<string, unknown>): DiscoveredRepo | undefined {
+    const owner = raw.owner as { id?: unknown; login?: unknown } | undefined
+    const repo = { id: raw.id, ownerId: owner?.id, owner: owner?.login, name: raw.name }
+    const ids = [repo.id, repo.ownerId].every((v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0)
+    return ids && typeof repo.owner === "string" && typeof repo.name === "string" ? (repo as DiscoveredRepo) : undefined
+  }
+
+  /**
+   * Reads up to DISCOVER_PAGES pages of 100, or until `enough` says so. A listing that may go on is logged only when
+   * one more item exists past the last page.
+   */
   async function listPages<T>(
     installationId: number,
     path: string,
     items: (body: unknown) => T[],
     signal: AbortSignal,
+    enough: (page: T[]) => boolean = () => false,
   ): Promise<T[]> {
+    const sep = path.includes("?") ? "&" : "?"
+    const get = (query: string) =>
+      options
+        .github(installationId, AbortSignal.any([signal, AbortSignal.timeout(RECONCILE_READ_MS)]))
+        .request("GET", `${path}${sep}${query}`)
     const all: T[] = []
     for (let page = 1; page <= DISCOVER_PAGES; page++) {
-      const read = AbortSignal.any([signal, AbortSignal.timeout(RECONCILE_READ_MS)])
-      const sep = path.includes("?") ? "&" : "?"
-      const batch = items(
-        await options.github(installationId, read).request("GET", `${path}${sep}per_page=100&page=${page}`),
-      )
+      const batch = items(await get(`per_page=100&page=${page}`))
       all.push(...batch)
-      if (batch.length < 100) return all
+      if (batch.length < 100 || enough(batch)) return all
     }
-    log.warn("listing cut short", { installation: installationId, path, items: all.length })
+    if (items(await get(`per_page=1&page=${DISCOVER_PAGES * 100 + 1}`)).length > 0)
+      log.warn("listing cut short", { installation: installationId, path, items: all.length })
     return all
   }
 
