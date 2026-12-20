@@ -43,9 +43,15 @@ export interface ConfigLoader {
   load(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<PreviewConfig | null>
 }
 
-/** A zip of the repo at `sha`, symlinks resolved, ready for `ProviderAdapter.deploy`. */
+export interface SourceArchive {
+  /** A zip of the repo at the commit, symlinks resolved, ready for `ProviderAdapter.deploy`. */
+  archive: Uint8Array
+  /** Entries left out (symlinks escaping the repo, special files, unsafe paths), for the build's report. */
+  skipped: string[]
+}
+
 export interface SourceFetcher {
-  fetch(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<Uint8Array>
+  fetch(repo: RepoCoords, sha: string, signal: AbortSignal): Promise<SourceArchive>
 }
 
 /** A provider connection set up by the operator. One connection is one provider server and one build queue. */

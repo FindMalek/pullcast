@@ -130,6 +130,7 @@ export function setup(
     jobTimeoutMs?: number
     maxLiveApps?: number
     lostAfterMs?: number
+    skipped?: string[]
     routes?: ((call: Call) => { status?: number; body?: unknown; headers?: Record<string, string> } | undefined)[]
     connections?: Record<string, { adapter: ProviderAdapter; domain: string; maxLiveApps?: number }>
     probeImpl?: (probe: ProbeHealthOptions) => Promise<ProbeResult>
@@ -173,7 +174,12 @@ export function setup(
         return options.configs ? options.configs(at) : config
       },
     },
-    source: { fetch: async (_repo, at) => new TextEncoder().encode(`zip of ${at}`) },
+    source: {
+      fetch: async (_repo, at) => ({
+        archive: new TextEncoder().encode(`zip of ${at}`),
+        skipped: options.skipped ?? [],
+      }),
+    },
     ...(options.pollMs ? { pollMs: options.pollMs } : {}),
     reconcileMs: options.reconcileMs ?? 0,
     ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),

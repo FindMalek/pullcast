@@ -143,6 +143,9 @@ const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE preview_apps ADD COLUMN fields TEXT;
   `,
+  `
+  ALTER TABLE preview_apps ADD COLUMN notes TEXT;
+  `,
 ]
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {

@@ -1,10 +1,11 @@
-import { escapeText, link, MAX_VALUE_LENGTH, safeUrl } from "./escape.ts"
+import { escapeText, fencedLines, link, MAX_VALUE_LENGTH, safeUrl } from "./escape.ts"
 import { encodeState, MARKER, MAX_APPS } from "./state.ts"
 import type { CommentApp, CommentField, CommentState } from "./types.ts"
 
 // GitHub caps bodies at 65536 characters; bytes plus headroom stays under that however it counts.
 export const MAX_COMMENT_BYTES = 64000
 export const MAX_FIELDS_PER_APP = 20
+export const MAX_NOTES_PER_APP = 10
 
 const MASK = "••••••••"
 
@@ -96,9 +97,18 @@ function fieldsSection(app: CommentApp): string {
   return lines.join("\n")
 }
 
+function notesSection(app: CommentApp): string {
+  const all = app.notes ?? []
+  const shown = all.slice(0, MAX_NOTES_PER_APP)
+  const lines = [`<details>`, `<summary>${escapeText(app.name)}: ${all.length} notes</summary>`, "", fencedLines(shown)]
+  if (all.length > shown.length) lines.push("", `+${all.length - shown.length} more`)
+  lines.push("", "</details>", "")
+  return lines.join("\n")
+}
+
 function embeddedState(state: CommentState, withFields: boolean): CommentState {
   const apps = state.apps.map((app): CommentApp => {
-    const { fields, ...rest } = app
+    const { fields, notes: _notes, ...rest } = app
     if (!withFields || !fields) return rest
     return {
       ...rest,
@@ -119,6 +129,7 @@ function embeddedState(state: CommentState, withFields: boolean): CommentState {
 }
 
 interface Budget {
+  notes: boolean
   rows: number
   fieldSections: number
   state: "full" | "no-fields" | "none"
@@ -168,6 +179,10 @@ function render(state: CommentState, budget: Budget): string {
     )
   }
 
+  if (budget.notes) {
+    for (const app of apps.filter((a) => (a.notes?.length ?? 0) > 0)) parts.push(notesSection(app))
+  }
+
   const withFields = apps.filter((a) => (a.fields?.length ?? 0) > 0)
   for (const app of withFields.slice(0, budget.fieldSections)) parts.push(fieldsSection(app))
   if (budget.fieldSections < withFields.length) {
@@ -184,9 +199,12 @@ function render(state: CommentState, budget: Budget): string {
 function budgets(state: CommentState): Budget[] {
   const rows = Math.min(state.apps.length, MAX_APPS)
   const sections = state.apps.slice(0, rows).filter((a) => (a.fields?.length ?? 0) > 0).length
-  const list: Budget[] = [{ rows, fieldSections: sections, state: "full" }]
-  for (let n = sections; n >= 0; n--) list.push({ rows, fieldSections: n, state: "no-fields" })
-  for (let n = rows; n >= 0; n--) list.push({ rows: n, fieldSections: 0, state: "none" })
+  const list: Budget[] = [
+    { notes: true, rows, fieldSections: sections, state: "full" },
+    { notes: false, rows, fieldSections: sections, state: "full" },
+  ]
+  for (let n = sections; n >= 0; n--) list.push({ notes: false, rows, fieldSections: n, state: "no-fields" })
+  for (let n = rows; n >= 0; n--) list.push({ notes: false, rows: n, fieldSections: 0, state: "none" })
   return list
 }
 
@@ -195,8 +213,8 @@ function fits(body: string): boolean {
 }
 
 /**
- * Renders the sticky PR comment for at most 20 apps. Over the size budget it drops embedded field state, then field
- * sections, then the embedded state, then rows.
+ * Renders the sticky PR comment for at most 20 apps. Over the size budget it drops notes, then embedded field state,
+ * then field sections, then the embedded state, then rows.
  */
 export function renderComment(state: CommentState): string {
   const list = budgets(state)

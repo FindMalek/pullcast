@@ -66,6 +66,8 @@ export interface AppRow {
   failures: number
   /** A row that failed or found the provider busy waits until then before its next step. */
   retry_at: number | null
+  /** Remarks for the comment about the current build, e.g. source entries left out. */
+  notes: string[] | null
   url: string | null
   /** 1 once the provider stopped the app after an unhealthy build, until a build reaches the provider as ready. */
   stopped: number
@@ -75,7 +77,8 @@ export interface AppRow {
   updated_at: number
 }
 
-type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref" | "fields"> & {
+type RawAppRow = Omit<AppRow, "spec" | "flight" | "app_ref" | "fields" | "notes"> & {
+  notes: string | null
   spec: string
   flight: string | null
   app_ref: string | null
@@ -88,6 +91,7 @@ const toApp = (raw: RawAppRow): AppRow => ({
   flight: raw.flight === null ? null : JSON.parse(raw.flight),
   app_ref: raw.app_ref === null ? null : JSON.parse(raw.app_ref),
   fields: raw.fields === null ? null : JSON.parse(raw.fields),
+  notes: raw.notes === null ? null : JSON.parse(raw.notes),
 })
 
 export type AppPatch = Partial<Omit<AppRow, "repo_id" | "pr_number" | "app" | "gen" | "updated_at">>
@@ -109,7 +113,7 @@ export interface GitHubObjects {
   deployment_id: number | null
 }
 
-const JSON_COLUMNS = new Set(["spec", "flight", "app_ref", "fields"])
+const JSON_COLUMNS = new Set(["spec", "flight", "app_ref", "fields", "notes"])
 
 export type Store = ReturnType<typeof createStore>
 

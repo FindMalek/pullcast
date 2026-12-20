@@ -43,6 +43,17 @@ function truncate(input: string, max: number): string {
 }
 
 /**
+ * Untrusted lines as a fenced code block, the one markdown context with no mentions, links or markup. Each line is
+ * cleaned and cut like a table value; the fence outgrows any backtick run inside.
+ */
+export function fencedLines(lines: readonly string[], max = MAX_VALUE_LENGTH): string {
+  const body = lines.map((line) => truncate(clean(line), max)).join("\n")
+  const longest = Math.max(0, ...Array.from(body.matchAll(/`+/g), (match) => match[0].length))
+  const fence = "`".repeat(Math.max(3, longest + 1))
+  return `${fence}text\n${body}\n${fence}`
+}
+
+/**
  * Makes untrusted text inert inside a markdown table cell or heading: no markup, HTML, math,
  * line breaks, mentions, issue references or autolinks.
  */

@@ -539,7 +539,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     resubmit = false,
   ): Promise<"busy" | undefined> {
     const flight: Flight = { id: randomUUID(), sha, submittedAt: now(), uploading: false }
-    if (!store.update(row, { flight, sha, retry_at: null, ...(resubmit ? { resubmitted: 1 } : {}) }, true)) return
+    if (!store.update(row, { flight, sha, retry_at: null, notes: null, ...(resubmit ? { resubmitted: 1 } : {}) }, true))
+      return
     const mine = { ...row, gen: row.gen + 1 }
     const pr = pullRequest(row)
     const adapter = connection.adapter
@@ -563,7 +564,13 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
       const containers = adapter.snapshotContainers
         ? (await adapter.snapshotContainers(ref, signal)).map((c) => c.id)
         : undefined
-      archive = await options.source.fetch(coords(pr), sha, signal)
+      const source = await options.source.fetch(coords(pr), sha, signal)
+      archive = source.archive
+      if (source.skipped.length > 0) {
+        const notes = source.skipped.map((entry) => `left out of the build: ${entry}`)
+        store.updateFlight(row, flight.id, { notes })
+        log.warn("source entries left out", { app: row.app, sha, skipped: source.skipped.slice(0, 50) })
+      }
       signal.throwIfAborted()
       Object.assign(flight, { uploading: true }, containers ? { containers } : {})
       // Past this point the build may exist; a newer target or a later job that reclaimed the app stops this one here.
@@ -1049,6 +1056,7 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (position) app.queuePosition = position
         if (row.skip_reason && row.status === "skipped") app.skipReason = row.skip_reason
         if (row.url) app.url = row.url
+        if (row.notes?.length) app.notes = row.notes
         if (row.stopped && (row.status === "unhealthy" || row.status === "failed")) app.stopped = true
         if (row.fields?.length && (row.status === "ready" || row.status === "hook-failed")) app.fields = row.fields
         return app

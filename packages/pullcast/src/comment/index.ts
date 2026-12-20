@@ -1,4 +1,4 @@
-export { MAX_COMMENT_BYTES, MAX_FIELDS_PER_APP, renderComment } from "./render.ts"
+export { MAX_COMMENT_BYTES, MAX_FIELDS_PER_APP, MAX_NOTES_PER_APP, renderComment } from "./render.ts"
 export { MARKER, MAX_APPS, parseComment } from "./state.ts"
 export { findStickyComment } from "./sticky.ts"
 export type { AppStatus, CommentApp, CommentField, CommentState, IssueComment, SkipReason } from "./types.ts"

@@ -111,6 +111,7 @@ export function createGitHubApp(options: GitHubAppOptions): GitHubApp {
       })
       if (res.ok) return res
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel()
         throw new GitHubRedirectError(res.status, method, path, res.headers.get("location"))
       }
 

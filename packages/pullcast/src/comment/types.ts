@@ -35,6 +35,8 @@ export interface CommentApp {
   fields?: CommentField[]
   /** An app the provider stopped after an unhealthy build, so it serves nothing until a build passes. */
   stopped?: boolean
+  /** Plain-text remarks about the build, e.g. source entries left out; display only, never embedded in the state. */
+  notes?: string[]
 }
 
 export interface CommentState {
