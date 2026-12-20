@@ -63,14 +63,17 @@ async function boot(
     if (url.pathname === "/applications/Iv1.client/token" && init?.method === "DELETE") {
       return new Response(null, { status: 204 })
     }
-    if (url.pathname === "/app/installations") return json([{ id: 1, account: { login: "owner", type: "User" } }])
-    const account = /^\/users\/([^/]+)\/installation$/.exec(url.pathname)?.[1]
-    if (account && ACCOUNT_IDS[account]) return json({ id: 5, account: { id: ACCOUNT_IDS[account], login: account } })
+    if (url.pathname === "/app/installations")
+      return json([
+        { id: 1, account: { login: "owner", id: 7, type: "User" } },
+        ...Object.entries(ACCOUNT_IDS).map(([login, id]) => ({ id: 5, account: { login, id, type: "Organization" } })),
+      ])
     if (url.pathname === "/repos/friend/shop/installation") return json({ id: 6 })
     if (url.pathname === "/app/installations/6/access_tokens" && init?.method === "POST") {
       return json({ token: "ghs_friend", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201)
     }
     if (url.pathname === "/repos/friend/shop") return json({ id: 90, full_name: "friend/shop", owner: { id: 3003 } })
+    if (/^\/repos\/[^/]+\/[^/]+\/installation$/.test(url.pathname)) return json({ message: "Not Found" }, 404)
     return json({ message: "unexpected" }, 500)
   }) as typeof fetch
 
@@ -728,10 +731,14 @@ test("allowlist entries are pinned to GitHub ids when saved, and a renamed one i
   assert.match(html, /<code>acme<\/code><\/td><td>account<\/td><td>1001<\/td>/)
   assert.match(html, /<code>friend\/shop<\/code><\/td><td>repo<\/td><td>90<\/td>/)
 
-  const lookups = () => env.calls.filter((c) => c.url.pathname.endsWith("/installation")).length
+  const lookups = () =>
+    env.calls.filter((c) => c.url.pathname.endsWith("/installation") || c.url.pathname === "/app/installations").length
   const before = lookups()
   assert.equal((await save("acme\nfriend/shop\nevil")).status, 303)
   assert.equal(lookups() - before, 1, "entries already pinned are not looked up again")
+  const unchanged = lookups()
+  assert.equal((await save("acme\nfriend/shop\nevil")).status, 303)
+  assert.equal(lookups(), unchanged, "a save with nothing new asks GitHub nothing")
 
   const renamed = await signedPush(env, "rn-1", { id: 90, name: "store", owner: { login: "friend", id: 3003 } })
   assert.equal(renamed.status, 202, "matched by id under its new name")
@@ -769,4 +776,94 @@ test("a list saved before ids allows nothing and asks to be saved again", async 
     (await signedPush(env, "lg-1", { id: 77, name: "shop", owner: { login: "acme", id: 1001 } })).status,
     202,
   )
+})
+
+test("an org account is pinned from the App's installation list, matched case-insensitively", async (t) => {
+  const env = await boot(t, {}, [
+    (url) =>
+      url.pathname === "/app/installations"
+        ? json([{ id: 12, account: { login: "BigOrg", id: 4004, type: "Organization" } }])
+        : undefined,
+  ])
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "bigorg" }, sameOrigin)).status, 303)
+  assert.match(
+    await (await env.get("/admin", session)).text(),
+    /<code>bigorg<\/code><\/td><td>account<\/td><td>4004<\/td>/,
+  )
+  assert.ok(!env.calls.some((c) => c.url.pathname.startsWith("/users/")), "no per-account route")
+})
+
+test("a GitHub failure during a lookup says try again, keeps what was typed, and lookups time out", async (t) => {
+  const signals: (AbortSignal | null | undefined)[] = []
+  const env = await boot(t, {}, [
+    (url, init) => {
+      if (url.pathname === "/repos/acme/flaky/installation") return json({ message: "Bad Gateway" }, 502)
+      if (url.pathname === "/repos/acme/limited/installation") return json({ message: "rate limited" }, 403)
+      if (url.pathname === "/repos/acme/moved/installation")
+        return new Response(null, { status: 301, headers: { location: "https://api.github.com/x" } })
+      if (url.pathname.startsWith("/repos/friend/shop") || url.pathname.startsWith("/app/installations/6"))
+        signals.push(init?.signal)
+      return undefined
+    },
+  ])
+  const { csrf, sameOrigin } = await adminSession(env)
+  const save = async (allow: string) => (await env.post("/admin/allowlist", { csrf, allow }, sameOrigin)).text()
+  for (const repo of ["acme/flaky", "acme/limited", "acme/moved"]) {
+    const html = await save(`acme\n${repo}`)
+    assert.match(html, /GitHub didn't answer, try again/, repo)
+    assert.match(html, new RegExp(`<textarea name="allow" rows="6">acme\n${repo}</textarea>`), repo)
+  }
+  const missing = await save("acme/nowhere")
+  assert.match(missing, /Could not find <code>acme\/nowhere<\/code>/)
+  assert.match(missing, /<textarea name="allow" rows="6">acme\/nowhere<\/textarea>/)
+  const secret = await env.post("/admin/secrets", { csrf, repo: "acme/flaky", name: "X", value: "v" }, sameOrigin)
+  assert.match(await secret.text(), /GitHub didn't answer, try again/)
+
+  assert.equal((await save("friend/shop")).includes("<textarea"), false, "saved, so a redirect")
+  assert.ok(signals.length >= 2, "token exchange and repo read both seen")
+  assert.ok(
+    signals.every((s) => s instanceof AbortSignal),
+    "every installation request can time out",
+  )
+})
+
+test("a listed name that now has another id says to remove and re-add it", async (t) => {
+  const env = await boot(t)
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "friend/shop\nacme" }, sameOrigin)).status, 303)
+  assert.equal(
+    (await signedPush(env, "re-1", { id: 91, name: "shop", owner: { login: "friend", id: 3003 } })).status,
+    204,
+  )
+  assert.equal((await signedPush(env, "re-2", { id: 95, name: "x", owner: { login: "acme", id: 2002 } })).status, 204)
+  const html = await (await env.get("/admin", session)).text()
+  assert.match(
+    html,
+    /<code>friend\/shop<\/code><\/td><td>repo<\/td><td>90<\/td><td>id changed, remove and re-add<\/td>/,
+  )
+  assert.match(html, /<code>acme<\/code><\/td><td>account<\/td><td>1001<\/td><td>id changed, remove and re-add<\/td>/)
+})
+
+test("at most 20 new entries per save, and entries already saved don't count", async (t) => {
+  const orgs = (n: number, from = 0) => Array.from({ length: n }, (_, i) => `org${from + i}`)
+  const env = await boot(t, {}, [
+    (url) =>
+      url.pathname === "/app/installations"
+        ? json(orgs(41).map((login, i) => ({ id: 100 + i, account: { login, id: 5000 + i, type: "Organization" } })))
+        : undefined,
+  ])
+  const { csrf, sameOrigin } = await adminSession(env)
+  const save = (names: string[]) => env.post("/admin/allowlist", { csrf, allow: names.join("\n") }, sameOrigin)
+  assert.match(await (await save(orgs(21))).text(), /at most 20 new entries/)
+  assert.equal((await save(orgs(20))).status, 303)
+  assert.equal((await save([...orgs(20), ...orgs(20, 20)])).status, 303)
+})
+
+test("a repo allowed by its own entry can hold secrets", async (t) => {
+  const env = await boot(t)
+  const { csrf, sameOrigin } = await adminSession(env)
+  assert.equal((await env.post("/admin/allowlist", { csrf, allow: "friend/shop" }, sameOrigin)).status, 303)
+  const set = await env.post("/admin/secrets", { csrf, repo: "friend/shop", name: "DB_URL", value: "v" }, sameOrigin)
+  assert.equal(set.headers.get("location"), "/admin?saved=secret")
 })

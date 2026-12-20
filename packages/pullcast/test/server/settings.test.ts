@@ -106,3 +106,19 @@ test("clearing the server id removes it", () => {
   saveSettings(secrets, { serverId: null })
   assert.equal(readSettings(secrets).serverId, undefined)
 })
+
+test("an account entry never matches a repo id, and a repo entry never matches an owner id", () => {
+  const account = { entries: [{ kind: "account" as const, id: 90, name: "acme" }], legacy: [] }
+  const repo = { entries: [{ kind: "repo" as const, id: 1001, name: "acme/shop" }], legacy: [] }
+  assert.ok(!isRepoAllowed(account, { id: 90, ownerId: 5, owner: "x", name: "y" }))
+  assert.ok(!isRepoAllowed(repo, { id: 5, ownerId: 1001, owner: "x", name: "y" }))
+})
+
+test("a rename back to the saved name clears the renamed note", () => {
+  const db = openDatabase(":memory:")
+  const allow = { entries: [{ kind: "repo" as const, id: 90, name: "friend/shop" }], legacy: [] }
+  checkRepo(db, allow, { id: 90, ownerId: 3003, owner: "friend", name: "store" })
+  assert.deepEqual(readSeenNames(db), { "repo:90": "friend/store" })
+  checkRepo(db, allow, { id: 90, ownerId: 3003, owner: "Friend", name: "Shop" })
+  assert.deepEqual(readSeenNames(db), {})
+})

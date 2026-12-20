@@ -200,16 +200,47 @@ export function clearRefused(db: DatabaseSync): void {
 
 const SEEN_KEY = "allow_seen_names"
 
-/** Records the name GitHub now uses for an allowed entry, when it differs from the saved one. */
+const writeMeta = (db: DatabaseSync, key: string, value: unknown) =>
+  db
+    .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .run(key, JSON.stringify(value))
+
+/** Records the name GitHub now uses for an allowed entry, or forgets it once the entry goes by its saved name again. */
 export function recordSeenName(db: DatabaseSync, entry: AllowEntry, current: string): void {
   const seen = readSeenNames(db)
   const key = `${entry.kind}:${entry.id}`
-  if (seen[key] === current) return
-  seen[key] = current
-  db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(
-    SEEN_KEY,
-    JSON.stringify(seen),
-  )
+  const next = current === entry.name ? undefined : current
+  if (seen[key] === next) return
+  if (next === undefined) delete seen[key]
+  else seen[key] = next
+  writeMeta(db, SEEN_KEY, seen)
+}
+
+const ID_CHANGED_KEY = "allow_id_changed"
+
+/** Entries whose saved name now belongs to another GitHub id, as a recreated repo or account would. */
+export function readIdChanges(db: DatabaseSync): Set<string> {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(ID_CHANGED_KEY) as { value: unknown } | undefined
+  return new Set(row ? (JSON.parse(String(row.value)) as string[]) : [])
+}
+
+export function clearIdChanges(db: DatabaseSync): void {
+  db.prepare("DELETE FROM meta WHERE key = ?").run(ID_CHANGED_KEY)
+}
+
+function recordIdChange(db: DatabaseSync, allow: Allowlist, repo: RepoRef): void {
+  const owner = repo.owner.toLowerCase()
+  const full = `${owner}/${repo.name.toLowerCase()}`
+  const changed = readIdChanges(db)
+  const size = changed.size
+  for (const e of allow.entries) {
+    const other =
+      e.kind === "repo"
+        ? e.name === full && repo.id !== undefined && repo.id !== e.id
+        : e.name === owner && repo.ownerId !== undefined && repo.ownerId !== e.id
+    if (other) changed.add(`${e.kind}:${e.id}`)
+  }
+  if (changed.size !== size) writeMeta(db, ID_CHANGED_KEY, [...changed])
 }
 
 export function readSeenNames(db: DatabaseSync): Record<string, string> {
@@ -220,8 +251,11 @@ export function readSeenNames(db: DatabaseSync): Record<string, string> {
 /** The gate the webhook route uses: match by id, and note when an allowed entry now goes by another name. */
 export function checkRepo(db: DatabaseSync, allow: Allowlist, repo: RepoRef): boolean {
   const entry = allowedBy(allow, repo)
-  if (!entry) return false
+  if (!entry) {
+    recordIdChange(db, allow, repo)
+    return false
+  }
   const current = (entry.kind === "repo" ? `${repo.owner}/${repo.name}` : repo.owner).toLowerCase()
-  if (current !== entry.name) recordSeenName(db, entry, current)
+  recordSeenName(db, entry, current)
   return true
 }
