@@ -1,6 +1,6 @@
 import { isRefusedHeader } from "../net/headers.ts"
 import { type ConfigValue, FunctionMarker, PluginCall } from "./markers.ts"
-import { checkTemplate, type TemplateRules, type TemplateScope } from "./template.ts"
+import { checkTemplate, hookPathProblem, type TemplateRules, type TemplateScope } from "./template.ts"
 
 /**
  * Validates what `evaluateConfig` read from `pullcast.config.ts` into a `PreviewConfig`. Every problem is reported
@@ -108,7 +108,7 @@ const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 const REPO_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._@+/-]{1,256}$/
 /** Same-authority paths: one leading `/`, never `//` or `/\\`, which `new URL(path, base)` reads as another host. */
-const HEALTH_PATH = /^\/(?![/\\])[A-Za-z0-9._~/-]{0,255}$/
+export const HEALTH_PATH = /^\/(?![/\\])[A-Za-z0-9._~/-]{0,255}$/
 const PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
 const MEMORY = /^(\d{1,6})([mg])$/i
 const REQUEST =
@@ -445,7 +445,7 @@ function hooksConfig(c: Checker, v: ConfigValue | undefined, path: string, apps:
     const request = c.match(h.request, at(p, "request"), REQUEST, '"<METHOD> /path", e.g. "POST /api/dev/seed"')
     const parsed = request === undefined ? null : REQUEST.exec(request)
     if (parsed) {
-      const problem = checkTemplate(parsed[2]!, rules)
+      const problem = checkTemplate(parsed[2]!, rules) ?? hookPathProblem(parsed[2]!)
       if (problem) c.fail(at(p, "request"), problem)
     }
     const headers: Record<string, HeaderValue> = Object.create(null)

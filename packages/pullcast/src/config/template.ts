@@ -108,3 +108,53 @@ function fill(key: string, ctx: TemplateContext): string {
   }
   throw new Error(`{{${key}}} is not a known template`)
 }
+
+/**
+ * What is wrong with a hook's `request` path outside its templates, or undefined. A `%` or `%X` right before a template
+ * would join the filled value into a percent escape, and a lone `{` or `}` would be escaped by the URL parser. Dot
+ * segments, encoded separators included, are checked on the filled path by `renderHookUrl`.
+ */
+export function hookPathProblem(path: string): string | undefined {
+  if (path.includes("#")) return "can't carry a fragment"
+  if (/%[0-9A-Fa-f]?\{\{/.test(path)) return "has a % right before a {{...}} template"
+  if (/[{}]/.test(path.replace(PLACEHOLDER, SENTINEL))) return "has a { or } outside a {{...}} template"
+  return undefined
+}
+
+/**
+ * Servers that decode `%2F` and `%5C` before routing read them as separators, so a `..` between them, from a filled
+ * value like `a/../b` or from the path itself, climbs a level there even though the URL parser leaves it alone.
+ */
+function hasDotComponent(pathname: string): boolean {
+  return pathname.split(/\/|%2f|%5c/i).some((part) => {
+    const dots = part.replace(/%2e/gi, ".")
+    return dots === "." || dots === ".."
+  })
+}
+
+/**
+ * Builds a hook's URL from its `request` path on this app's preview host (`ctx.url`, which must be `https://<host>`).
+ * Each filled value is encoded as one URI component, so a branch like `a/%2e%2e/b#x` stays inside its segment and
+ * can't add segments, a query or a fragment. Throws when the URL would leave the preview host, carry a fragment, or
+ * have its path rewritten by the parser (a `.` or `..` segment).
+ */
+export function renderHookUrl(path: string, ctx: TemplateContext): URL {
+  const base = new URL(ctx.url)
+  if (base.protocol !== "https:" || base.pathname !== "/" || base.username || base.password || base.search || base.hash)
+    throw new Error("a preview URL for hooks must be https://<host> with no path or credentials")
+  const problem = hookPathProblem(path)
+  if (problem) throw new Error(`a hook path ${problem}`)
+  let rendered: string
+  try {
+    rendered = path.replace(PLACEHOLDER, (_match, raw: string) => encodeURIComponent(fill(raw.trim(), ctx)))
+  } catch (error) {
+    if (error instanceof URIError) throw new Error("a filled hook path value is not valid Unicode", { cause: error })
+    throw error
+  }
+  const url = new URL(rendered, base)
+  if (url.origin !== base.origin) throw new Error("a hook request must stay on the preview host")
+  if (url.hash) throw new Error("a hook path can't carry a fragment")
+  if (url.pathname !== rendered.split("?")[0] || hasDotComponent(url.pathname))
+    throw new Error("a hook path has a dot segment")
+  return url
+}

@@ -14,7 +14,7 @@ Pullcast gives every pull request a Vercel-style preview comment on a self-hoste
 
 ## Goals (MVP)
 
-1. A self-hosted server (one Docker image) that registers its own GitHub App from a manifest and reacts to `pull_request`, `issue_comment`, `installation` webhooks.
+1. A self-hosted server (one Docker image) that registers its own GitHub App from a manifest and reacts to `pull_request`, `issue_comment`, `repository`, `installation` webhooks.
 2. Apps from a pnpm / turborepo workspace, deployed through a provider adapter: Dokploy first, Coolify second.
 3. One sticky PR comment, updated in place: status row per app, stable PR URL, a "previous deploys" fold, log links; immutable per-commit URLs in M3.
 4. A check run and a GitHub deployment per app; inactive and provider resources deleted on PR close.
@@ -160,7 +160,7 @@ M1: one provider app per PR per app, redeployed in place; the stable URL serves 
 - Cost caps per server: 20 live preview apps, 1 build in flight, `memory` per app (default 512 MB), drafts and bot PRs skipped by default, 14-day idle sweep with image prune (global on Dokploy, so only on a dedicated preview server).
 - Previews are same-site with the server: `__Host-` host-only cookies for session and OAuth state, non-GET and API requests rejected unless `Sec-Fetch-Site: same-origin` (Origin check when the header is absent); exempt: the webhook endpoint (HMAC), the OAuth callback (`state`), and GET navigations to admin pages and signed log links opened from GitHub; CSRF tokens on mutations, no CORS. Docs recommend a separate registrable domain for previews; on the-keep sharing `findmalek.engineer` is an accepted personal-lab risk.
 - At rest: App key, webhook secret, provider keys, repo secrets encrypted with `PULLCAST_SECRET_KEY` (32 bytes, base64; AES-256-GCM). Without it, first boot generates a 0600 `secret.key` in the data dir; a wrong key, or a missing one once encrypted data exists, refuses to start.
-- App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, installation, installation_repositories.
+- App permissions: checks write, deployments write, pull requests write, issues write, contents read, metadata read. Events: pull_request, issue_comment, repository (publicized/privatized), installation, installation_repositories.
 
 ## Repo layout
 
