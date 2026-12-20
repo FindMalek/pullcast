@@ -99,3 +99,30 @@ test("parseAppName rejects foreign names and aliases", () => {
     assert.equal(parseAppName(name), null, name)
   }
 })
+
+test("without ids on submit, status finds the newest deploy since the submit and reports its id", async () => {
+  let clock = 1000
+  const fake = new FakeProvider({ idOnSubmit: false, now: () => clock })
+  const app = await fake.ensureApp(spec())
+  const first = await fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array([1]) })
+  fake.drain()
+  clock += 10
+  const second = await fake.deploy(app, { sha: "b".repeat(40), archive: FAKE_FAILING_ARCHIVE })
+  assert.equal(first.id, undefined)
+  assert.equal(second.id, undefined)
+  assert.deepEqual(await fake.status(second), { state: "queued", id: fake.deploys[1]!.id })
+  fake.drain()
+  assert.equal((await fake.status(second)).state, "failed")
+  assert.equal((await fake.status({ ...first, id: fake.deploys[0]!.id })).state, "ready")
+})
+
+test("a lost job never builds, reports lost, and does not hold up teardown", async () => {
+  const fake = new FakeProvider()
+  const app = await fake.ensureApp(spec())
+  const deploy = await fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array([1]) })
+  fake.lose(deploy.id!)
+  assert.equal(fake.advance(), false)
+  assert.equal((await fake.status(deploy)).state, "lost")
+  await fake.teardown(app)
+  assert.equal(fake.apps.size, 0)
+})

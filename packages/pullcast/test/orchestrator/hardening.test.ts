@@ -450,6 +450,46 @@ test("a provider build of another commit than submitted fails", async () => {
   assert.match(row(h), /\| Failed \|/)
 })
 
+test("a provider that returns no deployment id on submit still reaches ready, push after push", async () => {
+  const fake = new FakeProvider({ idOnSubmit: false })
+  const h = setup({ provider: fake })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+  assert.equal(h.gh.check("web", sha(2))?.conclusion, "success")
+  assert.deepEqual(
+    fake.deploys.map((d) => `${d.sha.slice(-1)}:${d.state}`),
+    ["1:ready", "2:ready"],
+  )
+})
+
+test("a queued job the fake loses is waited out, then resubmitted once and built", async () => {
+  const fake = new FakeProvider()
+  const h = setup({ provider: fake, lostAfterMs: 60_000 })
+  h.pr("opened", 12, sha(1))
+  const opened = h.clock.now
+  await h.run(3)
+  assert.equal(fake.deploys.length, 1)
+  fake.lose(fake.deploys[0]!.id)
+  await h.advance(opened + 30_000 - h.clock.now)
+  assert.equal(fake.deploys.length, 1, "resubmitted before the lost wait ran out")
+  await h.advance(120_000)
+  assert.deepEqual(
+    fake.deploys.map((d) => `${d.sha.slice(-1)}:${d.state}`),
+    ["1:lost", "1:queued"],
+  )
+  fake.drain()
+  await h.run()
+  assert.match(row(h), /\| Ready \|/)
+})
+
 test("a lost build is resubmitted only once", async () => {
   const fake = new FakeProvider()
   const provider = override(fake, {
