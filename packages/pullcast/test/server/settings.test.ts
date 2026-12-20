@@ -3,7 +3,17 @@ import { randomBytes } from "node:crypto"
 import { test } from "node:test"
 import { openDatabase } from "../../src/server/db.ts"
 import { createSecretStore } from "../../src/server/secrets.ts"
-import { isRepoAllowed, parseAllowlist, parseDomain, repoSecret, setRepoSecret } from "../../src/server/settings.ts"
+import {
+  deleteRepoSecret,
+  isRepoAllowed,
+  parseAllowlist,
+  parseDomain,
+  readRepoNames,
+  readSettings,
+  repoSecret,
+  saveSettings,
+  setRepoSecret,
+} from "../../src/server/settings.ts"
 
 test("the allowlist takes owners and owner/repo, refuses anything else, and an empty one allows nothing", () => {
   const parsed = parseAllowlist("Acme\nfriend/Shop, friend/shop\n\n")
@@ -13,6 +23,8 @@ test("the allowlist takes owners and owner/repo, refuses anything else, and an e
   assert.ok(isRepoAllowed(parsed.allow, "Friend", "SHOP"))
   assert.ok(!isRepoAllowed(parsed.allow, "friend", "other"))
   assert.ok(!isRepoAllowed({ accounts: [], repos: [] }, "acme", "shop"))
+  assert.equal(parseAllowlist(Array.from({ length: 501 }, (_, i) => `org${i}`).join("\n")).ok, false, "over 500")
+  assert.equal(parseAllowlist(Array.from({ length: 500 }, (_, i) => `org${i}`).join("\n")).ok, true)
   for (const bad of ["a/b/c", "-acme", "acme/..", "ac me", "acme/", "acme/sh op", "<script>"]) {
     assert.equal(parseAllowlist(bad).ok, false, bad)
   }
@@ -20,7 +32,10 @@ test("the allowlist takes owners and owner/repo, refuses anything else, and an e
 
 test("the preview domain must be a plain hostname", () => {
   assert.equal(parseDomain(" Preview.Example.com. "), "preview.example.com")
+  assert.equal(parseDomain(`${"a".repeat(63)}.example.com`), `${"a".repeat(63)}.example.com`)
   for (const bad of [
+    `${"a".repeat(64)}.example.com`,
+    `${"a.".repeat(100)}com`,
     "localhost",
     "https://x.example.com",
     "*.example.com",
@@ -40,4 +55,17 @@ test("repo secrets live under repo:<id>, the scope config and log masking read",
   assert.equal(repoSecret(secrets, 77, "DB_URL"), "postgres://x")
   assert.equal(repoSecret(secrets, 78, "DB_URL"), undefined)
   assert.deepEqual(secrets.names("repo:77"), ["DB_URL"])
+  assert.equal(deleteRepoSecret(secrets, 77, "DB_URL"), true)
+  assert.equal(deleteRepoSecret(secrets, 77, "DB_URL"), false)
+  assert.deepEqual(readRepoNames(secrets), {}, "the repo name goes with its last secret")
+  secrets.set("repo:77", "not-a-name", "x")
+  assert.equal(repoSecret(secrets, 77, "not-a-name"), undefined, "only names a config can reference")
+})
+
+test("clearing the server id removes it", () => {
+  const secrets = createSecretStore(openDatabase(":memory:"), randomBytes(32))
+  saveSettings(secrets, { serverId: "srv_1" })
+  assert.equal(readSettings(secrets).serverId, "srv_1")
+  saveSettings(secrets, { serverId: null })
+  assert.equal(readSettings(secrets).serverId, undefined)
 })

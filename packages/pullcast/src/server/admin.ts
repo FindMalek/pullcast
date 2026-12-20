@@ -7,11 +7,15 @@ import { isForbiddenAddress, type SafeFetchOptions, type SafeFetchResponse, safe
 import type { Logger } from "./log.ts"
 import type { SecretStore } from "./secrets.ts"
 import {
+  clearRefused,
+  deleteRepoSecret,
   isRepoAllowed,
+  isRepoName,
   MAX_SECRET_BYTES,
   parseAllowlist,
   parseDomain,
   parseServerId,
+  readRefused,
   readRepoNames,
   readSettings,
   repoScope,
@@ -170,6 +174,9 @@ export function mountAdmin(app: Hono, options: AdminOptions): void {
     const current = session(c)
     if (!current) return page("Sign in required", `<p><a href="/admin">Sign in</a> first.</p>`, 401)
     const form = await readForm(c.req.raw)
+    if (form === "too_large") {
+      return page("Too large", "<p>The form is too large. Secret values are limited to 8 KB.</p>", 413)
+    }
     if (!form || !safeEqual(form.get("csrf") ?? undefined, current.csrf)) {
       log.warn("admin request refused: bad csrf token", { path: c.req.path, login: current.login })
       return page("Request refused", "<p>The form expired. Reload the admin page and try again.</p>", 403)
@@ -358,7 +365,8 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     if (!current) {
       return page("Pullcast admin", `<p><a href="/auth/login">Sign in with GitHub</a> as the App owner.</p>`)
     }
-    const saved = NOTICES[c.req.query("saved") ?? ""]
+    const key = c.req.query("saved") ?? ""
+    const saved = Object.hasOwn(NOTICES, key) ? NOTICES[key] : undefined
     const notice = saved ? `<p class="ok">${escapeHtml(saved)}</p>` : ""
     return dashboard(config, current, notice)
   })
@@ -450,6 +458,21 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
 
   type Installation = { id: number; account?: { login?: string; type?: string }; repository_selection?: string }
 
+  /** The next page, undefined on the last one, null when the link points anywhere but api.github.com. */
+  function nextPage(link: string | null): string | undefined | null {
+    for (const part of (link ?? "").split(",")) {
+      const match = /^\s*<([^>]*)>\s*;\s*rel="next"\s*$/.exec(part)
+      if (!match) continue
+      try {
+        const url = new URL(match[1]!)
+        return url.origin === GITHUB_API && !url.username && !url.password ? url.href : null
+      } catch {
+        return null
+      }
+    }
+    return undefined
+  }
+
   /** Follows `Link: rel="next"` on api.github.com only, up to a page cap. */
   async function listInstallations(config: AppConfig): Promise<{ items: Installation[]; complete: boolean }> {
     const items: Installation[] = []
@@ -459,8 +482,9 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
       const body = await res.json().catch(() => undefined)
       if (res.status !== 200 || !Array.isArray(body)) throw new Error(`GitHub answered ${res.status}`)
       items.push(...(body as Installation[]))
-      const next = /<([^>]+)>\s*;\s*rel="next"/.exec(res.headers.get("link") ?? "")?.[1]
-      url = next && new URL(next).origin === GITHUB_API ? next : undefined
+      const next = nextPage(res.headers.get("link"))
+      if (next === null) return { items, complete: false }
+      url = next
     }
     return { items, complete: url === undefined }
   }
@@ -482,6 +506,13 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
     const repo = await app.installation(installation.id).request<{ id?: unknown; full_name?: unknown }>("GET", path)
     if (typeof repo.id !== "number" || typeof repo.full_name !== "string") throw new Error("GitHub sent no repo id")
     return { id: repo.id, fullName: repo.full_name }
+  }
+
+  function refusedHint(): string {
+    const refused = readRefused(db)
+    if (refused.count === 0) return ""
+    const repos = refused.repos.map((r) => `<code>${escapeHtml(r)}</code>`).join(", ")
+    return `<p class="err">${refused.count} event${refused.count === 1 ? "" : "s"} dropped (repo not allowed)${repos ? `, latest from ${repos}` : ""}. Add the repo below, then redeliver the event from the App's advanced settings on GitHub, push a commit, or comment <code>/pullcast deploy</code> on the pull request.</p>`
   }
 
   function settingsSections(csrf: string): string {
@@ -507,6 +538,7 @@ ${jobRows ? `<table><tr><th>#</th><th>Kind</th><th>Status</th><th>Tries</th><th>
 <button type="submit">Save</button>
 </form>
 <h2>Allowed repos</h2>
+${refusedHint()}
 <p class="note">Only these build previews. One per line: <code>owner</code> for every repo of an account, or <code>owner/repo</code>. Empty allows nothing.</p>
 <form method="post" action="/admin/allowlist">${csrf}
 <label>Allowed <textarea name="allow" rows="6">${escapeHtml(allow)}</textarea></label>
@@ -563,6 +595,7 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
       return dashboard(config, checked.session, `<p class="err">Not an owner or owner/repo: ${bad}.</p>`)
     }
     saveSettings(secrets, { allow: parsed.allow })
+    clearRefused(db)
     log.info("allowed repos saved", {
       login: checked.session.login,
       accounts: parsed.allow.accounts.length,
@@ -580,7 +613,7 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     const name = (checked.form.get("name") ?? "").trim()
     const value = checked.form.get("value") ?? ""
     const fail = (message: string) => dashboard(config, checked.session, `<p class="err">${message}</p>`)
-    if (!owner || !repo || rest.length > 0) return fail("Give the repo as owner/repo.")
+    if (!owner || !repo || rest.length > 0 || !isRepoName(owner, repo)) return fail("Give the repo as owner/repo.")
     if (!isRepoAllowed(readSettings(secrets).allow, owner, repo))
       return fail("Add the repo to the allowed repos first.")
     if (!SECRET_NAME.test(name)) return fail("Secret names use letters, digits and _, and do not start with a digit.")
@@ -602,12 +635,15 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
     if (!config) return notSetUp()
     const checked = await mutation(c)
     if (checked instanceof Response) return checked
-    const repoId = Number(checked.form.get("repoId"))
+    const rawId = checked.form.get("repoId") ?? ""
+    const repoId = /^[1-9][0-9]{0,15}$/.test(rawId) ? Number(rawId) : 0
     const name = checked.form.get("name") ?? ""
     if (!Number.isSafeInteger(repoId) || repoId <= 0 || !SECRET_NAME.test(name)) {
       return dashboard(config, checked.session, `<p class="err">Unknown secret.</p>`)
     }
-    secrets.delete(repoScope(repoId), name)
+    if (!deleteRepoSecret(secrets, repoId, name)) {
+      return dashboard(config, checked.session, `<p class="err">That secret was not found.</p>`)
+    }
     log.info("repo secret deleted", { login: checked.session.login, repoId, name })
     return redirect("/admin?saved=secret-deleted")
   })

@@ -60,7 +60,7 @@ Install the App from its GitHub page on the repos you want previews for. A repo 
 
 ## Add your repos to the allowlist in /admin
 
-Under **Allowed repos** in `/admin`, list each repo (`owner/repo`) or whole account (`owner`) that may build previews. The list starts empty and an empty list allows nothing, so until a repo is listed its pull requests get no preview. Then add any repo secrets your config references with `{ secret }`.
+Under **Allowed repos** in `/admin`, list each repo (`owner/repo`) or whole account (`owner`) that may build previews. The list starts empty and an empty list allows nothing, so until a repo is listed its pull requests get no preview. A pull request opened before its repo was listed starts once you redeliver the event from the App's advanced settings on GitHub, push a commit, or comment `/pullcast deploy`. Then add any repo secrets your config references with `{ secret }`.
 
 </Step>
 <Step>

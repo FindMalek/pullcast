@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto"
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
@@ -395,7 +395,12 @@ async function adminSession(env: Awaited<ReturnType<typeof boot>>) {
 }
 
 const githubRepo: Route = (url, init) => {
-  if (url.pathname === "/repos/acme/shop/installation") return json({ id: 5 })
+  if (/^\/repos\/acme\/(shop|tagged)\/installation$/.test(url.pathname)) return json({ id: 5 })
+  if (url.pathname === "/repos/acme/tagged") return json({ id: 78, full_name: "acme/<i>tagged</i>" })
+  if (url.pathname === "/repos/acme/stringy/installation") return json({ id: 5 })
+  if (url.pathname === "/repos/acme/stringy") return json({ id: "80", full_name: "acme/stringy" })
+  if (url.pathname === "/repos/acme/weird/installation") return json({ id: "5" })
+  if (url.pathname === "/repos/acme/weird") return json({ id: 79, full_name: "acme/weird" })
   if (url.pathname === "/app/installations/5/access_tokens" && init?.method === "POST") {
     return json({ token: "ghs_installation", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201)
   }
@@ -472,6 +477,7 @@ test("repo secrets are encrypted, keyed by repo id, write-only, and only for all
   const html = await (await env.get("/admin", session)).text()
   assert.match(html, /<td>acme\/shop<\/td><td><code>DB_URL<\/code><\/td><td>set<\/td>/)
   assert.ok(!html.includes("very-secret-pw"), "the value is never rendered")
+  assert.ok(!env.lines.join("\n").includes("very-secret-pw"), "the value is never logged")
 
   await env.close()
   const db = new DatabaseSync(join(env.dataDir, "pullcast.db"))
@@ -544,4 +550,140 @@ test("the sign-in token is revoked even when reading the user fails", async (t) 
   assert.ok(res.status >= 500)
   const revoke = env.calls.find((c) => c.url.pathname === "/applications/Iv1.client/token")
   assert.deepEqual(JSON.parse(String(revoke?.init?.body)), { access_token: "token-for-broken" })
+})
+
+const installationsPage = (from: number, count: number) =>
+  Array.from({ length: count }, (_, i) => ({
+    id: from + i,
+    account: { login: `org${from + i}`, type: "Organization" },
+  }))
+
+test("installation paging follows only api.github.com next links, up to 20 pages", async (t) => {
+  let link = ""
+  const env = await boot(t, {}, [
+    (url) => {
+      if (url.pathname !== "/app/installations") return undefined
+      if (url.hostname !== "api.github.com") return json({ message: "followed a foreign link" }, 500)
+      const page = Number(url.searchParams.get("page") ?? "1")
+      return new Response(JSON.stringify(installationsPage(page * 1000, 1)), {
+        headers: { "content-type": "application/json", link: link.replaceAll("{next}", String(page + 1)) },
+      })
+    },
+  ])
+  const { session } = await adminSession(env)
+  const installationCalls = () => env.calls.filter((c) => c.url.pathname === "/app/installations")
+  const render = async (value: string) => {
+    link = value
+    env.calls.length = 0
+    return (await env.get("/admin", session)).text()
+  }
+
+  for (const hostile of [
+    "https://evil.test/app/installations?page={next}",
+    "https://api.github.com@evil.test/app/installations?page={next}",
+    "https://user:pw@api.github.com/app/installations?page={next}",
+    "https://api.github.com:8443/app/installations?page={next}",
+    "https://api.github.com.evil.test/app/installations?page={next}",
+    "http://api.github.com/app/installations?page={next}",
+    "//evil.test/app/installations?page={next}",
+    "/app/installations?page={next}",
+  ]) {
+    const html = await render(`<${hostile}>; rel="next"`)
+    assert.equal(installationCalls().length, 1, hostile)
+    assert.match(html, /<td>org1000<\/td>/, `${hostile}: the first page still shows`)
+    assert.match(html, /Showing the first 1 installations/, hostile)
+  }
+
+  const prevOnly = await render('<https://api.github.com/app/installations?page={next}>; rel="prev"')
+  assert.equal(installationCalls().length, 1)
+  assert.doesNotMatch(prevOnly, /Showing the first/)
+
+  const endless = await render('<https://api.github.com/app/installations?per_page=100&page={next}>; rel="next"')
+  assert.equal(installationCalls().length, 20)
+  assert.match(endless, /<td>org20000<\/td>/)
+  assert.match(endless, /Showing the first 20 installations/)
+})
+
+test("an unknown saved notice shows nothing, not the object prototype", async (t) => {
+  const env = await boot(t)
+  const { session } = await adminSession(env)
+  for (const key of ["constructor", "__proto__", "toString"]) {
+    const html = await (await env.get(`/admin?saved=${key}`, session)).text()
+    assert.doesNotMatch(html, /class="ok"|native code|object Object/, key)
+  }
+})
+
+test("secret values up to 8 KB of any characters fit, longer ones get a clear error", async (t) => {
+  const env = await boot(t, {}, [githubRepo])
+  const { csrf, sameOrigin } = await adminSession(env)
+  await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)
+  const set = (value: string) => env.post("/admin/secrets", { csrf, repo: "acme/shop", name: "BIG", value }, sameOrigin)
+  assert.equal((await set("é".repeat(4096))).status, 303, "8192 bytes")
+  assert.match(await (await set("é".repeat(4097))).text(), /1 byte to 8 KB/)
+  const huge = await set("x".repeat(100 * 1024))
+  assert.equal(huge.status, 413)
+  assert.match(await huge.text(), /limited to 8 KB/)
+})
+
+test("repo names, delete ids and GitHub's repo name are all checked before use", async (t) => {
+  const env = await boot(t, {}, [githubRepo])
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  await env.post("/admin/allowlist", { csrf, allow: "acme" }, sameOrigin)
+  const set = (repo: string) => env.post("/admin/secrets", { csrf, repo, name: "TOKEN", value: "v-123456" }, sameOrigin)
+  for (const repo of ["acme/..", "acme/.", "acme/a b", "acme/a?b"]) {
+    assert.match(await (await set(repo)).text(), /Give the repo as owner\/repo/, repo)
+  }
+  assert.equal(env.calls.filter((c) => c.url.pathname.startsWith("/repos/")).length, 0)
+
+  assert.equal((await set("acme/tagged")).status, 303)
+  const html = await (await env.get("/admin", session)).text()
+  assert.ok(!html.includes("<i>"), "GitHub's full name is escaped")
+  assert.match(html, /acme\/&#60;i&#62;tagged/)
+
+  const del = (repoId: string) =>
+    env.post("/admin/secrets/delete", { csrf, repoId, name: "TOKEN" }, sameOrigin).then((r) => r.text())
+  for (const id of ["0x4e", "1e2", " 78", "78.0", "-78"]) assert.match(await del(id), /Unknown secret/, id)
+  assert.match(
+    await (await env.post("/admin/secrets/delete", { csrf, repoId: "78", name: "not a name" }, sameOrigin)).text(),
+    /Unknown secret/,
+  )
+  assert.match(await (await set("acme/weird")).text(), /Is the App installed/, "a non-numeric installation id")
+  assert.match(await (await set("acme/stringy")).text(), /Is the App installed/, "a non-numeric repo id")
+  const lookups = env.calls.filter((c) => c.url.pathname.endsWith("/installation"))
+  assert.ok(
+    lookups.length > 0 && lookups.every((c) => c.init?.redirect === "manual"),
+    "GitHub redirects are not followed",
+  )
+  assert.equal((await env.post("/admin/secrets/delete", { csrf, repoId: "78", name: "TOKEN" }, sameOrigin)).status, 303)
+  assert.match(await del("78"), /was not found/)
+  assert.doesNotMatch(
+    await (await env.get("/admin", session)).text(),
+    /tagged/,
+    "the repo is forgotten with its last secret",
+  )
+})
+
+test("admin says how many events the allowlist dropped, until the list changes", async (t) => {
+  const env = await boot(t)
+  const { csrf, session, sameOrigin } = await adminSession(env)
+  const body = JSON.stringify({
+    action: "opened",
+    number: 3,
+    repository: { id: 9, name: "shop", owner: { login: "evil" } },
+  })
+  const res = await fetch(`${env.base}/webhooks/github`, {
+    method: "POST",
+    body,
+    headers: {
+      "x-github-event": "pull_request",
+      "x-github-delivery": "drop-1",
+      "x-hub-signature-256": `sha256=${createHmac("sha256", CONVERSION.webhook_secret).update(body).digest("hex")}`,
+    },
+  })
+  assert.equal(res.status, 204)
+  const html = await (await env.get("/admin", session)).text()
+  assert.match(html, /1 event dropped \(repo not allowed\), latest from <code>evil\/shop<\/code>/)
+  assert.match(html, /redeliver/)
+  await env.post("/admin/allowlist", { csrf, allow: "evil" }, sameOrigin)
+  assert.doesNotMatch(await (await env.get("/admin", session)).text(), /dropped \(repo not allowed\)/)
 })

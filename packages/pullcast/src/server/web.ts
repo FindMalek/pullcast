@@ -112,7 +112,8 @@ export function isSameOrigin(request: Request, expectedOrigin: string): boolean 
   return request.headers.get("origin") === expectedOrigin
 }
 
-const MAX_FORM_BYTES = 16 * 1024
+/** Room for an 8 KB secret of any characters once URL-encoded (up to 9 bytes per character), plus the other fields. */
+export const MAX_FORM_BYTES = 80 * 1024
 
 export async function readCapped(request: Request, max: number): Promise<Uint8Array | undefined> {
   const declared = request.headers.get("content-length")
@@ -134,8 +135,8 @@ export async function readCapped(request: Request, max: number): Promise<Uint8Ar
   return Buffer.concat(chunks)
 }
 
-export async function readForm(request: Request): Promise<URLSearchParams | undefined> {
+export async function readForm(request: Request): Promise<URLSearchParams | "too_large" | undefined> {
   if (!request.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded")) return undefined
   const body = await readCapped(request, MAX_FORM_BYTES)
-  return body ? new URLSearchParams(Buffer.from(body).toString("utf8")) : undefined
+  return body ? new URLSearchParams(Buffer.from(body).toString("utf8")) : "too_large"
 }

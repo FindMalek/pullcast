@@ -258,3 +258,84 @@ test("secure headers also land on responses with immutable headers", async () =>
   assert.equal(res.status, 302)
   assert.equal(res.headers.get("x-content-type-options"), "nosniff")
 })
+
+test("only removals pass the allowlist ungated; every other installation event must name an allowed repo", async () => {
+  const { app, jobCount } = setup({ isRepoAllowed: () => false })
+  const removed = {
+    action: "removed",
+    repository_selection: "selected",
+    repositories_added: [],
+    repositories_removed: [{ id: 2, name: "one", full_name: "evil/one" }],
+  }
+  const deleted = { action: "deleted", repositories: [{ id: 2, name: "one", full_name: "evil/one" }] }
+  assert.equal((await deliver(app, "installation_repositories", removed, { "x-github-delivery": "r-1" })).status, 202)
+  assert.equal((await deliver(app, "installation", deleted, { "x-github-delivery": "r-2" })).status, 202)
+  assert.equal(jobCount(), 2)
+
+  const others: [string, unknown][] = [
+    ["installation", { action: "unsuspend", repositories: [{ full_name: "evil/one" }] }],
+    ["installation", { action: "new_permissions_accepted" }],
+    ["installation", { action: "suspend" }],
+    ["installation_target", { action: "renamed" }],
+    ["installation_repositories", { action: "added", repositories_added: [{ full_name: "acme/shop/evil" }] }],
+  ]
+  for (const [i, [event, payload]] of others.entries()) {
+    assert.equal((await deliver(app, event, payload, { "x-github-delivery": `o-${i}` })).status, 204, event)
+  }
+  assert.equal(jobCount(), 2)
+})
+
+test("a /pullcast deploy comment on a repo outside the allowlist is dropped", async () => {
+  const { app, jobCount } = setup({ isRepoAllowed: (owner) => owner === "acme" })
+  const comment = (owner: string) => ({
+    action: "created",
+    issue: { number: 4, pull_request: {} },
+    comment: { body: "/pullcast deploy" },
+    repository: { id: 1, name: "shop", owner: { login: owner } },
+  })
+  assert.equal((await deliver(app, "issue_comment", comment("evil"), { "x-github-delivery": "c-1" })).status, 204)
+  assert.equal(jobCount(), 0)
+  assert.equal((await deliver(app, "issue_comment", comment("acme"), { "x-github-delivery": "c-2" })).status, 202)
+})
+
+test("refused repos are pruned from an installation that also adds allowed ones", async () => {
+  const { app, jobs } = setup({ isRepoAllowed: (owner, name) => `${owner}/${name}` === "acme/shop" })
+  const created = { action: "created", repositories: [{ full_name: "evil/secret" }, { full_name: "acme/shop" }] }
+  assert.equal((await deliver(app, "installation", created)).status, 202)
+  const job = jobs.claim("w", 1000)!
+  assert.deepEqual((job.payload as { payload: { repositories: unknown } }).payload.repositories, [
+    { full_name: "acme/shop" },
+  ])
+})
+
+test("a refused delivery is not recorded, so redelivering it after allowlisting the repo works", async () => {
+  let allowed = false
+  const refused: string[][] = []
+  const db = openDatabase(":memory:")
+  const jobs = createJobStore(db)
+  const app = createApp({
+    db,
+    jobs,
+    log: createLogger(() => {}),
+    webhookSecret: () => SECRET,
+    isRepoAllowed: () => allowed,
+    onRefused: (_event, repos) => refused.push(repos),
+  })
+  const pr = { ...opened, repository: { id: 1, name: "shop", owner: { login: "acme" } } }
+  assert.equal((await deliver(app, "pull_request", pr)).status, 204)
+  assert.deepEqual(refused, [["acme/shop"]])
+  allowed = true
+  assert.equal((await deliver(app, "pull_request", pr)).status, 202)
+  assert.equal((await deliver(app, "pull_request", pr)).status, 200, "a second redelivery is a duplicate")
+})
+
+test("an unsuspend or new permissions event that names an allowed repo goes through", async () => {
+  const { app, jobCount } = setup({ isRepoAllowed: (owner, name) => `${owner}/${name}` === "acme/shop" })
+  for (const [i, action] of ["unsuspend", "new_permissions_accepted"].entries()) {
+    const payload = { action, repositories: [{ full_name: "acme/shop" }] }
+    assert.equal((await deliver(app, "installation", payload, { "x-github-delivery": `u-${i}` })).status, 202, action)
+  }
+  const nested = { action: "added", repositories_added: [{ full_name: "acme/shop/evil" }] }
+  assert.equal((await deliver(app, "installation_repositories", nested, { "x-github-delivery": "u-9" })).status, 204)
+  assert.equal(jobCount(), 2)
+})

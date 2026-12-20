@@ -24,7 +24,7 @@ The manifest points the webhook at `<server>/webhooks/github`, the setup redirec
 
 ## Installing
 
-Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The provider connection's allowlist decides which installations and repos may deploy at all.
+Install the App on the repos you want previews for. Installing on every repo is safe: a repo without `pullcast.config.ts` gets nothing. The allowlist on `/admin` decides which repos may deploy at all: events from any other repo are dropped, and the list starts empty. If a pull request was opened before its repo was listed, redeliver the event from the App's advanced settings on GitHub, push a commit, or comment `/pullcast deploy`.
 
 ## Owner sign-in
 
