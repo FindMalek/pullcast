@@ -9,7 +9,7 @@ export function verifySignature(secret: string, body: Uint8Array, header: string
   return timingSafeEqual(expected, Buffer.from(header))
 }
 
-const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review"])
+const PR_ACTIONS = new Set(["opened", "synchronize", "reopened", "closed", "ready_for_review", "converted_to_draft"])
 const DEPLOY_COMMAND = /^\/pullcast deploy(\s|$)/
 
 type Payload = Record<string, unknown>
@@ -45,11 +45,15 @@ function listedRepo(value: unknown, ownerId: number | undefined): RepoRef | unde
   return { ...(id ? { id } : {}), ...(ownerId ? { ownerId } : {}), owner, name }
 }
 
-/** Events that only take access away. They pass ungated, so cleanup runs for every repo; nothing else does. */
+/**
+ * Events that only take access away or close a PR. They pass ungated, so cleanup runs for every repo, one taken off
+ * the allowlist included; nothing else does.
+ */
 export function isRemoval(event: string, payload: Payload): boolean {
   return (
     (event === "installation" && payload.action === "deleted") ||
-    (event === "installation_repositories" && payload.action === "removed")
+    (event === "installation_repositories" && payload.action === "removed") ||
+    (event === "pull_request" && payload.action === "closed")
   )
 }
 

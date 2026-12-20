@@ -29,19 +29,21 @@ function toApp(value: unknown): CommentApp | null {
   if (!isRecord(value) || typeof value.name !== "string" || value.name === "") return null
   const status = APP_STATUSES.find((s) => s === value.status)
   if (!status) return null
-  const { queuePosition, skipReason, url, logsUrl, updatedAt, fields } = value
+  const { queuePosition, skipReason, url, logsUrl, updatedAt, fields, stopped } = value
   if (queuePosition !== undefined && !(Number.isSafeInteger(queuePosition) && (queuePosition as number) > 0)) {
     return null
   }
   const reason = SKIP_REASONS.find((r) => r === skipReason)
   if (skipReason !== undefined && !reason) return null
   if (!optionalString(url) || !optionalString(logsUrl) || !optionalString(updatedAt)) return null
+  if (stopped !== undefined && typeof stopped !== "boolean") return null
   const app: CommentApp = { name: value.name, status }
   if (queuePosition !== undefined) app.queuePosition = queuePosition as number
   if (reason) app.skipReason = reason
   if (url !== undefined) app.url = url
   if (logsUrl !== undefined) app.logsUrl = logsUrl
   if (updatedAt !== undefined) app.updatedAt = updatedAt
+  if (stopped) app.stopped = true
   if (fields !== undefined) {
     if (!Array.isArray(fields) || fields.length > MAX_FIELDS) return null
     const parsed = fields.map(toField)
