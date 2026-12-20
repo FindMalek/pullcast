@@ -411,6 +411,47 @@ test("a lost build of a commit the pr moved past is not resubmitted", async () =
   )
 })
 
+test("the sticky comment id is kept, so updates skip the comment scan until the comment is deleted", async () => {
+  const h = setup()
+  const scans = () =>
+    h.apiCalls().filter((call) => call.method === "GET" && call.url.includes("/issues/12/comments")).length
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  assert.match(h.comment(), /\| web \| Ready \|/)
+  assert.equal(scans(), 1)
+
+  h.gh.comments.length = 0
+  h.pr("synchronize", 12, sha(2))
+  await h.run()
+  assert.equal(scans(), 2)
+  assert.equal(h.gh.comments.length, 1)
+  assert.match(h.comment(), /\| web \|/)
+})
+
+test("a pr whose file list reaches GitHub's 3000-file cap is built even if every listed path is skipped", async () => {
+  const pages: string[] = []
+  const h = setup({
+    configs: () => ({ ...config, skip: { paths: ["docs/**"] } }),
+    routes: [
+      (call) => {
+        const files = /\/pulls\/12\/files\?(.*)$/.exec(call.url)
+        if (!files) return undefined
+        const page = Number(new URLSearchParams(files[1]).get("page") ?? 1)
+        pages.push(String(page))
+        const body = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }))
+        const next = `<https://api.github.com/repos/acme/shop/pulls/12/files?per_page=100&page=${page + 1}>; rel="next"`
+        return page < 30 ? { body, headers: { link: next } } : { body }
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.equal(pages.length, 30)
+  assert.equal(h.gh.check("web", sha(1))?.status, "in_progress")
+})
+
 test("a pr converted to draft is skipped again", async () => {
   const h = setup()
   h.pr("opened", 12, sha(1))

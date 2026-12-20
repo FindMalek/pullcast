@@ -179,10 +179,14 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   // webhooks
 
   async function pathsOnly(client: GitHubClient, pr: PullRequestView, patterns: readonly string[]): Promise<boolean> {
-    const files = await client.paginate<{ filename: string }>(
+    // GitHub lists at most 3000 files; an incomplete list can't prove every change is in the skipped paths.
+    const { items: files, complete } = await client.paginate<{ filename: string }>(
       `/repos/${encodeURIComponent(pr.repo.owner)}/${encodeURIComponent(pr.repo.name)}/pulls/${pr.number}/files`,
+      { maxPages: 30, maxItems: 3000 },
     )
-    return files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    return (
+      complete && files.length > 0 && files.every((f) => patterns.some((pattern) => matchesGlob(f.filename, pattern)))
+    )
   }
 
   async function skipFor(
@@ -1057,12 +1061,16 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
         if (row.fields?.length && (row.status === "ready" || row.status === "hook-failed")) app.fields = row.fields
         return app
       })
-      await upsertComment<IssueComment>(client, {
+      const comment = await upsertComment<IssueComment>(client, {
         repo,
         pr: number,
         body: renderComment({ version: 1, sha: pr.head_sha, branch: pr.branch, apps }),
         findSticky: (comments) => findStickyComment(comments, client.appId),
+        knownId: pr.comment_id,
       })
+      if (!comment) {
+        log.warn("sticky comment not in the first comment pages; not posting another", { repo: repoId, pr: number })
+      } else if (comment.id !== pr.comment_id) store.saveCommentId(repoId, number, comment.id)
     }
     return unsent
   }

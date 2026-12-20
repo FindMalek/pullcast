@@ -286,7 +286,7 @@ test("the loader reads the config at a sha, and a repo without one gets null", a
           if (body instanceof Error) throw body
           return body as T
         },
-        paginate: async () => [],
+        paginate: async () => ({ items: [], complete: true }),
       }),
     })
   const repo = { owner: "o", name: "r", installationId: 1 }
@@ -440,7 +440,7 @@ test("the loader returns null only for a missing config file, not other not-foun
         request: async () => {
           throw error
         },
-        paginate: async () => [],
+        paginate: async () => ({ items: [], complete: true }),
       }),
     }).load({ owner: "o", name: "r", installationId: 1 }, sha, new AbortController().signal)
   assert.equal(await load(new GitHubNotFoundError(404, "GET", contents, "Not Found")), null)

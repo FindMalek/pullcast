@@ -204,3 +204,117 @@ test("untrusted detail and urls cannot inject markdown, and descriptions keep su
   await setDeploymentStatus(client, { repo, deploymentId: 1, status: "failed", description: `${"a".repeat(139)}😀` })
   assert.equal((apiCalls().at(-1)!.body as { description: string }).description, "a".repeat(139))
 })
+
+const MARK = "<!-- pullcast -->"
+const mine = (comments: readonly IssueComment[]) =>
+  comments.find((c) => c.performed_via_github_app?.id === 4242 && c.body?.startsWith(MARK)) ?? null
+
+/** One PR's comments on GitHub; ids 31 (ours) and 32 (a human's) exist, `endless` links comment pages forever. */
+function commentsOn(options: { endless?: boolean; status?: Record<number, number> } = {}) {
+  const comments = new Map<number, IssueComment>([
+    [31, { id: 31, body: `${MARK} a`, performed_via_github_app: { id: 4242 } }],
+    [32, { id: 32, body: "lgtm", performed_via_github_app: null }],
+  ])
+  return fakeGitHub([
+    (call) => {
+      const byId = /\/issues\/comments\/(\d+)$/.exec(call.url)
+      if (byId) {
+        const id = Number(byId[1])
+        const status = options.status?.[id]
+        if (status && call.method === "GET") return { status, body: { message: "nope" } }
+        const comment = comments.get(id)
+        if (!comment) return { status: 404, body: { message: "Not Found" } }
+        if (call.method === "PATCH") comment.body = (call.body as { body: string }).body
+        return { body: comment }
+      }
+      if (call.method === "GET" && call.url.includes("/issues/12/comments")) {
+        if (!options.endless) return { body: [...comments.values()] }
+        return { body: [], headers: { link: `<${API}/issues/12/comments?page=2>; rel="next"` } }
+      }
+      if (call.method === "POST") return { status: 201, body: { id: 40 } }
+      return undefined
+    },
+  ])
+}
+
+test("a known sticky comment is read and patched only when its body changed", async () => {
+  const { client, apiCalls } = commentsOn()
+  const same = await upsertComment(client, { repo, pr: 12, body: `${MARK} a`, findSticky: mine, knownId: 31 })
+  assert.deepEqual(same, { id: 31, created: false })
+  assert.deepEqual(
+    apiCalls().map((c) => c.method),
+    ["GET"],
+  )
+  await upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId: 31 })
+  assert.deepEqual(
+    apiCalls().map((c) => c.method),
+    ["GET", "GET", "PATCH"],
+  )
+})
+
+test("a cached id that is gone, forbidden or not our sticky falls back to the scan", async () => {
+  for (const [knownId, status] of [
+    [99, undefined],
+    [31, 403],
+    [32, undefined],
+  ] as const) {
+    const { client, apiCalls } = commentsOn(status ? { status: { [knownId]: status } } : {})
+    const result = await upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId })
+    assert.deepEqual(result, { id: 31, created: false }, `known ${knownId}`)
+    const patches = apiCalls().filter((c) => c.method === "PATCH")
+    assert.deepEqual(
+      patches.map((c) => c.url),
+      [`${API}/issues/comments/31`],
+    )
+  }
+})
+
+test("a scan that hits its page cap without finding the sticky posts nothing", async () => {
+  const { client, apiCalls } = commentsOn({ endless: true })
+  assert.equal(await upsertComment(client, { repo, pr: 12, body: `${MARK} b`, findSticky: mine, knownId: 99 }), null)
+  assert.equal(apiCalls().filter((c) => c.method === "GET").length, 31)
+  assert.equal(apiCalls().filter((c) => c.method === "POST").length, 0)
+})
+
+const summaryOf = (call: { body: unknown } | undefined) =>
+  (call!.body as { output: { summary: string } }).output.summary
+
+test("backtick runs in a detail cannot grow the fence or close it early", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  const detail = `${"`".repeat(300)}\n[x](https://evil.example) @maintainer\n${"`".repeat(70_000)}\nend`
+  await upsertCheckRun(client, { repo, sha: "s", app: "web", status: "failed", checkRunId: 1, detail })
+  const summary = summaryOf(apiCalls()[0])
+  const lines = summary.split("\n")
+  const fence = lines.find((line) => line.endsWith("text"))!.slice(0, -4)
+  assert.ok(fence.length <= 9, String(fence.length))
+  assert.equal(lines.at(-1), fence)
+  const inside = lines.slice(lines.indexOf(`${fence}text`) + 1, -1)
+  assert.ok(inside.includes("[x](https://evil.example) @maintainer"))
+  assert.ok(inside.every((line) => !line.includes(fence)))
+  assert.ok(Buffer.byteLength(summary) <= 65_535)
+})
+
+test("a 260-backtick line, or a run split by zero-width characters, still gets a fence of at most 9", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  for (const detail of ["`".repeat(260), `${"`````\u200b".repeat(60)}\n@maintainer`]) {
+    await upsertCheckRun(client, { repo, sha: "s", app: "web", status: "failed", checkRunId: 1, detail })
+    const lines = summaryOf(apiCalls().at(-1)).split("\n")
+    const fence = lines.find((line) => line.endsWith("text"))!.slice(0, -4)
+    assert.ok(fence.length <= 9, `fence ${fence.length}`)
+    assert.equal(lines.at(-1), fence)
+    assert.ok(lines.slice(lines.indexOf(`${fence}text`) + 1, -1).every((line) => !line.includes(fence)))
+  }
+})
+
+test("a huge failure detail is cut by bytes so the check run summary stays under GitHub's limit", async () => {
+  const { client, apiCalls } = fakeGitHub([() => ({ body: { id: 1 } })])
+  for (const char of ["x", "é", "語", "😀"]) {
+    const detail = char.repeat(70_000)
+    await upsertCheckRun(client, { repo, sha: "s", app: "web", status: "failed", checkRunId: 1, detail })
+    const summary = summaryOf(apiCalls().at(-1))
+    assert.ok(Buffer.byteLength(summary) <= 65_535, `${char}: ${Buffer.byteLength(summary)}`)
+    assert.ok(Buffer.byteLength(summary) > 65_400, `${char} kept as much as fits`)
+    assert.ok(summary.trimEnd().endsWith("```"), `${char} fence closes`)
+    assert.ok(!summary.includes("\uFFFD"))
+  }
+})
