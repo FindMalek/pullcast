@@ -1020,6 +1020,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   }
 
   async function onVisibility(repo: RepoCoords, signal: AbortSignal): Promise<void> {
+    // Links go first, so a GitHub that keeps failing leaves a repo gone public closed rather than open.
+    store.setRepoPrivate(repo.id, false)
     const client = options.github(repo.installationId, signal)
     const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
     const current = await client.request<{ id?: unknown; private?: unknown }>("GET", path)
