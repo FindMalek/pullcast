@@ -141,6 +141,9 @@ const MIGRATIONS: readonly string[] = [
   `,
   "ALTER TABLE preview_apps ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;",
   `
+  ALTER TABLE preview_apps ADD COLUMN fields TEXT;
+  `,
+  `
   ALTER TABLE pull_requests ADD COLUMN comment_id INTEGER;
   `,
 ]
