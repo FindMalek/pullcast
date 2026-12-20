@@ -14,7 +14,7 @@ import { createLogger, type Logger } from "./log.ts"
 import { createPruner } from "./prune.ts"
 import { createRunner, type JobHandler, type Runner } from "./runner.ts"
 import { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
-import { isRepoAllowed, readSettings, recordRefused } from "./settings.ts"
+import { checkRepo, readSettings, recordRefused } from "./settings.ts"
 import { ensureSetupToken, instanceId, isConfigured, mountSetup, readAppConfig, removeSetupToken } from "./setup.ts"
 import { parsePublicUrl, requestOrigin } from "./web.ts"
 
@@ -25,7 +25,15 @@ export { createLogger, type Logger } from "./log.ts"
 export { createPruner, PRUNE_JOB, type Pruner } from "./prune.ts"
 export { createRunner, type JobHandler, type Runner } from "./runner.ts"
 export { createSecretStore, hasEncryptedData, loadSecretKey, type SecretStore } from "./secrets.ts"
-export { type Allowlist, isRepoAllowed, readSettings, repoScope, repoSecret, type Settings } from "./settings.ts"
+export {
+  type Allowlist,
+  isRepoAllowed,
+  type RepoRef,
+  readSettings,
+  repoScope,
+  repoSecret,
+  type Settings,
+} from "./settings.ts"
 
 export interface ServeOptions {
   dataDir: string
@@ -142,8 +150,8 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
       log,
       webhookSecret: () => secrets.get("app", "webhook_secret") ?? (env.PULLCAST_WEBHOOK_SECRET || undefined),
       onEnqueue: () => runner?.wake(),
-      isRepoAllowed: (owner, name) => isRepoAllowed(readSettings(secrets).allow, owner, name),
-      onRefused: (_event, repos) => recordRefused(db, repos),
+      isRepoAllowed: (repo) => checkRepo(db, readSettings(secrets).allow, repo),
+      onRefused: (_event, repos, delivery) => recordRefused(db, repos, delivery),
       publicOrigin: (request) => envPublicUrl ?? readAppConfig(secrets)?.publicUrl ?? requestOrigin(request),
       routes: (routes) => {
         mountSetup(routes, {
