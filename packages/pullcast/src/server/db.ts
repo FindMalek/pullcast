@@ -160,6 +160,8 @@ export function openDatabase(path: string): DatabaseSync {
   }
   const db = new DatabaseSync(path, { timeout: 5000 })
   try {
+    // Takes effect on a new file; an older one switches at its first VACUUM (see the log store's prune).
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL")
     db.exec("PRAGMA journal_mode = WAL")
     db.exec("PRAGMA foreign_keys = ON")
     db.exec("PRAGMA synchronous = NORMAL")

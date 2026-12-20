@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { DatabaseSync } from "node:sqlite"
+import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import vm from "node:vm"
@@ -63,9 +63,10 @@ function setup(
     limits?: Partial<typeof LOG_LIMITS>
     trustedProxies?: number
     adapter?: (fake: FakeLog) => (name: string) => ProviderAdapter | undefined
+    db?: DatabaseSync
   } = {},
 ) {
-  const db = openDatabase(":memory:")
+  const db = options.db ?? openDatabase(":memory:")
   const clock = { now: T0 }
   const provider = new FakeLog()
   const secrets = options.secrets ?? {}
@@ -391,6 +392,55 @@ test("logs older than the retention are pruned", async () => {
   h.clock.now = T0 + LINK_LIFETIME_MS + 1
   assert.equal(h.service.prune(), 1)
   assert.equal((h.db.prepare("SELECT count(*) AS n FROM build_log_lines").get() as { n: number }).n, 0)
+})
+
+test("past the total cap the oldest builds are pruned first", async () => {
+  const line = "x".repeat(100)
+  const perBuild = 10 * (line.length + 64)
+  const h = setup({ limits: { bytesTotal: 2 * perBuild } })
+  h.provider.push(Array.from({ length: 10 }, () => line).join("\n"))
+  for (const [i, app] of ["web", "api", "docs"].entries()) {
+    h.clock.now = T0 + i
+    h.build(app)
+  }
+  await tick(5)
+  assert.equal(h.service.prune(), 1)
+  const left = h.db.prepare("SELECT app FROM build_logs ORDER BY created_at").all() as { app: string }[]
+  assert.deepEqual(
+    left.map((r) => r.app),
+    ["api", "docs"],
+  )
+  assert.equal(h.service.prune(), 0)
+})
+
+test("pruning gives the freed pages back", async () => {
+  const h = setup()
+  h.build("web")
+  h.provider.push(...Array.from({ length: 2000 }, (_, i) => `line ${i} ${"y".repeat(200)}\n`))
+  await tick(5)
+  h.clock.now = T0 + LINK_LIFETIME_MS + 1
+  assert.equal(h.service.prune(), 1)
+  assert.equal((h.db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count, 0)
+})
+
+test("a database made before auto_vacuum gets one VACUUM at its first prune", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pullcast-vacuum-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, "pullcast.db")
+  const old = new DatabaseSync(file)
+  old.exec("CREATE TABLE legacy (a)")
+  old.close()
+  const db = openDatabase(file)
+  t.after(() => db.close())
+  const mode = () => (db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum
+  assert.equal(mode(), 0)
+  const h = setup({ db })
+  h.build("web")
+  h.provider.push("old\n")
+  await tick()
+  h.clock.now = T0 + LINK_LIFETIME_MS + 1
+  assert.equal(h.service.prune(), 1)
+  assert.equal(mode(), 2)
 })
 
 test("a log collector that cannot start still serves the stream and frees its slots", async () => {

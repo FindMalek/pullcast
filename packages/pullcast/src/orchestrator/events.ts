@@ -79,6 +79,7 @@ export function readPullRequest(repo: RepoCoords, value: unknown): PullRequestVi
 export type OrchestratorEvent =
   | { kind: "pull_request"; pr: PullRequestView }
   | { kind: "deploy_command"; repo: RepoCoords; number: number; login: string }
+  | { kind: "visibility"; repoId: number; private: boolean }
   | { kind: "ignore"; reason: string }
 
 const OPEN_ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft"])
@@ -107,6 +108,17 @@ export function readEvent(event: string, value: unknown): OrchestratorEvent {
       repo: repoCoords(payload),
       number: id(issue.number, "issue.number"),
       login: str(obj(comment.user, "comment.user").login, "comment.user.login", LOGIN),
+    }
+  }
+  if (event === "repository") {
+    const action = str(payload.action, "action")
+    if (action !== "publicized" && action !== "privatized") return { kind: "ignore", reason: `action ${action}` }
+    const repository = obj(payload.repository, "repository")
+    return {
+      kind: "visibility",
+      repoId: id(repository.id, "repository.id"),
+      // A privatized event that doesn't also say private is read as public, which only takes log links away.
+      private: action === "privatized" && repository.private === true,
     }
   }
   return { kind: "ignore", reason: `event ${event}` }

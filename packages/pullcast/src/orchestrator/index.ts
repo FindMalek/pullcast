@@ -754,6 +754,10 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     }
     if (event.kind === "ignore") return
     if (event.kind === "deploy_command") return onDeployCommand(event.repo, event.number, event.login, signal)
+    if (event.kind === "visibility") {
+      store.setRepoPrivate(event.repoId, event.private)
+      return
+    }
     // Deliveries arrive out of order, so the payload only says which PR changed; its current state comes from GitHub.
     return onPullRequest(await currentPullRequest(event.pr.repo, event.pr.number, signal), signal)
   }

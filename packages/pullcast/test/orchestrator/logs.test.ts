@@ -5,7 +5,7 @@ import { FakeProvider } from "../../src/providers/fake/index.ts"
 import type { AppRef, DeployRef, SourceRef } from "../../src/providers/index.ts"
 import { createLogger } from "../../src/server/log.ts"
 import { createLogService } from "../../src/server/logs/service.ts"
-import { config, setup, sha } from "./harness.ts"
+import { config, repository, setup, sha } from "./harness.ts"
 
 const realLogs = (db: Parameters<typeof createLogService>[0]["db"], provider: unknown, now: () => number) =>
   createLogService({
@@ -107,4 +107,34 @@ test("a build whose id only shows up in its status is handed to the log service 
   await h.run()
   await h.run()
   assert.deepEqual(started, [undefined, fake.deploys[0]?.id])
+})
+
+test("a repo going public takes the log links of all its PRs away at once, and going private brings them back", async () => {
+  const h = setup({ private: true, logs: realLogs })
+  h.pr("opened", 12, sha(1))
+  h.pr("opened", 13, sha(2))
+  await h.run()
+  const privateFlags = () =>
+    (
+      h.db.prepare("SELECT private FROM pull_requests WHERE repo_id = 77 ORDER BY pr_number").all() as {
+        private: number
+      }[]
+    ).map((r) => r.private)
+  assert.deepEqual(privateFlags(), [1, 1])
+  const visibility = (action: string, isPrivate?: boolean) =>
+    h.deliver("repository", {
+      action,
+      repository: { ...repository, ...(isPrivate === undefined ? {} : { private: isPrivate }) },
+      installation: { id: 5 },
+    })
+  visibility("publicized", false)
+  await h.run()
+  assert.deepEqual(privateFlags(), [0, 0])
+  visibility("privatized", true)
+  await h.run()
+  assert.deepEqual(privateFlags(), [1, 1])
+  visibility("publicized", false)
+  visibility("privatized")
+  await h.run()
+  assert.deepEqual(privateFlags(), [0, 0], "a privatized event that doesn't say private opens nothing")
 })

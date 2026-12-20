@@ -141,6 +141,10 @@ export function createStore(db: DatabaseSync, now: () => number) {
         now(),
       )
     },
+    /** Log links follow the repo's visibility, so every PR of the repo takes the new value at once. */
+    setRepoPrivate(repoId: number, isPrivate: boolean): void {
+      run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
+    },
     app(repoId: number, pr: number, app: string): AppRow | undefined {
       const raw = one<RawAppRow>(
         "SELECT * FROM preview_apps WHERE repo_id = ? AND pr_number = ? AND app = ?",
