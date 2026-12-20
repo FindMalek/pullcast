@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { test } from "node:test"
+import { subjectProblem } from "./check-pr.mjs"
 
 const checkPr = (body) =>
   spawnSync(process.execPath, [new URL("./check-pr.mjs", import.meta.url).pathname], {
@@ -35,4 +36,10 @@ test("a body that only talks about coderabbit's summary passes", () => {
     "closes #45\n\nturns off the coderabbit high level summary so it stops appending to pr descriptions.",
   )
   assert.equal(run.status, 0, run.stderr)
+})
+
+test("github's squash suffix doesn't count as a subject word", () => {
+  assert.equal(subjectProblem("test(fake): no-id deploys and lost jobs (#135)"), null)
+  assert.match(subjectProblem("fix(ci): one two three four five six (#1)"), /6 words/)
+  assert.match(subjectProblem("fix(ci): one two three four five (#1) six"), /7 words/)
 })
