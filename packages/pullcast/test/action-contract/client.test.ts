@@ -230,7 +230,7 @@ test("every request to the server carries a timeout", async () => {
     requestTimeoutMs: 20,
   })
   await assert.rejects(client.preview(TARGET), { name: "TimeoutError" })
-  await assert.rejects(client.postResults(RESULTS), { name: "TimeoutError" })
+  await assert.rejects(client.postResults(RESULTS, { timeoutMs: 0 }), { name: "TimeoutError" })
 })
 
 test("preview polling rides out a 5xx or a dropped connection", async () => {
@@ -310,4 +310,71 @@ test("a body over the request cap is refused before it is sent", async () => {
     return true
   })
   assert.equal(calls(), 0)
+})
+
+test("posting results rides out a 5xx or a dropped connection, but a contract refusal is final", async () => {
+  const flaky = scripted([
+    new Response("bad gateway", { status: 502 }),
+    new TypeError("fetch failed"),
+    Response.json({ accepted: true, apps: ["web"] }),
+  ])
+  assert.deepEqual(await flaky.client.postResults(RESULTS), { accepted: true, apps: ["web"] })
+  assert.equal(flaky.calls(), 3)
+  const replayed = scripted([Response.json({ error: "replayed_token", message: "used" }, { status: 401 })])
+  await assert.rejects(replayed.client.postResults(RESULTS), { code: "replayed_token" })
+  assert.equal(replayed.calls(), 1)
+  const pushed = scripted([stale()])
+  assert.deepEqual(await pushed.client.postResults(RESULTS), { stale: true })
+  assert.equal(pushed.calls(), 1)
+})
+
+test("posting results gives up at its deadline", async () => {
+  const { client, calls } = scripted([new Response("bad gateway", { status: 502 })])
+  await assert.rejects(client.postResults(RESULTS, { timeoutMs: 60_000 }), /502/)
+  assert.ok(calls() > 1)
+})
+
+test("a 500 that keeps coming is not retried", async () => {
+  const { client, calls } = scripted([new Response("boom", { status: 500 })])
+  await assert.rejects(client.waitForPreview(TARGET), /500/)
+  assert.equal(calls(), 3)
+})
+
+test("a 5xx with a contract code keeps the code once retries run out", async () => {
+  const { client } = scripted([Response.json({ error: "keys_unavailable", message: "jwks down" }, { status: 503 })])
+  await assert.rejects(client.waitForPreview(TARGET, { timeoutMs: 60_000 }), (error) => {
+    assert.ok(error instanceof ActionContractError)
+    assert.equal(error.code, "keys_unavailable")
+    return true
+  })
+})
+
+test("a malformed 200 fails at once instead of being retried", async () => {
+  const { client, calls } = scripted([Response.json({ pr: 7, sha: SHA })])
+  await assert.rejects(client.waitForPreview(TARGET), /without an apps object/)
+  assert.equal(calls(), 1)
+})
+
+test("a preview that lists no apps for 2 minutes stops the wait with the reason", async () => {
+  const { client } = scripted([Response.json({ pr: 7, sha: SHA, apps: {} })])
+  await assert.rejects(client.waitForPreview(TARGET), /no apps for this preview for 2 min/)
+})
+
+test("a preview torn down after it was seen is dropped, not failed", async () => {
+  const notFound = () => Response.json({ error: "preview_not_found", message: "closed" }, { status: 404 })
+  const building = Response.json({ pr: 7, sha: SHA, apps: { web: { status: "building", url: null } } })
+  const closed = scripted([building, notFound()])
+  assert.deepEqual(await closed.client.waitForPreview(TARGET), { stale: true, gone: true })
+  const never = scripted([notFound()])
+  await assert.rejects(never.client.waitForPreview(TARGET), { code: "preview_not_found" })
+  const post = scripted([notFound()])
+  assert.deepEqual(await post.client.postResults(RESULTS), { stale: true, gone: true })
+})
+
+test("plain http is only for an IPv4 loopback literal, not a name that starts with 127", () => {
+  const make = (serverUrl: string) => () =>
+    createActionClient({ serverUrl, instanceId: "abc123", idToken: async () => "t" })
+  assert.throws(make("http://127.evil.example"), /https/)
+  assert.throws(make("http://127.0.0.1.nip.io"), /https/)
+  assert.doesNotThrow(make("http://127.0.0.2:3000"))
 })
