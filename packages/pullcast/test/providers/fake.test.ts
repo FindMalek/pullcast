@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { ArchiveTooLargeError, NotFoundError } from "../../src/providers/errors.ts"
+import { ArchiveTooLargeError, BusyError, NotFoundError } from "../../src/providers/errors.ts"
 import { FAKE_FAILING_ARCHIVE, FakeProvider, FakeStore } from "../../src/providers/fake/index.ts"
 import { type AppSpec, appName, canTeardown, parseAppName } from "../../src/providers/types.ts"
 import { type ContractHarness, providerContract } from "./contract.ts"
@@ -32,7 +32,7 @@ export function fakeHarness(
     },
     settle: async () => adapter.drain(),
     untilBuilding: async (deploy) => {
-      while (store.deploys.find((d) => d.id === deploy.id)?.state === "queued" && adapter.advance()) {}
+      while ((await adapter.status(deploy)).state === "queued" && adapter.advance()) {}
     },
     createForeignApp: async (host) => {
       const id = store.id("foreign")
@@ -42,7 +42,7 @@ export function fakeHarness(
         store.apps.delete(id)
       }
     },
-    queuedDeploy: "overwrites",
+    queuedDeploy: adapter.idOnSubmit ? "overwrites" : "refuses",
     archive: new TextEncoder().encode("ok"),
     failingArchive: FAKE_FAILING_ARCHIVE,
     spec,
@@ -70,6 +70,9 @@ export function fakeHarness(
 }
 
 providerContract("fake", async () => fakeHarness())
+providerContract("fake without ids on submit", async () =>
+  fakeHarness((store) => new FakeProvider({ store, idOnSubmit: false })),
+)
 
 test("an upload over a queued job replaces the code it builds, like Dokploy", async () => {
   const fake = new FakeProvider()
@@ -114,20 +117,85 @@ test("parseAppName rejects foreign names and aliases", () => {
   }
 })
 
-test("without ids on submit, status finds the newest deploy since the submit and reports its id", async () => {
-  let clock = 1000
-  const fake = new FakeProvider({ idOnSubmit: false, now: () => clock })
+// Without ids on submit the fake mirrors the Dokploy adapter (#50): deploy records the app's row ids as a cursor,
+// a job has no row (and no id) until it starts, and status reads the oldest row the cursor did not hold. No clock.
+const dokployLike = () => new FakeProvider({ idOnSubmit: false })
+const src = (n: string, archive: Uint8Array = new Uint8Array([1])) => ({ sha: n.repeat(40), archive })
+
+test("without ids on submit, a queued deploy has no id until its row exists, then status reports it", async () => {
+  const fake = dokployLike()
   const app = await fake.ensureApp(spec())
-  const first = await fake.deploy(app, { sha: "a".repeat(40), archive: new Uint8Array([1]) })
+  const first = await fake.deploy(app, src("a"))
   fake.drain()
-  clock += 10
-  const second = await fake.deploy(app, { sha: "b".repeat(40), archive: FAKE_FAILING_ARCHIVE })
+  const second = await fake.deploy(app, src("b", FAKE_FAILING_ARCHIVE))
   assert.equal(first.id, undefined)
   assert.equal(second.id, undefined)
-  assert.deepEqual(await fake.status(second), { state: "queued", id: fake.deploys[1]!.id })
+  assert.deepEqual(await fake.status(second), { state: "queued" }, "the first build's row predates this deploy")
+  fake.advance()
+  assert.deepEqual(await fake.status(second), { state: "building", id: fake.deploys[1]!.id, sha: "b".repeat(40) })
   fake.drain()
   assert.equal((await fake.status(second)).state, "failed")
-  assert.equal((await fake.status({ ...first, id: fake.deploys[0]!.id })).state, "ready")
+})
+
+test("without ids on submit, status reads the oldest new row, not a later deploy's", async () => {
+  const fake = dokployLike()
+  const app = await fake.ensureApp(spec())
+  const first = await fake.deploy(app, src("a"))
+  fake.drain()
+  await fake.deploy(app, src("b", FAKE_FAILING_ARCHIVE))
+  fake.drain()
+  assert.deepEqual(await fake.status(first), { state: "ready", id: fake.deploys[0]!.id, sha: "a".repeat(40) })
+})
+
+test("without ids on submit, another app's rows are never read", async () => {
+  const fake = dokployLike()
+  const web = await fake.ensureApp(spec())
+  const api = await fake.ensureApp(spec({ app: "api" }))
+  const mine = await fake.deploy(web, src("a"))
+  await fake.deploy(api, src("b"))
+  fake.store.deploys.reverse()
+  fake.advance()
+  assert.deepEqual(await fake.status(mine), { state: "queued" })
+})
+
+test("without ids on submit, a second deploy is refused while one is queued or building", async () => {
+  const fake = dokployLike()
+  const app = await fake.ensureApp(spec())
+  await fake.deploy(app, src("a"))
+  await assert.rejects(fake.deploy(app, src("b")), BusyError)
+  fake.advance()
+  await assert.rejects(fake.deploy(app, src("b")), BusyError)
+  fake.drain()
+  await fake.deploy(app, src("b"))
+})
+
+test("a dokploy-like deploy ref keeps only a cursor of earlier rows", async () => {
+  const fake = dokployLike()
+  const app = await fake.ensureApp(spec())
+  await fake.deploy(app, src("a"))
+  fake.drain()
+  const second = await fake.deploy(app, src("b"))
+  assert.deepEqual(JSON.parse(second.cursor!), { prior: [fake.deploys[0]!.id] })
+})
+
+test("lose refuses a job that is already building", async () => {
+  const fake = new FakeProvider()
+  const app = await fake.ensureApp(spec())
+  const deploy = await fake.deploy(app, src("a"))
+  fake.advance()
+  assert.throws(() => fake.lose(deploy.id!), /not queued/)
+})
+
+test("logs follow the deploy with the ref's id, not the app's latest", async () => {
+  const fake = new FakeProvider()
+  const app = await fake.ensureApp(spec())
+  const first = await fake.deploy(app, src("a"))
+  fake.drain()
+  await fake.deploy(app, src("b"))
+  fake.drain()
+  const lines: string[] = []
+  for await (const line of fake.streamLogs(first, new AbortController().signal)) lines.push(line)
+  assert.deepEqual(lines, [`queued ${"a".repeat(40)}`, `building ${"a".repeat(40)}`, `ready ${"a".repeat(40)}`])
 })
 
 test("a lost job never builds, reports lost, and does not hold up teardown", async () => {

@@ -1,4 +1,4 @@
-import { ArchiveTooLargeError, HostConflictError, NotFoundError } from "../errors.ts"
+import { ArchiveTooLargeError, BusyError, HostConflictError, NotFoundError } from "../errors.ts"
 import {
   type AppRef,
   type AppSpec,
@@ -26,6 +26,8 @@ interface FakeDeploy {
   /** The sha the caller submitted. */
   sha: string
   submittedAt: number
+  /** Its row's place in creation order, once it has one: Dokploy writes the row only when the job starts building. */
+  row?: number
   /** The code actually built, read from the app when the build starts. */
   built?: SourceRef
   state: DeployState
@@ -41,11 +43,17 @@ export class FakeStore {
   /** Next app create is stored but its response is lost, as if the caller crashed before reading it. */
   loseNextCreate = false
   private seq = 0
+  private rows = 0
   private waiters: Array<() => void> = []
 
   id(prefix: string): string {
     this.seq += 1
     return `${prefix}-${this.seq}`
+  }
+
+  nextRow(): number {
+    this.rows += 1
+    return this.rows
   }
 
   /** Resolves on the next change to any build. */
@@ -65,9 +73,12 @@ export interface FakeProviderOptions {
   /** Decides each build when it starts; the default fails builds of `FAKE_FAILING_ARCHIVE`. */
   outcome?: (sha: string, app: AppRef, archive: Uint8Array) => "ready" | "failed"
   maxArchiveBytes?: number
-  /** False returns deploys without an id, like Dokploy: status finds the newest deploy of the app since the submit. */
+  /**
+   * False mirrors the Dokploy adapter: deploy returns no id and refuses while the app has a job queued or building,
+   * its ref keeps a cursor of the app's row ids at submit, and status reads the oldest row not in it. A job has no row,
+   * and so no id, until it starts building.
+   */
   idOnSubmit?: boolean
-  now?: () => number
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
@@ -93,8 +104,7 @@ export class FakeProvider implements ProviderAdapter {
   readonly calls: string[] = []
   private readonly outcome: NonNullable<FakeProviderOptions["outcome"]>
   private readonly maxArchiveBytes: number
-  private readonly idOnSubmit: boolean
-  private readonly now: () => number
+  readonly idOnSubmit: boolean
 
   constructor(options: FakeProviderOptions = {}) {
     this.store = options.store ?? new FakeStore()
@@ -102,7 +112,6 @@ export class FakeProvider implements ProviderAdapter {
       options.outcome ?? ((_sha, _app, archive) => (sameBytes(archive, FAKE_FAILING_ARCHIVE) ? "failed" : "ready"))
     this.maxArchiveBytes = options.maxArchiveBytes ?? 200 * 1024 * 1024
     this.idOnSubmit = options.idOnSubmit ?? true
-    this.now = options.now ?? Date.now
   }
 
   get apps(): Map<string, FakeApp> {
@@ -145,9 +154,13 @@ export class FakeProvider implements ProviderAdapter {
     if (!app) throw new NotFoundError(`fake: no app ${ref.id}`)
     if (source.archive.length > this.maxArchiveBytes)
       throw new ArchiveTooLargeError(source.archive.length, this.maxArchiveBytes)
+    const mine = this.deploys.filter((d) => d.appId === ref.id)
+    if (!this.idOnSubmit && mine.some(running))
+      throw new BusyError(`fake: ${ref.name} already has a build queued or running`)
+    const prior = mine.filter((d) => d.row !== undefined).map((d) => d.id)
     app.code = source
     const id = this.store.id("deploy")
-    const submittedAt = this.now()
+    const submittedAt = Date.now()
     this.deploys.push({
       id,
       appId: ref.id,
@@ -157,12 +170,15 @@ export class FakeProvider implements ProviderAdapter {
       logs: [`queued ${source.sha}`],
     })
     this.store.notify()
-    return { app: ref, sha: source.sha, ...(this.idOnSubmit ? { id } : {}), submittedAt }
+    return this.idOnSubmit
+      ? { app: ref, sha: source.sha, id, submittedAt }
+      : { app: ref, sha: source.sha, submittedAt, cursor: JSON.stringify({ prior }) }
   }
 
   async status(ref: DeployRef): Promise<DeployStatus> {
     const deploy = this.find(ref)
     if (!deploy) return { state: "pending" }
+    if (deploy.row === undefined) return { state: deploy.state }
     return { state: deploy.state, id: deploy.id, ...(deploy.built ? { sha: deploy.built.sha } : {}) }
   }
 
@@ -207,7 +223,11 @@ export class FakeProvider implements ProviderAdapter {
 
   private find(ref: DeployRef): FakeDeploy | undefined {
     if (ref.id) return this.deploys.find((d) => d.id === ref.id)
-    return this.deploys.findLast((d) => d.appId === ref.app.id && d.submittedAt >= ref.submittedAt)
+    const prior = new Set((JSON.parse(ref.cursor ?? "{}") as { prior?: string[] }).prior ?? [])
+    const fresh = this.deploys.filter((d) => d.appId === ref.app.id && !prior.has(d.id))
+    // The oldest row the cursor did not hold; with no row yet, the job is read from the queue.
+    const rows = fresh.filter((d) => d.row !== undefined).sort((a, b) => a.row! - b.row!)
+    return rows[0] ?? fresh.find((d) => d.row === undefined)
   }
 
   /** Moves the build queue one step, one build at a time. Returns false when nothing is left to do. */
@@ -224,6 +244,7 @@ export class FakeProvider implements ProviderAdapter {
     const next = this.deploys.find((d) => d.state === "queued")
     if (!next) return false
     next.state = "building"
+    next.row = this.store.nextRow()
     next.built = this.apps.get(next.appId)?.code
     next.logs.push(`building ${next.built?.sha}`)
     this.store.notify()
