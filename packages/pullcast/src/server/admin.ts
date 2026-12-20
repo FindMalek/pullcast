@@ -7,8 +7,8 @@ import { isForbiddenAddress, type SafeFetchOptions, type SafeFetchResponse, safe
 import type { Logger } from "./log.ts"
 import type { SecretStore } from "./secrets.ts"
 import {
-  clearRefused,
   deleteRepoSecret,
+  forgetAllowedRefused,
   isRepoAllowed,
   isRepoName,
   MAX_SECRET_BYTES,
@@ -595,7 +595,10 @@ ${secretRows ? `<table><tr><th>Repo</th><th>Name</th><th>Value</th><th></th></tr
       return dashboard(config, checked.session, `<p class="err">Not an owner or owner/repo: ${bad}.</p>`)
     }
     saveSettings(secrets, { allow: parsed.allow })
-    clearRefused(db)
+    forgetAllowedRefused(db, (repo) => {
+      const [owner = "", name = ""] = repo.split("/")
+      return isRepoAllowed(parsed.allow, owner, name)
+    })
     log.info("allowed repos saved", {
       login: checked.session.login,
       accounts: parsed.allow.accounts.length,

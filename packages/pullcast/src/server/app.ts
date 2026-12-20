@@ -25,7 +25,8 @@ export interface AppOptions {
   /** The repo allowlist; events for repos outside it are dropped before they become jobs. */
   isRepoAllowed?: (owner: string, name: string) => boolean
   /** Called for each event dropped by the allowlist, with the repos it named. */
-  onRefused?: (event: string, repos: string[]) => void
+  /** A dropped event that allowlisting its repos would let through on redelivery. */
+  onRefused?: (event: string, repos: string[], delivery: string) => void
   /** Extra routes (setup, admin), mounted behind the cross-site check and before the 404 handler. */
   routes?: (app: Hono) => void
 }
@@ -114,7 +115,8 @@ export function createApp(options: AppOptions): Hono {
       // A refused delivery is not recorded, so redelivering it from GitHub after allowlisting the repo still works.
       if (decision === "not_allowed") {
         if (deliveryJob.get(delivery)) return "duplicate" as const
-        options.onRefused?.(event, refusedNames)
+        const fixable = refusedNames.length > 0 && !(event === "installation" && payload.action === "suspend")
+        if (fixable) options.onRefused?.(event, refusedNames, delivery)
         return decision
       }
       if (Number(insertDelivery.run(delivery, event, action, now()).changes) === 0) {

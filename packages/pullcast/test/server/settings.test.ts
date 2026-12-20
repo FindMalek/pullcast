@@ -8,8 +8,10 @@ import {
   isRepoAllowed,
   parseAllowlist,
   parseDomain,
+  readRefused,
   readRepoNames,
   readSettings,
+  recordRefused,
   repoSecret,
   saveSettings,
   setRepoSecret,
@@ -68,4 +70,12 @@ test("clearing the server id removes it", () => {
   assert.equal(readSettings(secrets).serverId, "srv_1")
   saveSettings(secrets, { serverId: null })
   assert.equal(readSettings(secrets).serverId, undefined)
+})
+
+test("the dropped-event count keeps the latest 5 repos newest first, and counts a redelivery once", () => {
+  const db = openDatabase(":memory:")
+  for (const [i, repo] of ["a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/2"].entries())
+    recordRefused(db, [repo], `g-${i}`)
+  recordRefused(db, ["a/7"], "g-0")
+  assert.deepEqual(readRefused(db), { count: 7, repos: ["a/2", "a/6", "a/5", "a/4", "a/3"] })
 })

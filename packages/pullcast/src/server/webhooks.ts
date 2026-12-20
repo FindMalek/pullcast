@@ -42,11 +42,15 @@ const splitFullName = (value: unknown): EventRepo | undefined => {
   return owner && name && rest.length === 0 ? { owner, name } : undefined
 }
 
-/** Events that only take access away. They pass ungated, so cleanup runs for every repo; nothing else does. */
+/**
+ * Events that only take access away or close a PR. They pass ungated, so cleanup runs for every repo, one taken off
+ * the allowlist included; nothing else does.
+ */
 export function isRemoval(event: string, payload: Payload): boolean {
   return (
     (event === "installation" && payload.action === "deleted") ||
-    (event === "installation_repositories" && payload.action === "removed")
+    (event === "installation_repositories" && payload.action === "removed") ||
+    (event === "pull_request" && payload.action === "closed")
   )
 }
 
