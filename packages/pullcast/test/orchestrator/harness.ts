@@ -143,6 +143,7 @@ export function setup(
     configs?: (sha: string) => PreviewConfig | null
     reconcileMs?: number
     reconcileBatch?: number
+    discover?: { installations: () => Promise<number[]>; allowed: (owner: string, name: string) => boolean }
   } = {},
 ) {
   const db = openDatabase(":memory:")
@@ -176,6 +177,7 @@ export function setup(
     ...(options.pollMs ? { pollMs: options.pollMs } : {}),
     reconcileMs: options.reconcileMs ?? 0,
     ...(options.reconcileBatch ? { reconcileBatch: options.reconcileBatch } : {}),
+    ...(options.discover ? { discover: options.discover } : {}),
     ...(options.stuckAfterMs ? { stuckAfterMs: options.stuckAfterMs } : {}),
     ...(options.allowConnection ? { allowConnection: options.allowConnection } : {}),
     ...(options.secret ? { secret: options.secret } : {}),

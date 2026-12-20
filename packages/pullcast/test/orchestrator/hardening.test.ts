@@ -1203,6 +1203,60 @@ test("a push whose webhook job failed for good is picked up by the reconcile", a
   assert.deepEqual(shas(h.fake), ["1", "2"])
 })
 
+test("a pr whose opened delivery was lost gets a preview after one reconcile pass, closed and refused ones do not", async () => {
+  const secret = { id: 88, name: "secret", owner: { login: "acme" }, full_name: "acme/secret" }
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    discover: { installations: async () => [5], allowed: (_owner, name) => name !== "secret" },
+    routes: [
+      (call) =>
+        call.url.startsWith("https://api.github.com/installation/repositories")
+          ? { body: { total_count: 3, repositories: [{ ...repository, id: 90, name: "gone" }, repository, secret] } }
+          : undefined,
+      (call) => {
+        const url = new URL(call.url)
+        const m = /^\/repos\/acme\/(shop|secret)\/pulls$/.exec(url.pathname)
+        if (!m || call.method !== "GET") return undefined
+        if (m[1] === "secret")
+          return { body: [{ ...pullRequest(3, sha(3)), base: { sha: sha(0xba5e), ref: "main", repo: secret } }] }
+        const state = url.searchParams.get("state")
+        return { body: [...h.gh.pulls.values()].filter((pr) => !state || (pr as { state: string }).state === state) }
+      },
+    ],
+  })
+  h.gh.pulls.set(12, pullRequest(12, sha(1)))
+  h.gh.pulls.set(13, pullRequest(13, sha(2), { state: "closed" }))
+  await h.advance(90_000)
+  h.fake.drain()
+  await h.advance(60_000)
+  assert.deepEqual(shas(h.fake), ["1"])
+  assert.match(row(h), /\| Ready \|/)
+  assert.equal(count(h, "SELECT count(*) AS n FROM pull_requests"), 1)
+  assert.ok(!h.ghCalls.some((c) => c.url.includes("/repos/acme/secret/pulls")))
+  assert.equal(h.ghCalls.filter((c) => c.url.includes("/repos/acme/shop/pulls?")).length, 1, "a short page is the last")
+  await h.advance(10 * 60_000)
+  assert.equal(
+    count(h, "SELECT count(*) AS n FROM jobs WHERE kind = 'github.pull_request'"),
+    1,
+    "a stored pr is not enqueued again",
+  )
+})
+
+test("the reconcile reads at most three pages of an installation's repos", async () => {
+  const h = setup({
+    reconcileMs: 10 * 60_000,
+    discover: { installations: async () => [5], allowed: () => false },
+    routes: [
+      (call) =>
+        call.url.startsWith("https://api.github.com/installation/repositories")
+          ? { body: { repositories: Array.from({ length: 100 }, (_, i) => ({ ...repository, id: 1000 + i })) } }
+          : undefined,
+    ],
+  })
+  await h.advance(90_000)
+  assert.equal(h.ghCalls.filter((c) => c.url.includes("/installation/repositories")).length, 3)
+})
+
 test("the reconcile reads a bounded batch of open PRs per run and leaves settled ones alone", async () => {
   const h = setup({ reconcileMs: 10 * 60_000, reconcileBatch: 2 })
   for (const n of [12, 13, 14]) h.pr("opened", n, sha(n))

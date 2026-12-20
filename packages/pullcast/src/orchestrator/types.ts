@@ -76,6 +76,14 @@ export interface OrchestratorOptions {
    */
   reconcileMs?: number
   reconcileBatch?: number
+  /**
+   * Lets the reconcile find open PRs it has never seen, such as one whose `opened` delivery was lost: each run lists
+   * the open PRs of every allowed repo of these installations. Without it only stored PRs are reconciled.
+   */
+  discover?: {
+    installations: (signal: AbortSignal) => Promise<number[]>
+    allowed: (owner: string, name: string) => boolean
+  }
   commentDebounceMs?: number
   /** A submitted build with no provider trace for this long is `lost`; spec minimum 30 min. */
   lostAfterMs?: number

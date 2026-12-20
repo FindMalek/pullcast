@@ -48,6 +48,8 @@ export const RECONCILE_JOB = "orchestrator.reconcile"
 const RECONCILE_CURSOR = "reconcile_cursor"
 const RECONCILE_READ_MS = 30_000
 const RETIRE_AFTER_MISSES = 3
+/** Pages of 100 read per listing, for an installation's repos and for a repo's open PRs. */
+const DISCOVER_PAGES = 3
 const BOOT_RECONCILE_MS = 60_000
 
 const APP_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
@@ -902,10 +904,89 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
           })
         }
       }
+      await discover(signal)
     } catch (error) {
       if (signal.aborted) throw error
       log.warn("reconcile stopped early", { error: String(error) })
     }
+  }
+
+  /** Enqueues the normal `opened` flow for each open PR of an allowed repo that is not stored yet. */
+  async function discover(signal: AbortSignal): Promise<void> {
+    if (!options.discover) return
+    const { installations, allowed } = options.discover
+    for (const installationId of await installations(signal)) {
+      if ((limited.get(installationId) ?? 0) > now()) continue
+      try {
+        const repos = await listPages<Record<string, unknown>>(
+          installationId,
+          "/installation/repositories",
+          (body) => (body as { repositories?: Record<string, unknown>[] }).repositories ?? [],
+          signal,
+        )
+        for (const raw of repos) {
+          const repo = {
+            id: Number(raw.id),
+            owner: String((raw.owner as { login?: unknown } | undefined)?.login),
+            name: String(raw.name),
+          }
+          if (!allowed(repo.owner, repo.name)) continue
+          const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/pulls?state=open`
+          let pulls: Record<string, unknown>[]
+          try {
+            pulls = await listPages<Record<string, unknown>>(installationId, path, (body) => body as [], signal)
+          } catch (error) {
+            // One repo GitHub refuses (gone since the listing, no access) does not hide the installation's others.
+            if (signal.aborted || error instanceof GitHubRateLimitError) throw error
+            log.warn("reconcile could not list pull requests", { repo: repo.id, error: String(error) })
+            continue
+          }
+          for (const pull of pulls) {
+            const number = Number(pull.number)
+            if (store.pr(repo.id, number)) continue
+            log.info("reconcile found a new pull request", { repo: repo.id, pr: number })
+            const payload = {
+              action: "opened",
+              number,
+              pull_request: pull,
+              repository: raw,
+              installation: { id: installationId },
+            }
+            const delivery = `reconcile:${repo.id}:${number}`
+            schedule(delivery, "github.pull_request", { delivery, event: "pull_request", payload }, now())
+          }
+        }
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (error instanceof GitHubRateLimitError) {
+          limited.set(installationId, error.retryAt)
+          log.warn("reconcile rate limited", { installation: installationId, retryAt: error.retryAt })
+          continue
+        }
+        log.warn("reconcile could not list repos", { installation: installationId, error: String(error) })
+      }
+    }
+  }
+
+  /** Reads up to DISCOVER_PAGES pages; a listing cut short is logged, and the next run reads it again. */
+  async function listPages<T>(
+    installationId: number,
+    path: string,
+    items: (body: unknown) => T[],
+    signal: AbortSignal,
+  ): Promise<T[]> {
+    const all: T[] = []
+    for (let page = 1; page <= DISCOVER_PAGES; page++) {
+      const read = AbortSignal.any([signal, AbortSignal.timeout(RECONCILE_READ_MS)])
+      const sep = path.includes("?") ? "&" : "?"
+      const batch = items(
+        await options.github(installationId, read).request("GET", `${path}${sep}per_page=100&page=${page}`),
+      )
+      all.push(...batch)
+      if (batch.length < 100) return all
+    }
+    log.warn("listing cut short", { installation: installationId, path, items: all.length })
+    return all
   }
 
   /** A PR GitHub no longer shows (deleted repo, revoked access) is handled as closed, so its previews go. */
