@@ -1311,8 +1311,9 @@ test("a write that keeps failing stops the comment sync after ten tries", async 
   const mark = h.ghCalls.length
   h.fake.drain()
   await h.advance(7 * 24 * 3_600_000)
-  const lists = h.ghCalls.slice(mark).filter((c) => c.method === "GET" && c.url.includes("/issues/12/comments"))
-  assert.ok(lists.length <= 10, `comment synced ${lists.length} times`)
+  // The comment id is cached by now, so the sync shows only in its check-run writes.
+  const writes = h.ghCalls.slice(mark).filter((c) => c.method !== "GET" && c.url.includes("/check-runs"))
+  assert.equal(writes.length, 9)
 })
 
 test("a pr whose config reads as gone keeps its preview while the repo itself is not readable", async () => {
