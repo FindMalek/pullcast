@@ -46,9 +46,19 @@ export interface EvaluateOptions {
   signal?: AbortSignal
 }
 
+/** The timeouts to use, or a RangeError for one setTimeout cannot keep; callers holding options check them early. */
+export function evaluateTimeouts(options: Omit<EvaluateOptions, "signal">): {
+  timeoutMs: number
+  queueTimeoutMs: number
+} {
+  return {
+    timeoutMs: delay("timeoutMs", options.timeoutMs ?? 2000),
+    queueTimeoutMs: delay("queueTimeoutMs", options.queueTimeoutMs ?? 60_000),
+  }
+}
+
 export async function evaluateConfig(source: string, options: EvaluateOptions = {}): Promise<ConfigValue> {
-  const timeoutMs = delay("timeoutMs", options.timeoutMs ?? 2000)
-  const queueTimeoutMs = delay("queueTimeoutMs", options.queueTimeoutMs ?? 60_000)
+  const { timeoutMs, queueTimeoutMs } = evaluateTimeouts(options)
   if (Buffer.byteLength(source) > LIMITS.sourceBytes) throw new ConfigError("config is larger than 256 KB", "", 1)
   const { signal } = options
   signal?.throwIfAborted()

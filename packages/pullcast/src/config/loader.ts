@@ -1,6 +1,13 @@
 import type { GitHubClient } from "../github/client.ts"
 import { type GitHubError, GitHubNotFoundError } from "../github/errors.ts"
-import { type ConfigBusyError, ConfigError, type EvaluateOptions, evaluateConfig, LIMITS } from "./evaluate.ts"
+import {
+  type ConfigBusyError,
+  ConfigError,
+  type EvaluateOptions,
+  evaluateConfig,
+  evaluateTimeouts,
+  LIMITS,
+} from "./evaluate.ts"
 import { type ConfigSchemaError, type PreviewConfig, validateConfig } from "./schema.ts"
 
 export const CONFIG_FILE = "pullcast.config.ts"
@@ -41,6 +48,8 @@ export function createConfigLoader(options: {
   github: (installationId: number, signal: AbortSignal) => GitHubClient
   evaluate?: Omit<EvaluateOptions, "signal">
 }): ConfigLoader {
+  // A bad timeout is a setup mistake: fail at startup, not on the first pull request.
+  evaluateTimeouts(options.evaluate ?? {})
   return {
     async load(repo, sha, signal) {
       if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`)
