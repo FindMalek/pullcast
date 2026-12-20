@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite"
 import { getConnInfo } from "@hono/node-server/conninfo"
 import type { Context, Hono } from "hono"
+import type { GitHubClient } from "../../github/client.ts"
 import type { DeployRef, ProviderAdapter } from "../../providers/index.ts"
 import { transaction } from "../db.ts"
 import type { Logger } from "../log.ts"
@@ -23,6 +24,7 @@ export const LOG_LIMITS = {
   /** Lines read from the store per step of a stream, and the most the HTML page renders inline. */
   pageLines: 500,
   pageBytes: 256 * 1024,
+  visibilityMs: 5 * 60 * 1000,
 }
 
 export interface BuildKey {
@@ -53,6 +55,8 @@ export interface LogServiceOptions {
   trustedProxies?: number
   clientIp?: (c: Context) => string
   limits?: Partial<typeof LOG_LIMITS>
+  /** Rechecks a repo's visibility when a link is opened, for a `publicized` delivery that never arrived. */
+  github?: (installationId: number, signal: AbortSignal) => GitHubClient
 }
 
 export interface LogService {
@@ -165,6 +169,8 @@ export function createLogService(options: LogServiceOptions): LogService {
     terminal: db.prepare("UPDATE build_logs SET terminal = 1 WHERE id = ?"),
     done: db.prepare("UPDATE build_logs SET done = 1 WHERE id = ?"),
     isPrivate: db.prepare("SELECT private FROM pull_requests WHERE repo_id = ? AND pr_number = ?"),
+    repoOf: db.prepare("SELECT owner, repo, installation_id FROM pull_requests WHERE repo_id = ? AND pr_number = ?"),
+    goPublic: db.prepare("UPDATE pull_requests SET private = 0 WHERE repo_id = ?"),
     expired: db.prepare("SELECT id FROM build_logs WHERE created_at < ?"),
     oldestFirst: db.prepare("SELECT id, bytes FROM build_logs WHERE done = 1 ORDER BY created_at, id"),
     totalBytes: db.prepare("SELECT coalesce(sum(bytes), 0) AS bytes FROM build_logs"),
@@ -318,7 +324,34 @@ export function createLogService(options: LogServiceOptions): LogService {
 
   type Access = { ok: true; build: BuildRow; grant: LogGrant } | { ok: false; status: 403 | 404; message: string }
 
-  function access(token: string | undefined): Access {
+  const confirmed = new Map<number, number>()
+
+  /** Only a fresh "private" from GitHub for the same repo id keeps a link open; anything else closes it. */
+  async function stillPrivate(repoId: number, pr: number, signal: AbortSignal): Promise<boolean> {
+    if (!options.github) return true
+    const at = confirmed.get(repoId)
+    if (at !== undefined && now() - at < limits.visibilityMs) return true
+    const where = q.repoOf.get(repoId, pr) as { owner: string; repo: string; installation_id: number } | undefined
+    if (!where) return false
+    let current: { id?: unknown; private?: unknown }
+    try {
+      current = await options
+        .github(where.installation_id, AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
+        .request("GET", `/repos/${encodeURIComponent(where.owner)}/${encodeURIComponent(where.repo)}`)
+    } catch (error) {
+      log.warn("repo visibility check failed; log link refused", { repo: repoId, error: String(error) })
+      return false
+    }
+    if (current.id === repoId && current.private === true) {
+      confirmed.set(repoId, now())
+      return true
+    }
+    confirmed.delete(repoId)
+    q.goPublic.run(repoId)
+    return false
+  }
+
+  async function access(token: string | undefined, signal: AbortSignal): Promise<Access> {
     const check = verifyLogToken(options.key, token ?? "", now())
     if (!check.ok) {
       return {
@@ -333,7 +366,7 @@ export function createLogService(options: LogServiceOptions): LogService {
     if (!build || build.repo_id !== grant.repoId || build.pr_number !== grant.pr || build.app !== grant.app) {
       return { ok: false, status: 404, message: "This log is gone." }
     }
-    if (!isPrivate(build.repo_id, build.pr_number)) {
+    if (!isPrivate(build.repo_id, build.pr_number) || !(await stillPrivate(build.repo_id, build.pr_number, signal))) {
       return {
         ok: false,
         status: 403,
@@ -520,17 +553,17 @@ export function createLogService(options: LogServiceOptions): LogService {
         }),
     )
     for (const path of ["/logs", "/logs/"]) {
-      app.get(path, (c) => {
-        const result = access(c.req.query("t"))
+      app.get(path, async (c) => {
+        const result = await access(c.req.query("t"), c.req.raw.signal)
         if (!result.ok) return html(renderMessagePage("Pullcast logs", result.message), result.status)
         return page(result.build)
       })
     }
-    app.get("/logs/stream", (c) => {
+    app.get("/logs/stream", async (c) => {
       // Same-site previews must not be able to drive this endpoint from their pages.
       const site = c.req.header("sec-fetch-site")
       if (site !== undefined && site !== "same-origin") return refuse(403, "forbidden")
-      const result = access(c.req.query("t"))
+      const result = await access(c.req.query("t"), c.req.raw.signal)
       if (!result.ok) return refuse(result.status, result.message)
       return stream(c, result.build)
     })

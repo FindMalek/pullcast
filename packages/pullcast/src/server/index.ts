@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { serve as listen, type ServerType } from "@hono/node-server"
+import type { GitHubClient } from "../github/client.ts"
 import type { ProviderAdapter } from "../providers/index.ts"
 import { mountAdmin, parseAdmins } from "./admin.ts"
 import { createApp } from "./app.ts"
@@ -36,6 +37,8 @@ export interface ServeOptions {
   createHandler?: (deps: { db: DatabaseSync; jobs: JobStore; log: Logger; logs: LogService }) => JobHandler
   /** The provider adapter behind a connection name, for log streaming. */
   logAdapter?: (connection: string) => ProviderAdapter | undefined
+  /** The orchestrator's installation clients; log links then recheck the repo's visibility on GitHub. */
+  github?: (installationId: number, signal: AbortSignal) => GitHubClient
   fetch?: typeof fetch
   /** How long close() lets in-flight requests finish before dropping their connections. */
   closeTimeoutMs?: number
@@ -143,6 +146,7 @@ export async function startServer(options: ServeOptions): Promise<RunningServer>
           env.PULLCAST_WEBHOOK_SECRET,
         ].filter((value) => value !== undefined),
       log,
+      ...(options.github ? { github: options.github } : {}),
     })
     const handler = options.handler ?? options.createHandler?.({ db, jobs, log, logs })
     runner = handler ? createRunner({ jobs, handler, log }) : undefined
