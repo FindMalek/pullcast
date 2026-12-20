@@ -8,7 +8,15 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { createLogger, dataDirError, type Job, startServer } from "../../src/server/index.ts"
+import {
+  createLogger,
+  createSecretStore,
+  dataDirError,
+  type Job,
+  openDatabase,
+  startServer,
+} from "../../src/server/index.ts"
+import { saveSettings } from "../../src/server/settings.ts"
 
 test("a replayed webhook over HTTP reaches the job handler", async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), "pullcast-serve-"))
@@ -18,11 +26,17 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
   const handled = new Promise<Job>((resolve) => {
     deliver = resolve
   })
+  const key = randomBytes(32)
+  const seed = openDatabase(join(dataDir, "pullcast.db"))
+  saveSettings(createSecretStore(seed, key), {
+    allow: { entries: [{ kind: "account", id: 1001, name: "acme" }], legacy: [] },
+  })
+  seed.close()
   const server = await startServer({
     dataDir,
     port: 0,
     hostname: "127.0.0.1",
-    env: { PULLCAST_SECRET_KEY: randomBytes(32).toString("base64"), PULLCAST_WEBHOOK_SECRET: "s3cret" },
+    env: { PULLCAST_SECRET_KEY: key.toString("base64"), PULLCAST_WEBHOOK_SECRET: "s3cret" },
     log: createLogger((line) => lines.push(line)),
     handler: async (job) => deliver(job),
   })
@@ -31,17 +45,25 @@ test("a replayed webhook over HTTP reaches the job handler", async (t) => {
 
   assert.equal((await fetch(`${base}/healthz`)).status, 200)
 
-  const body = JSON.stringify({ action: "synchronize", number: 4, repository: { id: 7 } })
-  const res = await fetch(`${base}/webhooks/github`, {
-    method: "POST",
-    body,
-    headers: {
-      "x-github-event": "pull_request",
-      "x-github-delivery": "replay-1",
-      "x-hub-signature-256": `sha256=${createHmac("sha256", "s3cret").update(body).digest("hex")}`,
-    },
-  })
-  assert.equal(res.status, 202)
+  const push = (owner: string, delivery: string, ownerId = 1001) => {
+    const body = JSON.stringify({
+      action: "synchronize",
+      number: 4,
+      repository: { id: 7, name: "shop", owner: { login: owner, id: ownerId } },
+    })
+    return fetch(`${base}/webhooks/github`, {
+      method: "POST",
+      body,
+      headers: {
+        "x-github-event": "pull_request",
+        "x-github-delivery": delivery,
+        "x-hub-signature-256": `sha256=${createHmac("sha256", "s3cret").update(body).digest("hex")}`,
+      },
+    })
+  }
+  assert.equal((await push("evil", "replay-0", 2002)).status, 204, "outside the stored allowlist")
+  assert.equal((await push("acme", "replay-00", 2002)).status, 204, "an account renamed onto an allowed login")
+  assert.equal((await push("acme", "replay-1")).status, 202)
   const job = await handled
   assert.equal(job.kind, "github.pull_request")
   assert.ok(!lines.join("\n").includes("s3cret"))

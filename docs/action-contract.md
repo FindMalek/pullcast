@@ -16,6 +16,10 @@ The workflow needs `permissions: id-token: write` and requests the token with th
 const token = await core.getIDToken(`pullcast:${instanceId}`)
 ```
 
+## Client
+
+`createActionClient` (same module) is the Action's side: it mints a fresh token per request, polls the preview until no app is `queued` or `building`, checks the results body against the validator before sending it, and turns `409 stale_sha` into `{ stale: true }` so the run drops its results instead of failing. `githubIdToken()` mints tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, as `core.getIDToken` does. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
+
 ## Preview discovery
 
 `GET /api/action/preview?repo_id=<repository_id>&repo=<owner/name>&pr=<n>&sha=<head sha>`
