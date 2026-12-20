@@ -111,16 +111,25 @@ function fill(key: string, ctx: TemplateContext): string {
 
 /**
  * What is wrong with a hook's `request` path outside its templates, or undefined. A `%` or `%X` right before a template
- * would join the filled value into a percent escape; an encoded `/` or `\` next to one makes a `..` value a traversal
- * on servers that decode them; a lone `{` or `}` would be escaped by the URL parser.
+ * would join the filled value into a percent escape, and a lone `{` or `}` would be escaped by the URL parser. Dot
+ * segments, encoded separators included, are checked on the filled path by `renderHookUrl`.
  */
 export function hookPathProblem(path: string): string | undefined {
   if (path.includes("#")) return "can't carry a fragment"
   if (/%[0-9A-Fa-f]?\{\{/.test(path)) return "has a % right before a {{...}} template"
-  if (/%(?:2f|5c)\{\{|\}\}%(?:2f|5c)/i.test(path.split("?")[0] ?? ""))
-    return "has an encoded / or \\ next to a {{...}} template"
   if (/[{}]/.test(path.replace(PLACEHOLDER, SENTINEL))) return "has a { or } outside a {{...}} template"
   return undefined
+}
+
+/**
+ * Servers that decode `%2F` and `%5C` before routing read them as separators, so a `..` between them, from a filled
+ * value like `a/../b` or from the path itself, climbs a level there even though the URL parser leaves it alone.
+ */
+function hasDotComponent(pathname: string): boolean {
+  return pathname.split(/\/|%2f|%5c/i).some((part) => {
+    const dots = part.replace(/%2e/gi, ".")
+    return dots === "." || dots === ".."
+  })
 }
 
 /**
@@ -145,6 +154,7 @@ export function renderHookUrl(path: string, ctx: TemplateContext): URL {
   const url = new URL(rendered, base)
   if (url.origin !== base.origin) throw new Error("a hook request must stay on the preview host")
   if (url.hash) throw new Error("a hook path can't carry a fragment")
-  if (url.pathname !== rendered.split("?")[0]) throw new Error("a hook path has a dot segment")
+  if (url.pathname !== rendered.split("?")[0] || hasDotComponent(url.pathname))
+    throw new Error("a hook path has a dot segment")
   return url
 }
