@@ -382,10 +382,16 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   ): Promise<void> {
     const client = options.github(repo.installationId, signal)
     const base = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
-    const { permission } = await client.request<{ permission?: string }>(
-      "GET",
-      `${base}/collaborators/${encodeURIComponent(login)}/permission`,
-    )
+    let permission: string | undefined
+    try {
+      ;({ permission } = await client.request<{ permission?: string }>(
+        "GET",
+        `${base}/collaborators/${encodeURIComponent(login)}/permission`,
+      ))
+    } catch (error) {
+      // GitHub answers 404 for someone who isn't a collaborator at all: no write access, not a failure to retry.
+      if (!(error instanceof GitHubNotFoundError)) throw error
+    }
     if (!WRITE_PERMISSIONS.has(String(permission))) {
       log.info("deploy command from a non-writer ignored", { repo: repo.id, pr: number, login })
       return
