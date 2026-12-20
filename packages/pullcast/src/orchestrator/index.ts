@@ -539,7 +539,8 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
     resubmit = false,
   ): Promise<"busy" | undefined> {
     const flight: Flight = { id: randomUUID(), sha, submittedAt: now(), uploading: false }
-    if (!store.update(row, { flight, sha, retry_at: null, notes: null, ...(resubmit ? { resubmitted: 1 } : {}) }, true)) return
+    if (!store.update(row, { flight, sha, retry_at: null, notes: null, ...(resubmit ? { resubmitted: 1 } : {}) }, true))
+      return
     const mine = { ...row, gen: row.gen + 1 }
     const pr = pullRequest(row)
     const adapter = connection.adapter
