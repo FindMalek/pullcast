@@ -157,6 +157,9 @@ export function createStore(db: DatabaseSync, now: () => number) {
     setRepoPrivate(repoId: number, isPrivate: boolean): void {
       run("UPDATE pull_requests SET private = ? WHERE repo_id = ?", isPrivate ? 1 : 0, repoId)
     },
+    openPrsOf(repoId: number): { repo_id: number; pr_number: number }[] {
+      return all("SELECT repo_id, pr_number FROM pull_requests WHERE repo_id = ? AND open = 1", repoId)
+    },
     /** Forgets the last handled event so the next one for the PR is evaluated again. */
     forget(repoId: number, pr: number): void {
       run("UPDATE pull_requests SET seen = '' WHERE repo_id = ? AND pr_number = ?", repoId, pr)

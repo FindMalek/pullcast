@@ -558,7 +558,8 @@ export function createLogService(options: LogServiceOptions): LogService {
       q.remove.run(id)
       wake(id)
     }
-    if (ids.length > 0) reclaim(full)
+    // A failed full VACUUM is retried even with nothing to drop: on a busy server build ends prune everything first.
+    if (ids.length > 0 || (full && vacuumFailed)) reclaim(full)
     return ids.length
   }
 

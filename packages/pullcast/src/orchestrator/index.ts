@@ -1022,11 +1022,20 @@ export function createOrchestrator(options: OrchestratorOptions): Orchestrator {
   async function onVisibility(repo: RepoCoords, signal: AbortSignal): Promise<void> {
     // Links go first, so a GitHub that keeps failing leaves a repo gone public closed rather than open.
     store.setRepoPrivate(repo.id, false)
+    resync(repo.id)
     const client = options.github(repo.installationId, signal)
     const path = `/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
     const current = await client.request<{ id?: unknown; private?: unknown }>("GET", path)
     // The name now points at another repo (renamed or transferred): fail closed, which only takes log links away.
     store.setRepoPrivate(repo.id, current.id === repo.id && current.private === true)
+  }
+
+  /**
+   * Comments carry log links, so every open PR of the repo is rewritten. The syncs are debounced jobs, which run after
+   * this one has written the final flag, or with links off if GitHub can't confirm the repo is private.
+   */
+  function resync(repoId: number): void {
+    for (const { repo_id, pr_number } of store.openPrsOf(repoId)) syncSoon(repo_id, pr_number)
   }
 
   async function currentPullRequest(repo: RepoCoords, number: number, signal: AbortSignal): Promise<PullRequestView> {
