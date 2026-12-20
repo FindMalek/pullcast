@@ -208,7 +208,7 @@ test("many links into one over-long chain are each answered without walking it a
   ]).flat()
   const fan = Array.from({ length: 40_000 }, (_, i) => ({ path: `${T}/f${i}`, type: "2", linkname: "c0" }))
   const { files, skipped } = await zipOf(
-    tgz([{ path: `${T}/ok`, data: "ok" }, { path: `${T}/m`, type: "2", linkname: "." }, ...chain, ...fan]),
+    tgz([{ path: `${T}/ok`, data: "ok" }, { path: `${T}/m`, type: "2", linkname: "." }, ...fan, ...chain]),
     { limits: { maxUnpackedBytes: 1024 * 1024 * 1024 } },
   )
   assert.equal(files.size, 40)
