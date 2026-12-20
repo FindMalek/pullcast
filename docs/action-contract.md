@@ -20,6 +20,40 @@ const token = await core.getIDToken(`pullcast:${instanceId}`)
 
 `createActionClient` (same module) is the Action's side: it mints a fresh token per request, polls the preview until no app is `queued` or `building`, checks the results body against the validator before sending it, and turns `409 stale_sha` into `{ stale: true }` so the run drops its results instead of failing. `githubIdToken()` mints tokens from the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, as `core.getIDToken` does. Run the workflow on `pull_request`; `pull_request_target` is refused unless the repo opts in (see below).
 
+## The Action
+
+`action.yml` at the repo root runs `packages/pullcast/src/action/run.ts` on the PR's own runner. It reads the event file, waits for the preview, reads `pullcast.config.ts` with the server's evaluator, runs each ready app's function fields with `{ url, pr, sha, branch }` and posts them. `qr()` posts a PNG QR code of the app's preview URL (built with `uqr`, which has no dependencies, error correction level M, and written as a PNG in `src/action/qr.ts`). The item's text is the URL, cut to 200 characters with a trailing `…` when longer; the code always holds the whole URL, and a URL too long to encode posts a `QR error` item instead. Each plugin may appear once per app; Chromium plugins do not run yet and post a "Not yet" item.
+
+One bad field never fails the run. A function that throws, or runs past 30 s, shows as a `Field error` field, and errors are kept when the app's fields are cut to 20. The 30 s limit only catches a function that waits: a synchronous loop blocks the runner, so it can't be timed out and runs until the job's `timeout-minutes`. Once the results are posted the step exits, even if a field left a timer or a client open. Labels and values are made to pass the validator: line breaks become spaces, control and bidi characters, lone surrogates and `<!--` are dropped, text is cut to the limit in UTF-16 units, and empty text becomes `(no label)` or `(empty)`.
+
+The Action runs only on `pull_request` and refuses any other event, `pull_request_target` included (the server-side opt-in below is for other clients). On a fork PR, or in a job without `id-token: write`, it prints a notice and exits without a request.
+
+Function fields are PR code, and they run in a job that can mint an OIDC token. So:
+
+- give Pullcast its own job with only `contents: read` and `id-token: write`, and no secrets
+- don't let a cloud trust policy accept this repo's tokens on `sub` alone: every PR's job gets a token with the same `repo:<owner>/<name>:pull_request` subject
+- check out the default `actions/checkout` ref, the PR merge commit; the Action reads the head sha from the event
+- keep the Action as the job's last step, since the PR's code has run in the job by then
+
+Pin the Action to a release tag or a commit sha, never a branch:
+
+```yaml
+on: pull_request
+permissions: {}
+jobs:
+  pullcast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: FindMalek/pullcast@<release tag or commit sha>
+        with:
+          server-url: https://pullcast.example.com
+          instance-id: abc123
+```
+
 ## Preview discovery
 
 `GET /api/action/preview?repo_id=<repository_id>&repo=<owner/name>&pr=<n>&sha=<head sha>`

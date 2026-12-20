@@ -378,6 +378,10 @@ function appConfig(c: Checker, v: ConfigValue | undefined, name: string, apps: R
       c.fail(p, `${pl.name}() is not a known plugin`)
       return
     }
+    if (plugins.some((seen) => seen.name === pl.name)) {
+      c.fail(p, `${pl.name}() is listed twice`)
+      return
+    }
     if (pl.name === "qr" && pl.options !== null) c.fail(p, "qr() takes no options")
     if (pl.name === "screenshot") {
       const so = c.object(pl.options, at(p, "options"), ["paths"])

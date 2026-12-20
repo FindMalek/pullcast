@@ -172,6 +172,7 @@ test("errors name the exact path", () => {
     [config({ web: app({ health: "health" }) }), "apps.web.health", /a path/],
     [config({ web: app({ plugins: [new PluginCall("qr", { size: 2 })] }) }), "apps.web.plugins[0]", /no options/],
     [config({ web: app({ plugins: ["qr"] }) }), "apps.web.plugins[0]", /plugin call/],
+    [config({ web: app({ plugins: [qr(), qr()] }) }), "apps.web.plugins[1]", /listed twice/],
     [config({ Web: app() }), "apps.Web", /lowercase/],
     [config({}), "apps", /at least one/],
     [{ apps: { web: app() } }, "provider", /must be a string/],
