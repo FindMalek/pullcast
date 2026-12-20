@@ -15,10 +15,31 @@ const SERVER_ID = /^[A-Za-z0-9_-]{1,64}$/
 /** The secret store scope `{ secret }` config values and log masking read for one repo. */
 export const repoScope = (repoId: number): string => `repo:${repoId}`
 
-/** Owners (every repo they have) and `owner/name` repos that may build previews; lowercase. */
-export interface Allowlist {
+/** Owner logins (every repo they have) and `owner/name` repos, lowercase, as typed on the admin page. */
+export interface AllowNames {
   accounts: string[]
   repos: string[]
+}
+
+/** One allowed account or repo, pinned to its GitHub id when it was saved; `name` is what the admin typed. */
+export interface AllowEntry {
+  kind: "account" | "repo"
+  id: number
+  name: string
+}
+
+export interface Allowlist {
+  entries: AllowEntry[]
+  /** Names saved before entries carried ids. They allow nothing until the list is saved again. */
+  legacy: string[]
+}
+
+/** A repo as an event names it; the ids are what the allowlist matches, the names are only for logs. */
+export interface RepoRef {
+  id?: number
+  ownerId?: number
+  owner: string
+  name: string
 }
 
 export interface Settings {
@@ -33,14 +54,35 @@ export function readSettings(secrets: SecretStore): Settings {
   const domain = secrets.get(SETTINGS, "domain")
   const serverId = secrets.get(PROVIDER, "server_id")
   const raw = secrets.get(SETTINGS, "allowlist")
-  const allow = raw ? (JSON.parse(raw) as Allowlist) : { accounts: [], repos: [] }
+  const allow = readAllowlist(raw)
   return { ...(domain ? { domain } : {}), ...(serverId ? { serverId } : {}), allow }
 }
 
-/** An empty allowlist allows nothing: installing the App never starts builds on its own. */
-export function isRepoAllowed(allow: Allowlist, owner: string, name: string): boolean {
-  const account = owner.toLowerCase()
-  return allow.accounts.includes(account) || allow.repos.includes(`${account}/${name.toLowerCase()}`)
+function readAllowlist(raw: string | undefined): Allowlist {
+  if (!raw) return { entries: [], legacy: [] }
+  const stored = JSON.parse(raw) as Partial<Allowlist & AllowNames>
+  if (Array.isArray(stored.entries)) return { entries: stored.entries, legacy: [] }
+  // Saved by name only, before ids: a name can be renamed or transferred onto, so none of these count any more.
+  return { entries: [], legacy: [...(stored.accounts ?? []), ...(stored.repos ?? [])] }
+}
+
+/**
+ * The entry that lets this repo build, matched on GitHub ids only: a repo renamed or transferred onto an allowed
+ * name does not match. An empty allowlist allows nothing, so installing the App never starts builds on its own.
+ */
+export function allowedBy(allow: Allowlist, repo: RepoRef): AllowEntry | undefined {
+  return allow.entries.find((e) =>
+    e.kind === "repo" ? repo.id !== undefined && e.id === repo.id : repo.ownerId !== undefined && e.id === repo.ownerId,
+  )
+}
+
+export function isRepoAllowed(allow: Allowlist, repo: RepoRef): boolean {
+  return allowedBy(allow, repo) !== undefined
+}
+
+/** The admin-facing list: the names each entry was saved under, then any legacy names still to be saved again. */
+export function allowlistText(allow: Allowlist): string {
+  return [...allow.entries.map((e) => e.name), ...allow.legacy].join("\n")
 }
 
 export function parseDomain(raw: string): string | undefined {
@@ -60,7 +102,7 @@ export function parseServerId(raw: string): string | undefined | null {
 }
 
 /** One entry per line: `owner` or `owner/repo`. Returns the bad lines when any are invalid. */
-export function parseAllowlist(raw: string): { ok: true; allow: Allowlist } | { ok: false; bad: string[] } {
+export function parseAllowlist(raw: string): { ok: true; allow: AllowNames } | { ok: false; bad: string[] } {
   const accounts = new Set<string>()
   const repos = new Set<string>()
   const bad: string[] = []
@@ -136,22 +178,117 @@ export interface RefusedEvents {
 }
 
 const REFUSED_KEY = "refused_events"
+const REFUSED_DELIVERIES = 100
 
-/** Counts events the allowlist dropped, so the admin page can say why a PR got nothing. */
-export function recordRefused(db: DatabaseSync, repos: readonly string[]): void {
-  const current = readRefused(db)
-  const latest = [...new Set([...repos, ...current.repos])].slice(0, 5)
+interface StoredRefused extends RefusedEvents {
+  /** Recent delivery ids, so a redelivery of a dropped event is counted once. */
+  deliveries?: string[]
+}
+
+function readStoredRefused(db: DatabaseSync): StoredRefused {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(REFUSED_KEY) as { value: unknown } | undefined
+  return row ? (JSON.parse(String(row.value)) as StoredRefused) : { count: 0, repos: [] }
+}
+
+function writeRefused(db: DatabaseSync, value: StoredRefused): void {
   db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(
     REFUSED_KEY,
-    JSON.stringify({ count: current.count + 1, repos: latest }),
+    JSON.stringify(value),
   )
 }
 
+/** Counts events the allowlist dropped, so the admin page can say why a PR got nothing. */
+export function recordRefused(db: DatabaseSync, repos: readonly string[], delivery: string): void {
+  const current = readStoredRefused(db)
+  const deliveries = current.deliveries ?? []
+  if (deliveries.includes(delivery)) return
+  writeRefused(db, {
+    count: current.count + 1,
+    repos: [...new Set([...repos, ...current.repos])].slice(0, 5),
+    deliveries: [delivery, ...deliveries].slice(0, REFUSED_DELIVERIES),
+  })
+}
+
 export function readRefused(db: DatabaseSync): RefusedEvents {
-  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(REFUSED_KEY) as { value: unknown } | undefined
-  return row ? (JSON.parse(String(row.value)) as RefusedEvents) : { count: 0, repos: [] }
+  const { count, repos } = readStoredRefused(db)
+  return { count, repos }
+}
+
+/** Drops the repos a saved allowlist now lets through; the notice goes once none of the listed ones is left. */
+export function forgetAllowedRefused(db: DatabaseSync, allowed: (repo: string) => boolean): void {
+  const current = readStoredRefused(db)
+  const repos = current.repos.filter((repo) => !allowed(repo))
+  if (repos.length === current.repos.length) return
+  if (repos.length === 0) clearRefused(db)
+  else writeRefused(db, { ...current, repos })
 }
 
 export function clearRefused(db: DatabaseSync): void {
   db.prepare("DELETE FROM meta WHERE key = ?").run(REFUSED_KEY)
+}
+
+const SEEN_KEY = "allow_seen_names"
+
+const writeMeta = (db: DatabaseSync, key: string, value: unknown) =>
+  db
+    .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    .run(key, JSON.stringify(value))
+
+/** Records the name GitHub now uses for an allowed entry, or forgets it once the entry goes by its saved name again. */
+export function recordSeenName(db: DatabaseSync, entry: AllowEntry, current: string): void {
+  const seen = readSeenNames(db)
+  const key = `${entry.kind}:${entry.id}`
+  const next = current === entry.name ? undefined : current
+  if (seen[key] === next) return
+  if (next === undefined) delete seen[key]
+  else seen[key] = next
+  writeMeta(db, SEEN_KEY, seen)
+}
+
+const ID_CHANGED_KEY = "allow_id_changed"
+
+/** Entries whose saved name now belongs to another GitHub id, as a recreated repo or account would. */
+export function readIdChanges(db: DatabaseSync): Set<string> {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(ID_CHANGED_KEY) as { value: unknown } | undefined
+  return new Set(row ? (JSON.parse(String(row.value)) as string[]) : [])
+}
+
+/** Drops the flags of entries no longer saved; a kept entry keeps its id, so its flag still holds. */
+export function clearIdChanges(db: DatabaseSync, kept: Allowlist): void {
+  const keys = new Set(kept.entries.map((e) => `${e.kind}:${e.id}`))
+  const changed = readIdChanges(db)
+  const left = [...changed].filter((k) => keys.has(k))
+  if (left.length !== changed.size) writeMeta(db, ID_CHANGED_KEY, left)
+}
+
+function recordIdChange(db: DatabaseSync, allow: Allowlist, repo: RepoRef): void {
+  const owner = repo.owner.toLowerCase()
+  const full = `${owner}/${repo.name.toLowerCase()}`
+  const changed = readIdChanges(db)
+  const size = changed.size
+  for (const e of allow.entries) {
+    const other =
+      e.kind === "repo"
+        ? e.name === full && repo.id !== undefined && repo.id !== e.id
+        : e.name === owner && repo.ownerId !== undefined && repo.ownerId !== e.id
+    if (other) changed.add(`${e.kind}:${e.id}`)
+  }
+  if (changed.size !== size) writeMeta(db, ID_CHANGED_KEY, [...changed])
+}
+
+export function readSeenNames(db: DatabaseSync): Record<string, string> {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(SEEN_KEY) as { value: unknown } | undefined
+  return row ? (JSON.parse(String(row.value)) as Record<string, string>) : {}
+}
+
+/** The gate the webhook route uses: match by id, and note when an allowed entry now goes by another name. */
+export function checkRepo(db: DatabaseSync, allow: Allowlist, repo: RepoRef): boolean {
+  const entry = allowedBy(allow, repo)
+  if (!entry) {
+    recordIdChange(db, allow, repo)
+    return false
+  }
+  const current = (entry.kind === "repo" ? `${repo.owner}/${repo.name}` : repo.owner).toLowerCase()
+  recordSeenName(db, entry, current)
+  return true
 }
