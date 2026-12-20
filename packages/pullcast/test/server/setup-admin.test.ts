@@ -174,7 +174,7 @@ test("the manifest asks for exactly the spec's permissions and events", async (t
         contents: "read",
         metadata: "read",
       },
-      default_events: ["pull_request", "issue_comment"],
+      default_events: ["pull_request", "issue_comment", "repository"],
     },
   )
 
