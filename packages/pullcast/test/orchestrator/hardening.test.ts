@@ -1157,6 +1157,97 @@ test("a sticky comment that keeps failing stops being retried after ten tries", 
   assert.equal(posts, 10)
 })
 
+test("a sticky comment deleted while it is edited keeps the check runs waiting to be sent", async () => {
+  let deleted = false
+  let failing = false
+  const h = setup({
+    routes: [
+      (call) => {
+        if (deleted && call.method === "PATCH" && call.url.includes("/issues/comments/")) {
+          deleted = false
+          h.gh.comments.length = 0
+          return { status: 404, body: { message: "Not Found" } }
+        }
+        if (failing && call.method !== "GET" && call.url.includes("/check-runs")) {
+          failing = false
+          return { status: 502, body: { message: "Bad Gateway" } }
+        }
+        return undefined
+      },
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  deleted = true
+  failing = true
+  h.fake.drain()
+  await h.advance(3_600_000)
+  assert.equal(h.gh.comments.length, 1)
+  assert.match(row(h), /\| Ready \|/)
+  assert.equal(h.gh.check("web", sha(1))?.conclusion, "success")
+})
+
+test("a write that keeps failing stops the comment sync after ten tries", async () => {
+  const h = setup({
+    routes: [
+      (call) =>
+        call.method !== "GET" && call.url.includes("/check-runs")
+          ? { status: 502, body: { message: "Bad Gateway" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  const mark = h.ghCalls.length
+  h.fake.drain()
+  await h.advance(7 * 24 * 3_600_000)
+  const lists = h.ghCalls.slice(mark).filter((c) => c.method === "GET" && c.url.includes("/issues/12/comments"))
+  assert.ok(lists.length <= 10, `comment synced ${lists.length} times`)
+})
+
+test("a pr whose config reads as gone keeps its preview while the repo itself is not readable", async () => {
+  let lost = false
+  const h = setup({
+    configs: () => (lost ? null : config),
+    routes: [
+      (call) =>
+        lost && call.method === "GET" && call.url === "https://api.github.com/repos/acme/shop"
+          ? { status: 404, body: { message: "Not Found" } }
+          : undefined,
+    ],
+  })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  lost = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.ok(!h.fake.calls.includes("teardown"))
+  assert.equal(h.fake.apps.size, 1)
+})
+
+test("a pr whose config is removed from a readable repo is torn down", async () => {
+  let removed = false
+  const h = setup({ configs: () => (removed ? null : config) })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  h.fake.drain()
+  await h.run()
+  removed = true
+  h.pr("synchronize", 12, sha(2))
+  await h.advance(3_600_000)
+  assert.ok(h.fake.calls.includes("teardown"))
+  assert.match(row(h), /Torn down/)
+})
+
+test("a pr in a repo without a config costs no read of the repo", async () => {
+  const h = setup({ configs: () => null })
+  h.pr("opened", 12, sha(1))
+  await h.run()
+  assert.ok(!h.ghCalls.some((c) => c.url === "https://api.github.com/repos/acme/shop"))
+})
+
 test("a config loader that throws leaves the live preview alone", async () => {
   const h = setup({
     configs: (at) => {

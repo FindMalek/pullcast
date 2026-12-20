@@ -1,4 +1,5 @@
 import type { GitHubClient } from "./client.ts"
+import { GitHubNotFoundError } from "./errors.ts"
 import { type IssueComment, type RepoRef, repoPath } from "./types.ts"
 
 export interface UpsertCommentInput<T extends IssueComment> {
@@ -20,14 +21,21 @@ export async function upsertComment<T extends IssueComment>(
   const base = repoPath(input.repo)
   const comments = await client.paginate<T>(`${base}/issues/${input.pr}/comments`)
   const sticky = input.findSticky(comments)
-  if (!sticky) {
+  if (sticky && sticky.body !== input.body) {
+    try {
+      await client.request("PATCH", `${base}/issues/comments/${sticky.id}`, { body: input.body })
+    } catch (error) {
+      // Deleted after the list was read: post a new one. Only a 404 on the list or the POST means the PR is gone.
+      if (!(error instanceof GitHubNotFoundError)) throw error
+      return post()
+    }
+  }
+  return sticky ? { id: sticky.id, created: false } : post()
+
+  async function post(): Promise<UpsertCommentResult> {
     const created = await client.request<{ id: number }>("POST", `${base}/issues/${input.pr}/comments`, {
       body: input.body,
     })
     return { id: created.id, created: true }
   }
-  if (sticky.body !== input.body) {
-    await client.request("PATCH", `${base}/issues/comments/${sticky.id}`, { body: input.body })
-  }
-  return { id: sticky.id, created: false }
 }
